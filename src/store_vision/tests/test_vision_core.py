@@ -6,9 +6,13 @@ import numpy as np
 import pytest
 
 from store_vision.core.catalog_utils import (
+    estimate_bbox_dimensions_mm,
     find_config_dir,
+    infer_drink_posture,
+    infer_product_from_dimensions,
     load_catalog_index,
     load_default_containers,
+    load_scan_front_pose_6d,
     load_scan_pose_6d,
     lookup_catalog,
 )
@@ -190,7 +194,7 @@ def test_inspect_crop_with_mock_client():
     ('PEPERO', 'pepero_almond_front', 'paper_box', 84.0),
     ('postick_front', 'postick_front', 'snack_bag', 0.0),
     ('drink_front', 'drink_front', 'bottle', 45.0),
-    ('product_back', 'product_back', 'product_back', 84.0),
+    ('product_back', 'product_back', 'product_back', 40.0),
     ('ciga', 'ciga', 'ciga', 15.0),
     ('cigarette_mock', 'ciga', 'ciga', 15.0),
 ])
@@ -276,3 +280,206 @@ def test_assign_depth_layers_side_by_side_vs_stacked():
     ]
     res2 = assign_depth_layers(stacked, layer_gap_mm=25.0)
     assert [r['depth_layer'] for r in res2] == [2, 1]
+
+def test_bbox_dimensions_use_both_focal_lengths():
+    assert estimate_bbox_dimensions_mm([10, 20, 73, 124], 500, 500, 250) == (63, 208)
+    with pytest.raises(ValueError):
+        estimate_bbox_dimensions_mm([0, 0, 63, 208], 0, 500, 250)
+
+
+@pytest.mark.parametrize("short, long, zone, aspect, expected", [
+    (88, 162, 'all', None, 'pepero_almond'),
+    (180, 235, 'all', None, 'postick'),
+    (63, 208, 'all', 3.3, 'drink_lying'),
+    (63, 63, 'all', 1.0, 'drink_standing'),
+    (63, 208, 'shelf_front', 3.3, 'drink_standing'),
+    (63, 208, 'front', 0.3, 'drink_lying'),
+    (63, 208, 'front', 1.0, None),
+    (30, 100, 'all', 0.3, None),
+])
+def test_size_inference(short, long, zone, aspect, expected):
+    assert infer_product_from_dimensions(short, long, view_zone=zone, bbox_aspect_h_over_w=aspect) == expected
+
+
+def test_drink_posture_by_view_zone():
+    vertical = [0, 0, 63, 208]
+    assert infer_drink_posture(vertical, 500, 500, 500) == 'drink_lying'
+    assert infer_drink_posture(vertical, 500, 500, 500, view_zone='front') == 'drink_standing'
+    assert infer_drink_posture([0, 0, 208, 63], 500, 500, 500, view_zone='shelf_front') == 'drink_lying'
+    assert infer_drink_posture([0, 0, 63, 63], 500, 500, 500) == 'drink_standing'
+    assert infer_drink_posture(vertical, 0, 500, 500) == 'drink_standing'
+
+
+def test_scan_front_pose_loader_and_fallback(tmp_path):
+    zones = tmp_path / 'zones.yaml'
+    placeholder = [350, 0, 220, 0, 90, 0]
+    assert load_scan_front_pose_6d(zones) == placeholder
+    assert load_scan_front_pose_6d(CONFIG / 'workspace_zones.yaml') == placeholder
+    zones.write_text('poses:\n  scan_front_pose_cartesian: [1, 2, 3, 4, 90, 6]\n')
+    assert load_scan_front_pose_6d(zones) == [1, 2, 3, 4, 90, 6]
+
+
+@pytest.mark.parametrize('name, confidence, enabled, stopped', [
+    ('vest', 0.70, True, True),
+    ('fluorescent_vest', 0.90, True, True),
+    ('vest', 0.69, True, False),
+    ('vest', 'NaN', True, False),
+    ('vest', None, True, False),
+    ('vest', 0.90, False, False),
+    ('drink_front', 0.99, True, False),
+])
+def test_d435i_vest_estop_on_yolo(name, confidence, enabled, stopped):
+    import json
+    from threading import Lock
+
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    messages = []
+    detections = [{'class_name': name, 'conf': confidence}]
+    node = SimpleNamespace(
+        _lock=Lock(), _d435i_vest_estop_enabled=enabled, _d435i_vest_conf_threshold=0.70,
+        _estop_pub=SimpleNamespace(publish=messages.append),
+        get_logger=lambda: SimpleNamespace(warning=lambda _: None),
+    )
+    PerceptionNode.on_yolo(node, SimpleNamespace(data=json.dumps({'detections': detections})))
+    assert [message.data for message in messages] == ([True] if stopped else [])
+    assert node._latest_detections == detections
+
+@pytest.mark.parametrize('zone, name, bbox, backside, expected, width', [
+    ('all', 'product_back', [10, 10, 98, 172], True, 'pepero_almond', 84.0),
+    ('all', 'unknown', [10, 10, 190, 245], True, 'postick', 0.0),
+    ('all', 'product_back', [10, 10, 73, 218], True, 'drink_lying', 45.0),
+    ('all', 'product_back', [10, 10, 40, 110], True, 'product_back', 40.0),
+    ('front', 'product_back', [10, 10, 73, 218], True, 'drink_standing', 45.0),
+    ('shelf_front', 'drink', [10, 10, 218, 73], False, 'drink_lying', 45.0),
+    ('all', 'drink_front', [10, 10, 73, 73], False, 'drink_standing', 45.0),
+])
+def test_scan_detection_classification_and_reference(zone, name, bbox, backside, expected, width):
+    from threading import Lock
+
+    from store_interfaces.srv import ScanWorkspace
+
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    top = np.eye(4)
+    front = np.eye(4)
+    front[0, 3] = 350.0
+    node = SimpleNamespace(
+        _lock=Lock(), _latest_color=None, _latest_depth=np.full((250, 250), 500),
+        _latest_detections=[{'class_name': name, 'bbox_px': bbox, 'is_backside': backside}],
+        _intrinsics=(500.0, 500.0, 0.0, 0.0), _has_camera_info=True, _containers=[],
+        _catalog=load_catalog_index(CONFIG / 'products_catalog.yaml'), _layer_gap_mm=25.0,
+        _t_gripper2camera=np.eye(4), _scan_transform=top, _scan_front_transform=front,
+        _pose_client=None,
+    )
+    node._base_to_gripper = lambda zone: PerceptionNode._base_to_gripper(node, zone)
+    request = ScanWorkspace.Request(zone=zone)
+    result = PerceptionNode.handle_scan(node, request, ScanWorkspace.Response())
+    assert result.success
+    product, = result.products
+    assert product.product_name == expected
+    assert product.grasp_width_mm == width
+    assert product.yolo_class == ('product_back' if backside else 'drink_front')
+    assert product.is_backside == backside
+    assert product.status == ('NeedsReorientation' if backside else 'Normal')
+    offset = 350.0 if zone in ('front', 'shelf_front') else 0.0
+    assert product.pose_3d_base[0] == (bbox[0] + bbox[2]) / 2.0 + offset
+
+
+@pytest.fixture
+def docker_yolo_node_class(monkeypatch):
+    import importlib.util
+    import sys
+
+    for name, module in (
+        ('cv2', SimpleNamespace()), ('torch', SimpleNamespace()),
+        ('cv_bridge', SimpleNamespace(CvBridge=object)),
+        ('ultralytics', SimpleNamespace(YOLO=object)),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    path = CONFIG.parent / (
+        'docker/vision_ws/store_yolo_docker/store_yolo_docker/yolo_docker_node.py'
+    )
+    spec = importlib.util.spec_from_file_location('test_yolo_docker', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.YoloDockerNode
+
+
+@pytest.mark.parametrize('camera, product_class, vest_conf, enabled, stopped', [
+    ('d435i', 'vest', None, True, True),
+    ('d435i', None, 0.85, True, True),
+    ('d435i', None, 0.69, True, False),
+    ('d435i', None, 0.85, False, False),
+    ('webcam', None, 0.85, True, False),
+])
+def test_docker_vest_camera_roles(docker_yolo_node_class, camera, product_class, vest_conf, enabled, stopped):
+    import json
+
+    class Boxes(list):
+        @property
+        def conf(self):
+            return np.array([box.conf[0] for box in self])
+
+    def model(name, confidence):
+        box = SimpleNamespace(
+            cls=np.array([0]), conf=np.array([confidence]), xyxy=np.array([[1, 1, 10, 10]]),
+        )
+        return SimpleNamespace(
+            names={0: name}, predict=lambda *args, **kwargs: [SimpleNamespace(boxes=Boxes([box]))],
+        )
+
+    cls = docker_yolo_node_class
+    stops, employee_messages = [], []
+    node = SimpleNamespace(
+        _d435i_vest_estop_enabled=enabled, _d435i_vest_conf_threshold=0.70,
+        _vest_conf_threshold=0.70, conf_threshold=0.40, device='cpu',
+        model=model(product_class, 0.70) if product_class else None,
+        vest_model=model('fluorescent_vest', vest_conf) if vest_conf is not None else None,
+        bridge=SimpleNamespace(imgmsg_to_cv2=lambda *args, **kwargs: np.zeros((20, 20, 3))),
+        estop_pub=SimpleNamespace(publish=stops.append),
+        vest_pub=SimpleNamespace(publish=employee_messages.append),
+        det_pub=SimpleNamespace(publish=lambda _: None),
+        get_logger=lambda: SimpleNamespace(warning=lambda _: None),
+        _estimate_yaw_deg=lambda _: 0.0,
+    )
+    node._has_workspace_vest = lambda model, result: cls._has_workspace_vest(node, model, result)
+    message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=0)))
+    if camera == 'd435i':
+        cls.on_color_image(node, message)
+        assert not employee_messages
+    else:
+        cls.on_webcam_image(node, message)
+        assert json.loads(employee_messages[0].data)['detected']
+    assert [message.data for message in stops] == ([True] if stopped else [])
+
+
+def test_dimension_no_overlap_and_strict_vest_conf():
+    from store_vision.core.catalog_utils import infer_product_from_dimensions
+
+    # 80x180mm는 빼빼로 영역이며 35N 병(drink_lying)으로 오분류되면 안 됩니다.
+    assert infer_product_from_dimensions(80.0, 180.0) == 'pepero_almond'
+    assert infer_product_from_dimensions(63.0, 208.0) == 'drink_lying'
+    assert infer_product_from_dimensions(63.0, 63.0) == 'drink_standing'
+
+    # bool(True) 및 >1.0 비정상 conf는 비상정지를 유발하지 않아야 합니다.
+    import json
+    from threading import Lock
+    from unittest.mock import Mock
+    from std_msgs.msg import String
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    node = PerceptionNode.__new__(PerceptionNode)
+    node._lock = Lock()
+    node._latest_detections = []
+    node._d435i_vest_estop_enabled = True
+    node._d435i_vest_conf_threshold = 0.7
+    node._estop_pub = Mock()
+    node.get_logger = Mock(return_value=Mock())
+    node.on_yolo(String(data=json.dumps({
+        'detections': [
+            {'class_name': 'vest', 'conf': True, 'bbox_px': [0, 0, 10, 10]},
+            {'class_name': 'vest', 'conf': 2.0, 'bbox_px': [0, 0, 10, 10]},
+        ]
+    })))
+    node._estop_pub.publish.assert_not_called()

@@ -68,13 +68,27 @@ categories:
     grasp_force_n: 15.0
     grasp_depth_offset_mm: 15.0
     reorient_mode: "none"
-  # 뒷면 품목 미상(product_back) 시 보수적 안전 폴백 (빼빼로/포스틱 파손 방지: 최소 파지력 3.0 N, LLM 소매 상품 목록 비오염)
+  drink_standing:
+    display_name: "토마토주스 (세워짐)"
+    reorient_mode: "in_place_yaw_90"
+    open_width_mm: 95.0
+    grasp_width_mm: 45.0
+    grasp_force_n: 35.0
+    grasp_depth_offset_mm: 45.0
+  drink_lying:
+    display_name: "토마토주스 (누워짐)"
+    reorient_mode: "long_axis_roll_90"
+    open_width_mm: 95.0
+    grasp_width_mm: 45.0
+    grasp_force_n: 35.0
+    grasp_depth_offset_mm: 30.0
+  # 뒷면 품목 미상 시 여러 품목을 RG2 최소 힘(3.0 N)으로 안전 파지합니다.
   product_back:
     display_name: "뒷면 미상 안전 폴백"
     reorient_mode: "back_tilt_vertical_flip"
     vertical_edge_offset_mm: 65.0
     open_width_mm: 108.0
-    grasp_width_mm: 84.0
+    grasp_width_mm: 40.0
     grasp_force_n: 3.0
     grasp_depth_offset_mm: 15.0
 
@@ -143,27 +157,27 @@ products:
     pick_yaw_offset_deg: -45.0
     pick_transit_z_mm: 260.0
     place_z_offset_mm: 95.0
-  # 병음료 (63 x 208 mm 직육면체, 실기 튜닝 예정)
+  # 토마토주스 500ml PET (Ø63 × 208mm, 530~550g)
   drink:
     yolo_class: "drink_front"
-    name: "병음료"
-    aliases: ["bottle", "bottle_front", "drink_front", "음료", "음료수"]
+    name: "토마토주스"
+    aliases: ["bottle", "bottle_front", "drink_front", "drink_standing", "토마토주스", "토마토 주스", "음료", "음료수"]
     category: "bottle"
     display_category: "병음료"
     ontology_class: "Beverage"
-    brand: "미정"
-    color: "미정"
-    taste: "미정"
+    brand: "웅진식품"
+    color: "빨강"
+    taste: "새콤달콤(토마토)"
     size_mm: 63.0
     width_mm: 63.0
     height_mm: 208.0
     sweetness_rank: 2
     requires_remote_auth: false
-    reorient_mode: "in_place_yaw_180"
+    reorient_mode: "in_place_yaw_90"
     open_width_mm: 95.0
     grasp_width_mm: 45.0
-    grasp_force_n: 30.0
-    grasp_depth_offset_mm: 25.0
+    grasp_force_n: 35.0
+    grasp_depth_offset_mm: 45.0
   ciga:
     yolo_class: "ciga"
     name: "모형 담배"
@@ -181,4 +195,7 @@ aliases:
   pepero_almond_front: "pepero_almond"
   postick_front: "postick"
   drink_front: "drink"
+  토마토주스: "drink"
+  drink_standing: "drink_standing"
+  drink_lying: "drink_lying"
   ciga: "cigarette_mock"

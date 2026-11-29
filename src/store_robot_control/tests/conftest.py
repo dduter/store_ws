@@ -33,6 +33,8 @@ TEST_WORKSPACE = {
         "scan_pose_joint_deg": [0.0, 10.0, 85.0, 0.0, 85.0, 0.0],
         "home_cartesian": [380.0, 0.0, 380.0, 0.0, 180.0, 0.0],
         "scan_pose_cartesian": [400.0, 0.0, 420.0, 0.0, 180.0, 0.0],
+        "scan_front_pose_joint_deg": [0.0, -10.0, 100.0, 0.0, 0.0, 0.0],
+        "scan_front_pose_cartesian": [350.0, 0.0, 220.0, 0.0, 90.0, 0.0],
         "reorient_lift_z_mm": 220.0,
     },
     "zones": {

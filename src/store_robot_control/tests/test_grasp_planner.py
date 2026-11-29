@@ -131,7 +131,7 @@ def test_measured_product_overrides(planner):
     assert planner.plan_grasp("postick_front") == postick
     drink = planner.plan_grasp("drink_front")
     assert drink.category == "drink"
-    assert drink.reorient_mode == "in_place_yaw_180"
+    assert drink.reorient_mode == "in_place_yaw_90"
     assert planner.plan_grasp("ciga") == planner.plan_grasp("cigarette_mock")
 
 
@@ -178,6 +178,21 @@ def test_zero_vertical_back_tilt_is_allowed(planner, monkeypatch):
 
 def test_product_back_safe_fallback(planner):
     plan = planner.plan_grasp("product_back")
-    assert (plan.open_width_mm, plan.grasp_width_mm, plan.grasp_force_n) == (108.0, 84.0, 3.0)
+    assert (plan.open_width_mm, plan.grasp_width_mm, plan.grasp_force_n) == (108.0, 40.0, 3.0)
+    assert plan.grasp_depth_offset_mm == 15.0
     assert plan.reorient_mode == "back_tilt_vertical_flip"
     assert plan.vertical_edge_offset_mm == 65.0
+
+@pytest.mark.parametrize("key, category, mode, depth", [
+    ("drink", "drink", "in_place_yaw_90", 45.0),
+    ("토마토주스", "drink", "in_place_yaw_90", 45.0),
+    ("drink_standing", "drink_standing", "in_place_yaw_90", 45.0),
+    ("drink_lying", "drink_lying", "long_axis_roll_90", 30.0),
+])
+def test_tomato_juice_profiles(planner, key, category, mode, depth):
+    plan = planner.plan_grasp(key)
+    assert plan.category == category
+    assert plan.reorient_mode == mode
+    assert (plan.open_width_mm, plan.grasp_width_mm, plan.grasp_force_n) == (95.0, 45.0, 35.0)
+    assert plan.grasp_depth_offset_mm == depth
+    assert {"drink_standing", "drink_lying"}.isdisjoint(planner.products)

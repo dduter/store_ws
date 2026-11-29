@@ -8,7 +8,7 @@ from store_robot_control.nodes.robot_demo import build_scenarios, summarize_blac
 
 
 SAFETY = ["z_min_violation", "out_of_reach", "invalid_action"]
-MOTION = ["home", "pick_place", "move_to_buffer", "restore_from_buffer", "reorient", "scan_pose"]
+MOTION = ["home", "pick_place", "move_to_buffer", "restore_from_buffer", "reorient", "scan_pose", "scan_front_pose"]
 
 
 @pytest.mark.parametrize("suite, names", [
@@ -109,3 +109,11 @@ def test_demo_runner_rejects_dual_servers_and_cancels_on_timeout():
     with pytest.raises(TimeoutError, match="목표 취소 및 정지 확인"):
         runner._send(Scenario("home", "home"))
     assert cancelled == [True]
+
+
+def test_uncalibrated_scan_front_pose_is_skipped():
+    import copy
+    cfg = copy.deepcopy(TEST_WORKSPACE)
+    cfg["poses"]["scan_front_pose_calibrated"] = False
+    names = [item.name for item in build_scenarios(cfg, "motion")]
+    assert "scan_front_pose" not in names

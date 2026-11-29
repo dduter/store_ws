@@ -23,6 +23,15 @@ class ReorientPlanningError(ValueError):
 
 
 def plan_reorient(target_pose, current_j6_deg: float, safety_guard: SafetyGuard):
+    return plan_in_place_yaw(target_pose, current_j6_deg, safety_guard)
+
+
+def plan_in_place_yaw_90(target_pose, current_j6_deg: float, safety_guard: SafetyGuard):
+    return plan_in_place_yaw(target_pose, current_j6_deg, safety_guard, yaw_delta_deg=90.0)
+
+
+def plan_in_place_yaw(target_pose, current_j6_deg: float, safety_guard: SafetyGuard,
+                      yaw_delta_deg=180.0):
     try:
         x, y, target_z, rz = map(float, target_pose)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -34,12 +43,17 @@ def plan_reorient(target_pose, current_j6_deg: float, safety_guard: SafetyGuard)
     lift_z = guard.poses["reorient_lift_z_mm"]
     if not guard.check_j6_limit(current_j6_deg):
         raise ReorientPlanningError("J6_LIMIT_VIOLATION", "현재 J6 각도가 허용 범위를 벗어났습니다.")
-    for delta in (180.0, -180.0):
-        final_j6 = current_j6_deg + delta
-        if guard.j6_min_deg < final_j6 < guard.j6_max_deg:
-            break
-    else:
-        raise ReorientPlanningError("J6_LIMIT_VIOLATION", "허용 범위 내에서 J6를 180도 회전할 수 없습니다.")
+    deltas = [
+        delta for delta in (yaw_delta_deg, -yaw_delta_deg)
+        if guard.j6_min_deg < current_j6_deg + delta < guard.j6_max_deg
+    ]
+    if not deltas:
+        raise ReorientPlanningError(
+            "J6_LIMIT_VIOLATION", f"허용 범위 내에서 J6를 {yaw_delta_deg:g}도 회전할 수 없습니다.",
+        )
+    delta = min(deltas, key=lambda value: abs(current_j6_deg + value))
+    final_j6 = current_j6_deg + delta
+    stage = "flip_180" if yaw_delta_deg == 180.0 else f"rotate_{yaw_delta_deg:g}"
     if lift_z < z:
         raise ReorientPlanningError("OUT_OF_REACH", "회전 높이가 배치 높이보다 낮습니다.")
     waypoints = [
@@ -47,7 +61,7 @@ def plan_reorient(target_pose, current_j6_deg: float, safety_guard: SafetyGuard)
         MotionWaypoint("descend", [x, y, z, rz], current_j6_deg),
         MotionWaypoint("grasp", [x, y, z, rz], current_j6_deg, action="grasp", check_grip=True),
         MotionWaypoint("lift", [x, y, lift_z, rz], current_j6_deg),
-        MotionWaypoint("flip_180", [x, y, lift_z, rz + delta], final_j6, action="move_joint_j6"),
+        MotionWaypoint(stage, [x, y, lift_z, rz + delta], final_j6, action="move_joint_j6"),
         MotionWaypoint("place", [x, y, z, rz + delta], final_j6),
         MotionWaypoint("release", [x, y, z, rz + delta], final_j6, action="release"),
         MotionWaypoint("retreat", [x, y, guard.safe_transit_z(z), rz + delta], final_j6),
@@ -57,6 +71,58 @@ def plan_reorient(target_pose, current_j6_deg: float, safety_guard: SafetyGuard)
         if not check.ok:
             raise ReorientPlanningError(check.error_code, check.message)
     return waypoints
+
+
+def plan_long_axis_roll_90(target_pose, safety_guard: SafetyGuard, lift_delta_mm=110.0,
+                           release_z_offset_mm=25.0, roll_deg=90.0):
+    guard = safety_guard
+    check = guard.validate_pose(target_pose)
+    if not check.ok:
+        raise ReorientPlanningError(check.error_code, check.message)
+    x, y, target_z, rz = check.clamped_pose
+    try:
+        lift_delta_mm, release_z_offset_mm, roll_deg = map(
+            float, (lift_delta_mm, release_z_offset_mm, roll_deg),
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ReorientPlanningError("INVALID_POSE", "회전 각도와 높이 오프셋은 숫자여야 합니다.") from exc
+    if (not all(map(isfinite, (lift_delta_mm, release_z_offset_mm, roll_deg))) or not 0.0 < roll_deg <= 100.0
+            or lift_delta_mm <= 0.0 or release_z_offset_mm < 0.0 or abs(rz) > 90.0):
+        raise ReorientPlanningError("INVALID_POSE", "길이축 회전에 필요한 각도와 높이 오프셋이 잘못되었습니다.")
+
+    z_min = guard.z_min_at(x, y)
+    z_grasp = max(z_min, target_z)
+    transit_z = guard.safe_transit_z(z_grasp)
+    lift_z = max(z_grasp + lift_delta_mm, guard.safe_transit_z_mm)
+    z_release = max(z_min + release_z_offset_mm, z_grasp + release_z_offset_mm)
+    if max(lift_z, transit_z) > guard.bounds["z_max"] or lift_z <= z_release:
+        raise ReorientPlanningError("OUT_OF_REACH", "길이축 회전에 필요한 상승 여유를 확보할 수 없습니다.")
+
+    top_down = [0.0, 180.0, rz]
+    side = 1.0 if y >= 0.0 else -1.0
+    # R_y(180°) @ R_z(rz) @ R_y(side * roll_deg)의 동등한 ZYZ 표현입니다.
+    rolled = [180.0 - rz, 180.0 - roll_deg, 180.0] if side > 0.0 else [
+        -rz, 180.0 - roll_deg, 0.0,
+    ]
+
+    def waypoint(stage, z, orientation, action="move_linear", *, check_grip=False):
+        pose = [x, y, z, orientation[2]]
+        check = guard.validate_pose(pose)
+        if not check.ok:
+            raise ReorientPlanningError(check.error_code, check.message)
+        return MotionWaypoint(stage, pose, rz, orientation, action, check_grip)
+
+    return [
+        waypoint("approach", transit_z, top_down),
+        waypoint("descend", z_grasp, top_down),
+        waypoint("grasp", z_grasp, top_down, "grasp", check_grip=True),
+        waypoint("lift", lift_z, top_down),
+        waypoint("roll_90", lift_z, rolled, "move_joint_6d"),
+        waypoint("place_rolled", z_release, rolled, "move_joint_6d"),
+        waypoint("release", z_release, rolled, "release"),
+        waypoint("lift_after_roll", lift_z, rolled, "move_joint_6d"),
+        waypoint("retreat", transit_z, top_down, "move_joint_6d"),
+    ]
 
 
 def plan_two_stage_flip(target_pose, safety_guard: SafetyGuard, flip_lift_delta_mm=90.0,

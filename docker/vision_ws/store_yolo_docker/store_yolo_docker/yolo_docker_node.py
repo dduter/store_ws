@@ -9,7 +9,7 @@ from cv_bridge import CvBridge
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from ultralytics import YOLO
 
 
@@ -22,6 +22,8 @@ class YoloDockerNode(Node):
         self.declare_parameter('conf_threshold', 0.40)
         self.declare_parameter('vest_weights_path', '/config/weights/vest_yolov8n.pt')
         self.declare_parameter('vest_conf_threshold', 0.70)
+        self._d435i_vest_estop_enabled = self.declare_parameter('d435i_vest_estop_enabled', True).value
+        self._d435i_vest_conf_threshold = self.declare_parameter('d435i_vest_conf_threshold', 0.70).value
 
         weights_path = self.get_parameter('weights_path').get_parameter_value().string_value
         self.conf_threshold = (
@@ -35,6 +37,7 @@ class YoloDockerNode(Node):
         vest_weights_path = self.get_parameter('vest_weights_path').value
         self.vest_model = self._load_model(vest_weights_path, '조끼', optional=True)
 
+        self.estop_pub = self.create_publisher(Bool, '/store/emergency_stop', 10)
         self.det_pub = self.create_publisher(String, '/store/yolo_detections', 10)
         self.vest_pub = self.create_publisher(String, '/store/vision/vest_detected', 10)
         self.health_pub = self.create_publisher(String, '/store/node_health_raw', 10)
@@ -73,8 +76,8 @@ class YoloDockerNode(Node):
         if cv2.contourArea(largest) < 100:
             return 0.0
         (_, _), (rw, rh), angle = cv2.minAreaRect(largest)
-        # 경계 사각형의 짧은 변을 가로지르도록 그리퍼 방향을 맞춘다.
-        if rw < rh:
+        # 경계 사각형의 짧은 변을 가로지르도록 그리퍼 방향(rz=0°: 짧은 변이 X축, 긴 변이 Y축)을 맞춘다.
+        if rw > rh:
             angle += 90.0
         while angle > 90.0:
             angle -= 180.0
@@ -82,14 +85,48 @@ class YoloDockerNode(Node):
             angle += 180.0
         return round(float(angle), 2)
 
-    def on_color_image(self, msg: Image) -> None:
-        if self.model is None:
-            return
-        frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-        results = self.model.predict(
-            frame, conf=self.conf_threshold, device=self.device, verbose=False
+    def _has_workspace_vest(self, model, result) -> bool:
+        if result.boxes is None:
+            return False
+        return any(
+            str(model.names.get(int(box.cls[0].item()), '')).strip().lower()
+            in ('vest', 'fluorescent_vest')
+            and float(box.conf[0].item()) >= self._d435i_vest_conf_threshold
+            for box in result.boxes
         )
-        res = results[0]
+
+    def on_color_image(self, msg: Image) -> None:
+        enabled = self._d435i_vest_estop_enabled
+        if self.model is None and (not enabled or self.vest_model is None):
+            return
+        try:
+            frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+        except Exception as exc:
+            self.get_logger().warning(f'D435i 이미지 변환 실패: {exc}')
+            return
+        res = None
+        vest_detected = False
+        try:
+            if self.model is not None:
+                threshold = min(self.conf_threshold, self._d435i_vest_conf_threshold) if enabled else self.conf_threshold
+                results = self.model.predict(frame, conf=threshold, device=self.device, verbose=False)
+                if results:
+                    res = results[0]
+                    vest_detected = enabled and self._has_workspace_vest(self.model, res)
+            if enabled and not vest_detected and self.vest_model is not None:
+                vest_results = self.vest_model.predict(
+                    frame, conf=self._d435i_vest_conf_threshold, device=self.device, verbose=False,
+                )
+                if vest_results:
+                    vest_detected = self._has_workspace_vest(self.vest_model, vest_results[0])
+        except Exception as exc:
+            self.get_logger().warning(f'D435i YOLO 추론 실패: {exc}')
+            return
+        if vest_detected:
+            self.estop_pub.publish(Bool(data=True))
+            self.get_logger().warning('D435i 작업공간에서 조끼를 감지해 비상 정지를 요청합니다.')
+        if res is None:
+            return
         h, w = frame.shape[:2]
 
         detections = []
@@ -97,7 +134,9 @@ class YoloDockerNode(Node):
             for box in res.boxes:
                 cls_id = int(box.cls[0].item())
                 cls_name = str(self.model.names.get(cls_id, cls_id))
-                conf = round(float(box.conf[0].item()), 4)
+                conf = float(box.conf[0].item())
+                if conf < self.conf_threshold:
+                    continue
                 x1, y1, x2, y2 = [int(round(v)) for v in box.xyxy[0].tolist()]
                 x1_c, y1_c = max(0, x1), max(0, y1)
                 x2_c, y2_c = min(w, x2), min(h, y2)
@@ -122,10 +161,17 @@ class YoloDockerNode(Node):
     def on_webcam_image(self, msg: Image) -> None:
         if self.vest_model is None:
             return
-        frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-        result = self.vest_model.predict(
-            frame, conf=self._vest_conf_threshold, device=self.device, verbose=False
-        )[0]
+        try:
+            frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            results = self.vest_model.predict(
+                frame, conf=self._vest_conf_threshold, device=self.device, verbose=False
+            )
+            if not results:
+                return
+            result = results[0]
+        except Exception as exc:
+            self.get_logger().warning(f'웹캠 조끼 추론 실패: {exc}')
+            return
         confidence = max(result.boxes.conf.tolist(), default=0.0) if result.boxes is not None else 0.0
         payload = {
             'detected': confidence > 0.0 and confidence >= self._vest_conf_threshold,

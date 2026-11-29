@@ -66,6 +66,8 @@ def build_scenarios(workspace_cfg, suite="all", *, target_pose=None, dest_pose=N
             # 스캔 자세의 J5는 작업 공간 설정에서 피벗 시작 각도 상한을 넘을 수 있습니다.
             Scenario("scan_pose", "scan_pose"),
         ])
+        if workspace_cfg.get("poses", {}).get("scan_front_pose_calibrated", True):
+            scenarios.append(Scenario("scan_front_pose", "scan_front_pose"))
     if suite in {"all", "estop"}:
         scenarios.append(Scenario("estop", "pick_place", a, b, "CANCELED", True, emergency_stop=True))
     return scenarios
@@ -204,7 +206,7 @@ class DemoRunner:
         if not scenario.emergency_stop:
             result = self._send(scenario)
             self._check_result(scenario, result)
-            if scenario.name == "scan_pose":
+            if scenario.name in {"scan_pose", "scan_front_pose"}:
                 # 교시한 스캔 자세에서 이탈해 첫 파지 동작을 홈 자세에서 시작합니다.
                 home = Scenario("home", "home")
                 self._check_result(home, self._send(home))

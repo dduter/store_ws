@@ -241,10 +241,14 @@ class DoosanRobotInterface:
         except (RuntimeError, ValueError, TypeError) as exc:
             raise MotionUnreachableError("정기구학 좌표를 계산하지 못했습니다.") from exc
 
-    def move_joint(self, joints_deg: list[float], vel: float, acc: float):
+    def move_joint(self, joints_deg: list[float], vel: float, acc: float, *,
+                   simulated_pose: list[float] | None = None):
         joints = self._six_values(joints_deg, "movej")
         if self._dry_run:
-            self._pose[5] += joints[5] - self._joints[5]
+            if simulated_pose is None:
+                self._pose[5] += joints[5] - self._joints[5]
+            else:
+                self.set_simulated_reference_pose(simulated_pose)
             self._joints = joints
             return
         self._check_result(self._api.movej(
@@ -272,6 +276,9 @@ class DoosanRobotInterface:
             self._posx(pose), vel=vel, acc=acc, ref=self._api.DR_BASE,
             mod=self._api.DR_MV_MOD_ABS,
         ), "movel")
+        self.verify_cartesian_arrival(pose)
+
+    def verify_cartesian_arrival(self, pose: list[float]):
         actual = self.get_current_pose_6d()
         distance = dist(actual[:3], pose[:3])
         if distance > self._arrival_tolerance_mm:

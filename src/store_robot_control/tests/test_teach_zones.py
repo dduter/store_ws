@@ -46,3 +46,29 @@ def test_display_tier_rejects_fourth_slot_append(monkeypatch):
     with pytest.raises(ValueError, match="최대 3슬롯"):
         _update_workspace("6", workspace, [10, -20, 30, 15, 180, 40], [])
     assert len(workspace["zones"]["display_tiers"]["tier_1"]) == 3
+
+
+def test_teach_menu_8_saves_non_top_down_scan(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    import yaml
+
+    from store_robot_control.nodes.teach_zones import _teach
+
+    path = tmp_path / "workspace_zones.yaml"
+    path.write_text("poses: {}\n")
+    pose = [350, 0, 220, 10, 90, 20]
+    joints = [0, -10, 100, 0, 0, 0]
+    api = SimpleNamespace(
+        DR_BASE=0, get_robot_mode=lambda: 0,
+        get_current_posx=lambda **kwargs: (pose, 0),
+        get_current_posj=lambda: joints,
+    )
+    choices = iter(["8", "q"])
+    monkeypatch.setattr("builtins.input", lambda _: next(choices))
+    _teach(api, path)
+    assert "8. 진열대 정면 스캔 자세 (scan_front_pose)" in capsys.readouterr().out
+    assert yaml.safe_load(path.read_text())["poses"] == {
+        "scan_front_pose_cartesian": pose, "scan_front_pose_joint_deg": joints,
+        "scan_front_pose_calibrated": True,
+    }

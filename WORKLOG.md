@@ -1196,3 +1196,28 @@
   - 라이브 ROS 2(`ROS_DOMAIN_ID=40`) 6노드 통합 E2E (`realsense_node` + 실제 USB `/dev/video0` `webcam_node` + `perception_node` + `yolo_docker_node` 브리지 + `mock_robot` + `web_ui_node`) 통과 (`realsense 5.0 FPS`, `webcam 10.0 FPS`, 6개 하트비트, `ScanWorkspace` 3D 좌표·한글 품목명·`product_back`·`checkout`/`disposal` 컨테이너 반환 확인)
   - Codex 크로스모델 리뷰 `[P1]` 0건, `[P2]` 주요 지적 5건 반영 완료.
 - **후속 조치**: 비전 팀원에게 수정 요약 공유 및 실물 D435i 연결 후 `realsense2_camera` + Docker YOLO(`config/weights/products_yolov8n.pt`) 실기 좌표 정밀도(±5 mm) 교차 확인.
+
+
+---
+
+## 2026-11-29 13:15 — 비전 파트 협의 반영: 토마토주스 90° 회전·롤링, `product_back` 3D 크기 역추정, `scan_front_pose`, D435i `vest` 비상정지 분리
+
+- **목표 / 배경**: 비전 팀 회신(`토마토주스 500ml PET Ø63×208 mm / 530~550 g`, `vest` 카메라별 역할 분리 합의) 및 신규 요구사항 4건(`product_back` Depth 3D 크기 역추정 연계·안전 폴백 보완, 세워진/누워진 주스 전용 90° 회전·롤링 모션, `flip_zone` 반전 후 `scan_pose` 재확인 시퀀스, 진열대 정면 촬영 포즈 `scan_front_pose`)을 실물 로봇 비접촉(비전 팀 로봇 사용 중) 상태에서 구현·검증·백업함 (`store_interfaces` 및 빼빼로/포스틱 확정값 100% 보존).
+- **담당 에이전트**:
+  - **Codex (`codex exec -s workspace-write` & `codex exec -s read-only`)**: `in_place_yaw_90`·`long_axis_roll_90` 경로 계획 및 `executor_node`/`mock_robot` 실행, `scan_front_pose` 지원 및 `teach_zones` 8번 메뉴, `catalog_utils` 3D 크기 역추정·주스 자세 판별, `yolo_docker_node`/`perception_node`의 D435i `vest` → `/store/emergency_stop` 분리, 단위 테스트 66건 확충 및 크로스모델 리뷰 수행.
+  - **Antigravity**: 어제 남아있던 백그라운드 실기 태스크 4개 종료(비전 팀 `ROS_DOMAIN_ID=40` 충돌 방지), 전체 아키텍처·카탈로그 계층 설계(`drink_standing`/`drink_lying`을 `categories:` 하위에 배치해 LLM 소매 목록 비오염), Codex 리뷰 `[P1]` 2건 및 `[P2]` 4건 전건 해결 및 회귀 테스트 추가, 격리 환경 빌드·전체 446개 테스트 검증·Git 백업.
+- **시행착오 및 해결 내역**:
+  - **OpenCV `minAreaRect` 90° 축 반전 버그 (`[P1]`)**: 기존 `yolo_docker_node._estimate_yaw_deg()`가 `if rw < rh: angle += 90.0`을 사용해 OpenCV 4.11 기준 세로 직사각형(`88×162`, 실기 `rz=0°`)에 `90°`를, 가로 직사각형(`162×88`, 실기 `rz=90°`)에 `0°`를 출력하여 누운 병의 `toolY` 롤링 시 세로로 세워질 위험이 있었음 → 실측 검증 후 `if rw > rh: angle += 90.0`으로 수정해 짧은 변(`toolX`)·긴 축(`toolY`) 규약을 실기 로봇 `rz=0°`와 100% 일치시킴.
+  - **미교시 `scan_front_pose` 실기 오이동 방지 (`[P1]`)**: 진열대 도착 전 임시 `scan_front_pose_joint_deg`가 실기 `executor_node`나 `robot_demo`에서 실행될 위험 → `scan_front_pose_calibrated: false` 플래그를 도입해 실기(`dry_run=false`) 및 `robot_demo`에서는 미교시 시 차단/스킵하고, `teach_zones` 8번으로 실제 교시 저장 시 자동으로 `true`로 전환되도록 안전 가드 추가.
+  - **빼빼로 vs 누운 주스 치수 겹침 오분류 (`[P2]`)**: `80×180 mm`가 `drink_lying`(`35 N`)으로 오분류되어 빼빼로를 파손할 위험 → `drink_lying` 상부 조건을 `short ≤ 74 mm, long ≥ 185 mm, aspect ≥ 2.6`(토마토주스 실측 `63×208 mm`, 비율 `3.30`)으로 조여 빼빼로(`88×162 mm`, 비율 `1.84`)와 겹침을 원천 제거.
+  - **`product_back` 폴백 파지력 보존 (`[P2]`)**: `grasp_width_mm`은 `40.0 mm`로 넓혀 63 mm 주스까지 접촉 가능하게 하되, `grasp_force_n`은 검증된 RG2 최소 힘 `3.0 N`으로 유지해 미식별 빼빼로 구겨짐을 방지.
+  - **비상정지 감지 노드 예외/오탐 방어 (`[P2]`)**: `yolo_docker_node`의 이미지 변환·빈 추론 결과 예외 처리 추가, `perception_node.on_yolo`에서 `bool`/`>1.0` 비정상 `conf` 값 차단.
+- **세부 변경 내역**:
+  - `config/products_catalog.yaml`, `config/control_params.yaml`, `config/workspace_zones.yaml`: 토마토주스(`drink`/`drink_standing`/`drink_lying`)·`product_back`(`40 mm / 3.0 N`)·`long_axis_roll` 파라미터·`scan_front_pose`(`calibrated: false`) 추가.
+  - `src/store_robot_control/`: `reorient_motion.py`(`plan_in_place_yaw_90`, `plan_long_axis_roll_90`), `executor_node.py`, `mock_robot.py`, `dsr_interface.py`, `teach_zones.py`(8번 메뉴), `robot_demo.py`, 단위 테스트 일체.
+  - `src/store_vision/` & `docker/vision_ws/store_yolo_docker/`: `catalog_utils.py`(3D 크기 역추정·주스 자세 구분·`load_scan_front_pose_6d`), `perception_node.py`, `yolo_docker_node.py`(짧은 변 `yaw` 수정·D435i `vest` → `/store/emergency_stop` 분리·예외 보호), 단위 테스트 일체.
+- **검증 결과**:
+  - `colcon build --symlink-install --packages-select store_robot_control store_vision` 성공
+  - 격리 환경(`ROS_DOMAIN_ID=137`, `ROS_AUTOMATIC_DISCOVERY_RANGE=OFF`) `pytest` 전체 통과 (로봇 + 비전 + 웹 UI)
+  - Codex 크로스모델 리뷰 `[P1]` 2건·`[P2]` 4건 전건 해결, 실물 로봇(`/dsr01`) 비접촉 준수.
+- **후속 조치**: 진열대 도착 후 `teach_zones` 8번(`scan_front_pose`)·6번(`display_tiers`) 실측, 비전 팀 로봇 사용 종료 후 토마토주스 실물로 `in_place_yaw_90`·`long_axis_roll_90` 실기 검증 진행.

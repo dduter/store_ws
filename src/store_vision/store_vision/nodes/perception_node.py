@@ -11,7 +11,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from store_interfaces.msg import ContainerPose, DetectedProduct, NodeHealth
 from store_interfaces.srv import ScanWorkspace
 
@@ -19,6 +19,10 @@ from store_vision.core.catalog_utils import (
     find_config_dir,
     load_catalog_index,
     load_default_containers,
+    estimate_bbox_dimensions_mm,
+    infer_drink_posture,
+    infer_product_from_dimensions,
+    load_scan_front_pose_6d,
     load_scan_pose_6d,
     lookup_catalog,
 )
@@ -47,6 +51,7 @@ class PerceptionNode(Node):
             ('depth_topic', '/camera/aligned_depth_to_color/image_raw'),
             ('camera_info_topic', '/camera/color/camera_info'),
             ('vlm_enabled', True), ('vlm_model', 'gpt-4o'), ('vlm_timeout_sec', 12.0),
+            ('d435i_vest_estop_enabled', True), ('d435i_vest_conf_threshold', 0.70),
             ('layer_gap_mm', 25.0), ('heartbeat_period_sec', 2.0),
             ('fx', 615.0), ('fy', 615.0), ('cx', 320.0), ('cy', 240.0),
         ])
@@ -61,6 +66,10 @@ class PerceptionNode(Node):
         self._catalog = load_catalog_index(catalog_path)
         self._containers = load_default_containers(zones_path)
         self._scan_transform = pose_6d_to_matrix(load_scan_pose_6d(zones_path))
+        self._scan_front_transform = pose_6d_to_matrix(load_scan_front_pose_6d(zones_path))
+        self._d435i_vest_estop_enabled = param('d435i_vest_estop_enabled').value
+        self._d435i_vest_conf_threshold = param('d435i_vest_conf_threshold').value
+        self._estop_pub = self.create_publisher(Bool, '/store/emergency_stop', 10)
         self._t_gripper2camera = self._load_calibration(calibration_path)
         self._vlm_enabled = param('vlm_enabled').value
         self._vlm_model = param('vlm_model').value
@@ -124,7 +133,7 @@ class PerceptionNode(Node):
             self.get_logger().error(f'카메라 보정 행렬을 읽지 못했습니다 ({path}). {exc}')
             return None
 
-    def _base_to_gripper(self) -> np.ndarray:
+    def _base_to_gripper(self, zone='all') -> np.ndarray:
         client = self._pose_client
         if client is not None and client.service_is_ready():
             try:
@@ -141,6 +150,8 @@ class PerceptionNode(Node):
             except (RuntimeError, ValueError) as exc:
                 self.get_logger().warning(f'로봇 자세 조회 실패. {exc}')
             self.get_logger().warning('로봇 자세를 받지 못해 설정된 스캔 자세를 사용합니다.')
+        if zone in ('shelf_front', 'front'):
+            return self._scan_front_transform
         return self._scan_transform
 
     def on_yolo(self, msg: String) -> None:
@@ -152,6 +163,20 @@ class PerceptionNode(Node):
         except (ValueError, KeyError, TypeError) as exc:
             self.get_logger().warning(f'YOLO 검출 메시지 오류. {exc}')
             return
+        if self._d435i_vest_estop_enabled:
+            for detection in detections:
+                if not isinstance(detection, dict) or str(detection.get('class_name', '')).strip().lower() not in (
+                    'vest', 'fluorescent_vest',
+                ):
+                    continue
+                raw_conf = detection.get('conf', 0.0)
+                if type(raw_conf) not in (int, float):
+                    continue
+                confidence = float(raw_conf)
+                if np.isfinite(confidence) and self._d435i_vest_conf_threshold <= confidence <= 1.0:
+                    self._estop_pub.publish(Bool(data=True))
+                    self.get_logger().warning('D435i 작업공간에서 조끼를 감지해 비상 정지를 요청합니다.')
+                    break
         with self._lock:
             self._latest_detections = detections
 
@@ -237,13 +262,13 @@ class PerceptionNode(Node):
         height, width = depth.shape
         if not has_camera_info:
             cx, cy = width / 2.0, height / 2.0
-        t_base2gripper = self._base_to_gripper()
+        t_base2gripper = self._base_to_gripper(request.zone)
         items = []
         for idx, det in enumerate(detections):
             if not isinstance(det, dict):
                 continue
             yolo_cls = str(det.get('class_name', '')).strip()
-            if not yolo_cls or yolo_cls.lower() == 'vest':
+            if not yolo_cls or yolo_cls.lower() in ('vest', 'fluorescent_vest'):
                 continue
             try:
                 x1, y1, x2, y2 = bbox = [int(value) for value in det['bbox_px']]
@@ -269,14 +294,27 @@ class PerceptionNode(Node):
             backside = bool(det.get('is_backside', False)) or yolo_cls.lower() == 'product_back'
             info = lookup_catalog(self._catalog, yolo_cls)
             unknown_backside = backside and (not info or yolo_cls.lower() == 'product_back')
+            product_name = info.get('name') or info.get('display_name') or yolo_cls
             if unknown_backside:
-                info = lookup_catalog(self._catalog, 'product_back')
+                try:
+                    short_mm, long_mm = estimate_bbox_dimensions_mm(bbox, depth_mm, fx, fy)
+                except (ValueError, OverflowError):
+                    product_name = 'product_back'
+                else:
+                    product_name = infer_product_from_dimensions(
+                        short_mm, long_mm, view_zone=request.zone,
+                        bbox_aspect_h_over_w=(y2 - y1) / (x2 - x1),
+                    ) or 'product_back'
+                info = lookup_catalog(self._catalog, product_name)
+                yolo_cls = 'product_back'
+            elif yolo_cls.lower() in ('drink_front', 'drink'):
+                product_name = infer_drink_posture(bbox, depth_mm, fx, fy, view_zone=request.zone)
+                info = lookup_catalog(self._catalog, product_name) or info
+                yolo_cls = 'drink_front'
+            else:
+                yolo_cls = info.get('yolo_class', yolo_cls)
             product = DetectedProduct(
-                track_id=f'det_{idx}',
-                yolo_class='product_back' if unknown_backside else info.get('yolo_class', yolo_cls),
-                product_name='product_back' if unknown_backside else (
-                    info.get('name') or info.get('display_name') or yolo_cls
-                ),
+                track_id=f'det_{idx}', yolo_class=yolo_cls, product_name=product_name,
                 is_backside=backside, confidence=confidence, bbox_px=bbox,
                 # 파지 깊이 보정은 로봇 실행기가 적용한다. Z는 표면 높이(mm)로 전달한다.
                 pose_3d_base=[*p_base.tolist(), base_rz],

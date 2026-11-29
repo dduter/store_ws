@@ -28,6 +28,10 @@ safety:
     z_max: 400.0
   max_radial_reach_mm: 760.0
 poses:
+  # 진열대 확보 후 teach_zones 8번으로 정면 촬영 자세 실측 교체 필요 (실측 전 실기 이동 차단)
+  scan_front_pose_calibrated: false
+  scan_front_pose_joint_deg: [0.0, -10.0, 100.0, 0.0, 0.0, 0.0]
+  scan_front_pose_cartesian: [350.0, 0.0, 220.0, 0.0, 90.0, 0.0]
   home_joint_deg:
   - 0.00029605263262055814
   - 0.005118857603520155

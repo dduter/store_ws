@@ -12,6 +12,9 @@ motion:
   apply_grasp_depth_offset: true
 
 reorient:
+  long_axis_roll_deg: 90.0
+  long_axis_lift_delta_mm: 110.0
+  long_axis_release_z_offset_mm: 25.0
   gentle_tilt_deg: 40.0
   flip_lift_delta_mm: 90.0
   release_clearance_mm: 55.0

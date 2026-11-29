@@ -16,7 +16,8 @@ from ..core.blackbox_log import BlackboxLogger
 from ..core.grasp_planner import GraspPlanner
 from ..core.reorient_motion import (
     ReorientPlanningError, plan_back_tilt_vertical_flip, plan_edge_pivot_flip,
-    plan_gentle_flip, plan_reorient, plan_two_stage_flip,
+    plan_gentle_flip, plan_in_place_yaw_90, plan_long_axis_roll_90,
+    plan_reorient, plan_two_stage_flip,
 )
 from ..core.safety_guard import SafetyGuard, load_settings
 from ..hardware.dsr_interface import DoosanRobotInterface, MotionUnreachableError, linear_j6_delta
@@ -61,6 +62,11 @@ class ExecutorNode(Node):
         self._slow_velocity = float(motion.get("slow_velocity", 30.0))
         self._slow_acceleration = float(motion.get("slow_acceleration", 30.0))
         reorient = settings.get("reorient", {})
+        self._long_axis_roll = {
+            "roll_deg": float(reorient.get("long_axis_roll_deg", 90.0)),
+            "lift_delta_mm": float(reorient.get("long_axis_lift_delta_mm", 110.0)),
+            "release_z_offset_mm": float(reorient.get("long_axis_release_z_offset_mm", 25.0)),
+        }
         self._gentle_tilt_deg = float(reorient.get("gentle_tilt_deg", 40.0))
         self._flip_lift_delta_mm = float(reorient.get("flip_lift_delta_mm", 90.0))
         self._release_clearance_mm = float(reorient.get("release_clearance_mm", 55.0))
@@ -347,10 +353,15 @@ class ExecutorNode(Node):
         self._check_interruption(handle)
         self._move_linear(pose)
 
-    def _move_joint(self, joints):
+    def _move_joint(self, joints, simulated_pose=None):
         if not self._guard.check_j6_limit(joints[5]):
             raise TaskFailure("J6_LIMIT_VIOLATION", True)
-        self._robot.move_joint(joints, self._velocity, self._acceleration)
+        if simulated_pose is None:
+            self._robot.move_joint(joints, self._velocity, self._acceleration)
+        else:
+            self._robot.move_joint(
+                joints, self._velocity, self._acceleration, simulated_pose=simulated_pose,
+            )
 
     def _move_linear_6d(self, handle, pose, vel=None, acc=None):
         current, predicted = self._robot.predict_linear_j6(pose)
@@ -371,13 +382,41 @@ class ExecutorNode(Node):
                        grasp.open_width_mm, grasp.grasp_force_n)
             raise TaskFailure("GRASP_FAIL", True)
 
-    def _execute_two_stage_flip(self, handle, waypoints, grasp, open_args, move_args):
+    def _execute_oriented_waypoints(self, handle, waypoints, grasp, open_args, move_args):
         def move(pose):
             self._move_linear_6d(handle, pose)
 
         def approach(pose):
             self._raise_for_approach(handle, pose, move)
             move(pose)
+
+        joint_targets = None
+
+        def plan_joint_moves():
+            reference = self._robot.get_current_joints()
+            targets = []
+            for waypoint in waypoints:
+                if waypoint.action != "move_joint_6d":
+                    continue
+                pose = [*waypoint.pose[:3], *waypoint.orientation_zyz]
+                self._check_interruption(handle)
+                joints = self._robot.solve_continuous_ik(
+                    pose, reference, j6_limits=(self._guard.j6_min_deg, self._guard.j6_max_deg),
+                    max_joint_deltas=(35.0, 90.0, 95.0, 110.0, 185.0, 110.0),
+                )
+                if joints is None:
+                    raise ReorientPlanningError("OUT_OF_REACH", "길이축 회전의 연속 관절 해가 없습니다.")
+                self._check_joint_path_fkin(reference, joints)
+                targets.append(joints)
+                reference = joints
+            return iter(targets)
+
+        def move_oriented_joint(joints, pose):
+            self._check_joint_path_fkin(self._robot.get_current_joints(), joints)
+            self._check_interruption(handle)
+            self._move_joint(joints, pose)
+            self._check_interruption(handle)
+            self._robot.verify_cartesian_arrival(pose)
 
         total = len(waypoints) + 1
         self._step(handle, "open_gripper", 1, total, self._gripper.open_mm, *open_args)
@@ -391,6 +430,13 @@ class ExecutorNode(Node):
                 self._step(handle, waypoint.stage, index, total, self._gripper.open_mm, *open_args)
             else:
                 pose = [*waypoint.pose[:3], *waypoint.orientation_zyz]
+                if waypoint.action == "move_joint_6d":
+                    if joint_targets is None:
+                        # 들어 올린 자세에서 배치와 복귀 경로까지 먼저 확인합니다.
+                        joint_targets = plan_joint_moves()
+                    self._step(handle, waypoint.stage, index, total, move_oriented_joint,
+                               next(joint_targets), pose)
+                    continue
                 command = approach if waypoint.stage == "approach" else move
                 self._step(handle, waypoint.stage, index, total, command, pose)
                 if waypoint.stage in {"approach", "reapproach_stage2"}:
@@ -735,7 +781,7 @@ class ExecutorNode(Node):
     def _execute_grasp_task(self, handle, action, goal, grasp):
         if action == "reorient" and grasp.reorient_mode not in {
             "edge_pivot_flip", "gentle_flip", "two_stage_flip", "in_place_yaw_180", "flip_180_in_place",
-            "back_tilt_vertical_flip",
+            "back_tilt_vertical_flip", "in_place_yaw_90", "long_axis_roll_90",
         }:
             raise TaskFailure("INVALID_ACTION", False)
         target = self._checked_pose(goal["target_pose"])
@@ -759,10 +805,18 @@ class ExecutorNode(Node):
                 return
             if grasp.reorient_mode == "two_stage_flip":
                 waypoints = plan_two_stage_flip(target, self._guard)
-                self._execute_two_stage_flip(handle, waypoints, grasp, open_args, move_args)
+                self._execute_oriented_waypoints(handle, waypoints, grasp, open_args, move_args)
                 return
-            _, expected_j6 = self._predict_j6_after_linear(target[3])
-            waypoints = plan_reorient(target, expected_j6, self._guard)
+            if grasp.reorient_mode == "long_axis_roll_90":
+                waypoints = plan_long_axis_roll_90(target, self._guard, **self._long_axis_roll)
+                self._execute_oriented_waypoints(handle, waypoints, grasp, open_args, move_args)
+                return
+            yaw_planner = plan_in_place_yaw_90 if grasp.reorient_mode == "in_place_yaw_90" else plan_reorient
+            if grasp.reorient_mode == "in_place_yaw_90" and not self._dry_run:
+                _, expected_j6 = self._robot.predict_linear_j6([*target[:3], 0.0, 180.0, target[3]])
+            else:
+                _, expected_j6 = self._predict_j6_after_linear(target[3])
+            waypoints = yaw_planner(target, expected_j6, self._guard)
             above_target = waypoints[0].pose
             self._step(handle, "open_gripper", 0, len(waypoints), self._gripper.open_mm, *open_args)
             total = len(waypoints)
@@ -771,12 +825,12 @@ class ExecutorNode(Node):
             self._step(handle, "grasp", 3, total, self._gripper.move_mm, *move_args)
             self._verify_grasp(handle, grasp, above_target)
             self._step(handle, "lift", 4, total, self._move_linear, waypoints[3].pose)
-            # 직선 접근 중 J6가 변할 수 있어 회전 직전에 180도 경로를 다시 확인합니다.
+            # 직선 접근 중 J6가 변할 수 있어 회전 직전에 회전 경로를 다시 확인합니다.
             joints = self._robot.get_current_joints()
             if joints[5] != expected_j6:
-                waypoints = plan_reorient(target, joints[5], self._guard)
+                waypoints = yaw_planner(target, joints[5], self._guard)
             joints[5] = waypoints[4].j6_deg
-            self._step(handle, "flip_180", 5, total, self._move_joint, joints)
+            self._step(handle, waypoints[4].stage, 5, total, self._move_joint, joints)
             self._step(handle, "place", 6, total, self._move_linear, waypoints[5].pose)
             self._step(handle, "release", 7, total, self._gripper.open_mm, *open_args)
             self._step(handle, "retreat", 8, total, self._move_linear, waypoints[7].pose)
@@ -948,11 +1002,18 @@ class ExecutorNode(Node):
             if not owns_robot:
                 raise TaskFailure("BUSY", False)
             self._check_interruption(handle)
-            if action in {"home", "scan_pose"}:
-                joints = self._guard.poses[f"{action}_joint_deg"]
-                self._step(handle, action, 1, 1, self._move_joint, joints)
-                if self._dry_run:
-                    self._robot.set_simulated_reference_pose(self._guard.poses[f"{action}_cartesian"])
+            if action in {"home", "scan_pose", "scan_front_pose"}:
+                if (action == "scan_front_pose" and not self._dry_run
+                        and not self._guard.poses.get("scan_front_pose_calibrated", False)):
+                    self.get_logger().warning(
+                        "진열대 정면 스캔 자세(scan_front_pose)가 실측 교시되지 않았습니다. teach_zones 8번으로 저장하세요."
+                    )
+                    raise TaskFailure("INVALID_ACTION", False)
+                joints = self._guard.poses.get(f"{action}_joint_deg")
+                pose = self._guard.poses.get(f"{action}_cartesian")
+                if joints is None or pose is None:
+                    raise TaskFailure("INVALID_ACTION", False)
+                self._step(handle, action, 1, 1, self._move_joint, joints, pose)
             elif action in TRANSFER_ACTIONS or action == "reorient":
                 try:
                     grasp = self._grasp.plan_grasp(

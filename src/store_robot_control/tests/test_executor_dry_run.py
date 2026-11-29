@@ -99,7 +99,7 @@ def test_doosan_simulated_pose_and_joints():
 
 
 @pytest.mark.parametrize("action", [
-    "home", "scan_pose", "pick_place", "move_to_buffer", "restore_from_buffer", "reorient",
+    "home", "scan_pose", "scan_front_pose", "pick_place", "move_to_buffer", "restore_from_buffer", "reorient",
 ])
 def test_all_actions(node, action, tmp_path):
     poses = node._guard.poses
@@ -109,9 +109,11 @@ def test_all_actions(node, action, tmp_path):
     assert result.error_code == "OK"
     assert not result.stopped_for_safety
     assert handle.status == "succeeded"
-    if action in {"home", "scan_pose"}:
+    if action in {"home", "scan_pose", "scan_front_pose"}:
         pose = poses[f"{action}_cartesian"]
         assert list(result.final_pose) == [*pose[:3], pose[5]]
+        assert node._robot.get_current_pose_6d() == pose
+        assert node._robot.get_current_joints() == poses[f"{action}_joint_deg"]
         assert handle.feedback == [action]
     elif action == "reorient":
         assert handle.feedback == [
@@ -1205,3 +1207,62 @@ def test_back_tilt_vertical_flip_rotates_tilt_axis_with_rz(node, monkeypatch):
     assert ik_poses[2][3:] == pytest.approx([0.0, 180.0, 25.0])
     assert ik_poses[3][3:] == pytest.approx([65.0, -135.0, 90.0])
     assert ik_poses[4][3:] == pytest.approx([0.0, 180.0, 25.0])
+
+@pytest.mark.parametrize("category, stage, joint_moves", [
+    ("drink_standing", "rotate_90", 0),
+    ("drink_lying", "roll_90", 4),
+])
+def test_drink_reorient_dry_run_and_mock_parity(node, tmp_path, monkeypatch, category, stage, joint_moves):
+    from store_robot_control.nodes.mock_robot import MockRobot
+
+    mock = MockRobot(parameter_overrides=[
+        Parameter("config_dir", value=str(make_test_config_dir(tmp_path))),
+        Parameter("step_delay_sec", value=0.0),
+        Parameter("log_dir", value=str(tmp_path)),
+    ])
+    checks = []
+    check_path = node._check_joint_path_fkin
+
+    def record_check(start, end):
+        checks.append((start, end))
+        check_path(start, end)
+
+    monkeypatch.setattr(node, "_check_joint_path_fkin", record_check)
+    try:
+        target = [350.0, -20.0, 150.0, 25.0]
+        executor_goal = GoalHandle("reorient", target=target, category=category)
+        mock_goal = GoalHandle("reorient", target=target, category=category)
+        executor_result = run_goal(node, executor_goal)
+        mock_result = run_goal(mock, mock_goal)
+        assert executor_result.success and mock_result.success
+        assert list(executor_result.final_pose) == list(mock_result.final_pose)
+        assert node._robot.get_current_joints()[5] == mock._j6
+        assert executor_goal.feedback == ["open_gripper", *mock_goal.feedback]
+        assert stage in executor_goal.feedback
+        assert len(checks) == 2 * joint_moves
+
+        for server in (node, mock):
+            assert run_goal(server, GoalHandle("scan_pose")).success
+            front = run_goal(server, GoalHandle("scan_front_pose"))
+            assert front.success and list(front.final_pose) == [350.0, 0.0, 220.0, 0.0]
+            server._guard.poses.pop("scan_front_pose_cartesian")
+        for server in (node, mock):
+            missing = run_goal(server, GoalHandle("scan_front_pose"))
+            assert missing.error_code == "INVALID_ACTION"
+            assert not missing.stopped_for_safety
+    finally:
+        mock.destroy_node()
+
+def test_long_axis_roll_rejects_unsafe_intermediate_z_before_joint_move(node, monkeypatch):
+    def unsafe_intermediate(joints):
+        return [350.0, 20.0, 0.0, 0.0, 90.0, 0.0]
+
+    joint_moves = []
+    monkeypatch.setattr(node._robot, "predict_forward_pose", unsafe_intermediate)
+    monkeypatch.setattr(node._robot, "move_joint", lambda *args, **kwargs: joint_moves.append(args))
+    handle = GoalHandle("reorient", category="drink_lying")
+    result = run_goal(node, handle)
+    assert result.error_code == "Z_MIN_VIOLATION"
+    assert result.stopped_for_safety
+    assert handle.feedback[-1] == "lift"
+    assert not joint_moves

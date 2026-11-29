@@ -20,9 +20,11 @@ from ..core.blackbox_log import BlackboxLogger
 from ..core.grasp_planner import GraspPlanner
 from ..core.reorient_motion import (
     MotionWaypoint, ReorientPlanningError, plan_back_tilt_vertical_flip, plan_edge_pivot_flip,
-    plan_gentle_flip, plan_reorient, plan_two_stage_flip,
+    plan_gentle_flip, plan_in_place_yaw_90, plan_long_axis_roll_90,
+    plan_reorient, plan_two_stage_flip,
 )
 from ..core.safety_guard import SafetyGuard, load_settings
+from ..hardware.dsr_interface import linear_j6_delta
 
 
 ACTION_NAME = "/store/execute_robot_task"
@@ -44,8 +46,8 @@ def find_config_dir():
 
 
 class MockRobot(Node):
-    def __init__(self):
-        super().__init__("mock_robot")
+    def __init__(self, *, parameter_overrides=None):
+        super().__init__("mock_robot", parameter_overrides=parameter_overrides)
         config_dir = Path(self.declare_parameter("config_dir", str(find_config_dir())).value).resolve()
         settings = load_settings(config_dir / "control_params.yaml")
         self._reorient = settings.get("reorient", {})
@@ -71,6 +73,7 @@ class MockRobot(Node):
         self._remote = False
         self._stop_reason = None
         self._pose, self._j6 = self._fixed_pose("home")
+        self._orientation_zyz = self._guard.poses["home_cartesian"][3:]
         self._callback_group = ReentrantCallbackGroup()
         self._action = ActionServer(
             self, ExecuteRobotTask, ACTION_NAME, execute_callback=self.execute_callback,
@@ -164,12 +167,14 @@ class MockRobot(Node):
         return check.clamped_pose
 
     def _waypoints(self, action, target, destination, grasp_plan):
-        if action in {"home", "scan_pose"}:
+        if action in {"home", "scan_pose", "scan_front_pose"}:
+            if any(self._guard.poses.get(f"{action}_{key}") is None for key in ("cartesian", "joint_deg")):
+                raise ReorientPlanningError("INVALID_ACTION", "고정 자세 설정이 없습니다.")
             pose, j6 = self._fixed_pose(action)
             if not self._guard.check_j6_limit(j6):
                 raise ReorientPlanningError("J6_LIMIT_VIOLATION", "고정 자세의 J6 각도가 허용 범위를 벗어났습니다.")
             # 고정 관절 자세의 Cartesian 참조값은 작업 좌표 제한을 적용하지 않습니다.
-            return [MotionWaypoint(action, pose, j6)]
+            return [MotionWaypoint(action, pose, j6, self._guard.poses[f"{action}_cartesian"][3:])]
 
         guard = self._guard
         target = self._checked_pose(target)
@@ -272,6 +277,24 @@ class MockRobot(Node):
                 )
             if grasp_plan.reorient_mode == "two_stage_flip":
                 return plan_two_stage_flip(target, guard)
+            if grasp_plan.reorient_mode in {"long_axis_roll_90", "in_place_yaw_90"}:
+                delta = linear_j6_delta(
+                    [*self._pose[:3], *self._orientation_zyz], [*target[:3], 0.0, 180.0, target[3]],
+                )
+                approach_j6 = self._j6 + delta
+                if not all(guard.check_j6_limit(j6) for j6 in (self._j6, approach_j6)):
+                    raise ReorientPlanningError("J6_LIMIT_VIOLATION", "접근 중 J6 각도가 허용 범위를 벗어납니다.")
+                if grasp_plan.reorient_mode == "in_place_yaw_90":
+                    return plan_in_place_yaw_90(target, approach_j6, guard)
+                waypoints = plan_long_axis_roll_90(
+                    target, guard,
+                    roll_deg=float(self._reorient.get("long_axis_roll_deg", 90.0)),
+                    lift_delta_mm=float(self._reorient.get("long_axis_lift_delta_mm", 110.0)),
+                    release_z_offset_mm=float(self._reorient.get("long_axis_release_z_offset_mm", 25.0)),
+                )
+                for waypoint in waypoints:
+                    waypoint.j6_deg = approach_j6
+                return waypoints
             # 모의 로봇은 역기구학 대신 접근 시 사용할 J6 각도를 정합니다.
             j6 = self._j6
             if not any(guard.j6_min_deg < j6 + delta < guard.j6_max_deg for delta in (180.0, -180.0)):
@@ -352,7 +375,7 @@ class MockRobot(Node):
                 else:
                     error_code, stopped_for_safety = self._interruption(goal_handle)
                 action = request.action_type
-                if not error_code and action not in TRANSFER_ACTIONS | {"reorient", "scan_pose", "home"}:
+                if not error_code and action not in TRANSFER_ACTIONS | {"reorient", "scan_pose", "scan_front_pose", "home"}:
                     error_code = "INVALID_ACTION"
                 if not error_code:
                     if action in TRANSFER_ACTIONS or action == "reorient":
@@ -362,6 +385,7 @@ class MockRobot(Node):
                     if action == "reorient" and grasp_plan.reorient_mode not in {
                         "edge_pivot_flip", "gentle_flip", "two_stage_flip", "in_place_yaw_180",
                         "flip_180_in_place", "back_tilt_vertical_flip",
+                        "in_place_yaw_90", "long_axis_roll_90",
                     }:
                         error_code = "INVALID_ACTION"
                         waypoints = []
@@ -380,11 +404,12 @@ class MockRobot(Node):
                         if error_code:
                             break
                         self._pose, self._j6 = waypoint.pose, waypoint.j6_deg
+                        self._orientation_zyz = waypoint.orientation_zyz or [0.0, 180.0, self._pose[3]]
                         goal_handle.publish_feedback(ExecuteRobotTask.Feedback(
                             stage=waypoint.stage, progress=index / len(waypoints),
                         ))
             except ReorientPlanningError as exc:
-                error_code, stopped_for_safety = exc.error_code, True
+                error_code, stopped_for_safety = exc.error_code, exc.error_code != "INVALID_ACTION"
             except ValueError:
                 error_code, stopped_for_safety = "INVALID_GRASP", False
             except Exception as exc:

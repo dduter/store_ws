@@ -1,11 +1,14 @@
 from pathlib import Path
 import ast
 
+import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 from store_robot_control.core.reorient_motion import (
     ReorientPlanningError, plan_back_tilt_vertical_flip, plan_edge_pivot_flip,
-    plan_gentle_flip, plan_reorient, plan_two_stage_flip,
+    plan_gentle_flip, plan_in_place_yaw_90, plan_long_axis_roll_90,
+    plan_reorient, plan_two_stage_flip,
 )
 from store_robot_control.core.safety_guard import SafetyGuard
 from conftest import TEST_WORKSPACE
@@ -265,4 +268,52 @@ def test_postick_x_entry_vertical_flip_plan(guard, lift_delta_mm, lift_z):
 def test_back_tilt_vertical_flip_rejects_unsafe_plan(guard, target, j6, params, code):
     with pytest.raises(ReorientPlanningError) as exc:
         plan_back_tilt_vertical_flip(target, j6, guard, **params)
+    assert exc.value.error_code == code
+
+@pytest.mark.parametrize("current, expected", [(20.0, -70.0), (-20.0, 70.0), (60.0, -30.0), (0.0, 90.0)])
+def test_in_place_yaw_90(guard, current, expected):
+    points = plan_in_place_yaw_90([350, 20, 40, 15], current, guard)
+    assert len(points) == 8
+    assert (points[4].stage, points[4].action, points[4].j6_deg) == ("rotate_90", "move_joint_j6", expected)
+    assert points[-1].pose[3] == 15 + expected - current
+    assert points[2].check_grip
+    assert all(guard.validate_pose(point.pose).ok for point in points)
+
+
+@pytest.mark.parametrize("y, roll_sign", [(20, 1), (0, 1), (-20, -1)])
+@pytest.mark.parametrize("rz", [-90, -23, 0, 48, 90])
+def test_long_axis_roll_preserves_tool_y(guard, y, roll_sign, rz):
+    points = plan_long_axis_roll_90([350, y, 180, rz], guard)
+    assert [point.stage for point in points] == [
+        "approach", "descend", "grasp", "lift", "roll_90", "place_rolled",
+        "release", "lift_after_roll", "retreat",
+    ]
+    assert [point.pose[2] for point in points] == [260, 180, 180, 290, 290, 205, 205, 290, 260]
+    assert points[2].check_grip and points[6].action == "release"
+    pick = Rotation.from_euler("ZYZ", [0, 180, rz], degrees=True)
+    expected = Rotation.from_euler("Y", roll_sign * 90, degrees=True).as_matrix()
+    for index in (4, 5, 6, 7):
+        rolled = Rotation.from_euler("ZYZ", points[index].orientation_zyz, degrees=True)
+        np.testing.assert_allclose((pick.inv() * rolled).as_matrix(), expected, atol=1e-12)
+        np.testing.assert_allclose(rolled.as_matrix()[:, 1], pick.as_matrix()[:, 1], atol=1e-12)
+    assert [point.stage for point in points if point.action == "move_joint_6d"] == [
+        "roll_90", "place_rolled", "lift_after_roll", "retreat",
+    ]
+    assert points[-1].orientation_zyz == [0, 180, rz]
+    assert all(guard.validate_pose(point.pose).ok for point in points)
+
+
+@pytest.mark.parametrize("pose, kwargs, code", [
+    ([350, 20, 40, 91], {}, "INVALID_POSE"),
+    ([350, 20, 40, 0], {"roll_deg": 101}, "INVALID_POSE"),
+    ([350, 20, 40, 0], {"roll_deg": float("nan")}, "INVALID_POSE"),
+    ([350, 20, 40, 0], {"lift_delta_mm": 0}, "INVALID_POSE"),
+    ([350, 20, 40, 0], {"release_z_offset_mm": -1}, "INVALID_POSE"),
+    ([350, 20, 320, 0], {}, "OUT_OF_REACH"),
+    ([350, 20, 40, 0], {"release_z_offset_mm": 221}, "OUT_OF_REACH"),
+    ([350, 20, 10, 0], {}, "Z_MIN_VIOLATION"),
+])
+def test_long_axis_roll_rejects_invalid_plan(guard, pose, kwargs, code):
+    with pytest.raises(ReorientPlanningError) as exc:
+        plan_long_axis_roll_90(pose, guard, **kwargs)
     assert exc.value.error_code == code
