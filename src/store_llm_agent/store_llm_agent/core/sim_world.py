@@ -35,7 +35,7 @@ from store_llm_agent.core.task_formalizer import Subgoal, TaskFormalizer, TaskSp
 PRODUCT_COLORS_RGB: dict[str, tuple[float, float, float]] = {
     "postick_front": (0.18, 0.48, 0.92),        # 파랑 (포스틱)
     "pepero_almond_front": (0.20, 0.72, 0.35),  # 초록 (아몬드 빼빼로)
-    "drink_front": (0.35, 0.78, 0.90),          # 하늘 (병음료)
+    "drink_front": (0.35, 0.78, 0.90),          # 하늘 (토마토주스)
     "ciga": (0.90, 0.90, 0.92),                 # 하양 (모형 담배)
     "product_back": (0.52, 0.52, 0.56),         # 회색 (뒷면)
 }
@@ -152,17 +152,17 @@ class SimWorld:
         self.products.clear()
 
         if preset_name == "default_store":
-            # 확정 3종(포스틱·병음료·아몬드 빼빼로) × 각 2개씩 총 6개 매장/입고 배치
+            # 확정 3종(포스틱·토마토주스·아몬드 빼빼로) × 각 2개씩 총 6개 매장/입고 배치
             items = [
                 SimProduct("p1", "포스틱", "postick_front", "snack_bag", [300.0, -150.0, 40.0, 0.0],
                            expiration_raw="2027.05.01"),
-                SimProduct("p2", "병음료", "drink_front", "bottle", [420.0, 0.0, 140.0, 0.0],
+                SimProduct("p2", "토마토주스", "drink_front", "bottle", [420.0, 0.0, 140.0, 0.0],
                            expiration_raw="2027.03.01"),
                 SimProduct("p3", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [520.0, 150.0, 240.0, 0.0],
                            expiration_raw="2026.12.15"),
                 SimProduct("p4", "포스틱", "postick_front", "snack_bag", [330.0, 250.0, 45.0, 0.0],
                            expiration_raw="2027.08.01"),
-                SimProduct("p5", "병음료", "drink_front", "bottle", [390.0, 260.0, 45.0, 0.0],
+                SimProduct("p5", "토마토주스", "drink_front", "bottle", [390.0, 260.0, 45.0, 0.0],
                            is_backside=True, expiration_raw="2027.02.01"),
                 SimProduct("p6", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [420.0, -150.0, 140.0, 0.0],
                            true_status="Expired", expiration_raw="2025.01.01", disposal_reason="유통기한 만료"),
@@ -171,10 +171,10 @@ class SimWorld:
             # 확정 3종 × 각 2개 = 6개 입고 상자 배치 (뒷면 + 2층 가림 포함, disposal[260,290] 회피)
             items = [
                 SimProduct("in1", "포스틱", "postick_front", "snack_bag", [310.0, 225.0, 45.0, 0.0]),
-                SimProduct("in2", "병음료", "drink_front", "bottle", [360.0, 225.0, 45.0, 0.0]),
+                SimProduct("in2", "토마토주스", "drink_front", "bottle", [360.0, 225.0, 45.0, 0.0]),
                 SimProduct("in3", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [410.0, 225.0, 45.0, 0.0], is_backside=True),
                 SimProduct("in4", "포스틱", "postick_front", "snack_bag", [410.0, 320.0, 45.0, 0.0]),
-                SimProduct("in5", "병음료", "drink_front", "bottle", [355.0, 320.0, 90.0, 0.0], depth_layer=2),
+                SimProduct("in5", "토마토주스", "drink_front", "bottle", [355.0, 320.0, 90.0, 0.0], depth_layer=2),
                 SimProduct("in6", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [355.0, 320.0, 45.0, 0.0], hidden_under="in5"),
             ]
         elif preset_name == "order_fefo":
@@ -196,11 +196,33 @@ class SimWorld:
                 SimProduct("t_exp", "포스틱", "postick_front", "snack_bag", [300.0, 0.0, 40.0, 0.0],
                            true_status="Expired", expiration_raw="2025.02.01", disposal_reason="유통기한 만료"),
             ]
+        elif preset_name == "demo_9_full":
+            # 실물 규격 동일: 3종(포스틱·토마토주스·아몬드 빼빼로) × 각 3개 = 총 9개 입고 상자 풀 시연 프리셋
+            items = [
+                SimProduct("in1", "포스틱", "postick_front", "snack_bag", [310.0, 220.0, 45.0, 0.0],
+                           expiration_raw="2027.05.01"),
+                SimProduct("in2", "토마토주스", "drink_front", "bottle", [360.0, 220.0, 45.0, 0.0],
+                           expiration_raw="2027.03.01"),
+                SimProduct("in3", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [410.0, 220.0, 45.0, 0.0],
+                           is_backside=True, expiration_raw="2027.04.01"),
+                SimProduct("in4", "포스틱", "postick_front", "snack_bag", [310.0, 275.0, 45.0, 0.0],
+                           expiration_raw="2026.12.20"),
+                SimProduct("in5", "토마토주스", "drink_front", "bottle", [360.0, 330.0, 90.0, 0.0],
+                           depth_layer=2, expiration_raw="2027.06.01"),
+                SimProduct("in6", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [360.0, 330.0, 45.0, 0.0],
+                           hidden_under="in5", expiration_raw="2026.12.15"),
+                SimProduct("in7", "포스틱", "postick_front", "snack_bag", [410.0, 275.0, 45.0, 0.0],
+                           true_status="Expired", expiration_raw="2025.01.01", disposal_reason="유통기한 만료"),
+                SimProduct("in8", "토마토주스", "drink_front", "bottle", [310.0, 330.0, 45.0, 0.0],
+                           true_status="MarkerContaminated", expiration_raw="2027.01.01", disposal_reason="마카 오염"),
+                SimProduct("in9", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [410.0, 330.0, 45.0, 0.0],
+                           expiration_raw="2027.08.01"),
+            ]
         elif preset_name == "all_exceptions":
             items = [
                 SimProduct("ex1", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [520.0, 0.0, 240.0, 0.0],
                            is_backside=True, true_status="Expired", disposal_reason="유통기한 만료"),
-                SimProduct("ex2", "병음료", "drink_front", "bottle", [420.0, 0.0, 140.0, 0.0],
+                SimProduct("ex2", "토마토주스", "drink_front", "bottle", [420.0, 0.0, 140.0, 0.0],
                            true_status="MarkerContaminated", disposal_reason="마카 오염"),
                 SimProduct("ex3", "포스틱", "postick_front", "snack_bag", [350.0, 260.0, 90.0, 0.0],
                            depth_layer=2),
@@ -215,7 +237,7 @@ class SimWorld:
             self.products[item.track_id] = item
 
     def list_presets(self) -> list[str]:
-        return ["default_store", "inbound_3tier", "order_fefo", "tier3_backside", "all_exceptions"]
+        return ["default_store", "inbound_3tier", "demo_9_full", "order_fefo", "tier3_backside", "all_exceptions"]
 
     def move_product_mm(
         self,
@@ -295,7 +317,7 @@ class SimWorld:
 
     def validate_robot_safety(self, step: RobotActionStep) -> tuple[bool, str]:
         """로봇 파트의 실제 SafetyGuard + GraspPlanner 규격으로 스텝의 물리 안전을 검증한다."""
-        if step.action_type in ("home", "scan_pose", "scan_front_pose"):
+        if step.action_type in ("home", "scan_pose", "scan_front_pose", "scan_inbound_pose"):
             return True, "OK"
 
         if self._safety_guard is not None:
@@ -329,7 +351,7 @@ class SimWorld:
         if not ok:
             return False, err, None
 
-        if step.action_type in ("home", "scan_pose", "scan_front_pose"):
+        if step.action_type in ("home", "scan_pose", "scan_front_pose", "scan_inbound_pose"):
             return True, "OK", None
 
         prod = self.products.get(step.track_id) if step.track_id else None
@@ -712,7 +734,7 @@ def run_benchmark(
         ),
     )
 
-    # 3. 3종(포스틱·병음료·아몬드 빼빼로) 입고 3단 진열 (앞면 + 뒷면 + 2층 가림 해제)
+    # 3. 3종(포스틱·토마토주스·아몬드 빼빼로) 입고 3단 진열 (앞면 + 뒷면 + 2층 가림 해제)
     _run_case(
         "3. 3단 입고 정렬 + 뒷면 + 2층 노출",
         "inbound_3tier",
@@ -766,7 +788,7 @@ def run_benchmark(
         lambda tr, _w: (not tr.allowed and len(tr.executed_actions) == 0, tr.message),
     )
 
-    # 5. 모호한 발화 → 온톨로지 다중 후보 확인질문 ("과자" -> Snack 하위 포스틱·아몬드 빼빼로 2종, 병음료 제외)
+    # 5. 모호한 발화 → 온톨로지 다중 후보 확인질문 ("과자" -> Snack 하위 포스틱·아몬드 빼빼로 2종, 토마토주스 제외)
     _run_case(
         "5. 모호 발화 → 온톨로지 확인질문",
         "default_store",
@@ -815,3 +837,197 @@ def run_benchmark(
 def run_offline_benchmark(config_dir: str | Path | None = None) -> list[BenchmarkRow]:
     """기존 호환용 오프라인 벤치마크 진입점."""
     return run_benchmark(mode="offline", config_dir=config_dir)
+
+
+
+def run_full_demo_9(
+    mode: str = "offline",
+    config_dir: str | Path | None = None,
+) -> list[BenchmarkRow]:
+    """1종당 3개(총 9개) 입고 → 3단 진열·일괄 검수(불량 폐기) → 판매(FEFO/다수량) → 품절 안내까지 단일 월드 연속 시연."""
+    world = SimWorld(config_dir=config_dir)
+    cfg_dir = world.config_dir
+    world.load_preset("demo_9_full")
+
+    kg = KGManager()
+    kg.load_initial_graph(
+        cfg_dir / "ontology" / "store_ontology.ttl",
+        cfg_dir / "products_catalog.yaml",
+        zones_yaml=cfg_dir / "workspace_zones.yaml",
+    )
+    fsm = ModeFSM(required_vest_frames=1)
+    domain = ActionDomain(
+        display_tiers=world.display_tiers,
+        buffer_slots=world.buffer_slots,
+        zone_bounds=world.zone_bounds,
+    )
+
+    if mode == "live":
+        llm_parser = LLMParser()
+        scene_explorer = SceneExplorer()
+        task_formalizer = TaskFormalizer()
+    else:
+        mock_state: dict[str, Any] = {"parsed": None, "specs": []}
+
+        def _p_parse(*_args, **_kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(parsed=mock_state["parsed"]))]
+            )
+
+        def _f_parse(*_args, **_kwargs):
+            specs = mock_state["specs"]
+            idx = mock_state["spec_idx"]
+            mock_state["spec_idx"] += 1
+            cur = min(idx, len(specs) - 1) if specs else 0
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(parsed=specs[cur]))]
+            )
+
+        llm_parser = LLMParser(
+            client=SimpleNamespace(beta=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(parse=_p_parse))))
+        )
+        scene_explorer = None
+        task_formalizer = TaskFormalizer(
+            client=SimpleNamespace(beta=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(parse=_f_parse))))
+        )
+
+    engine = StorePipelineEngine(
+        kg_manager=kg,
+        mode_fsm=fsm,
+        llm_parser=llm_parser,
+        task_formalizer=task_formalizer,
+        action_domain=domain,
+        symbolic_planner=SymbolicPlanner(),
+        scan_fn=lambda _z, _v: (True, "OK", *world.scan_visible()),
+        execute_action_fn=lambda step: world.apply_robot_action(step)[:2],
+        display_tiers=world.display_tiers,
+        scene_explorer=scene_explorer,
+    )
+
+    steps_cfg = [
+        (
+            "1. [직원] 9개 입고 → 3단 진열 → 일괄 검수·불량 2개 폐기",
+            True,
+            "단맛 낮은 순으로 입고 물품 정리해줘",
+            OrderConditions(intent="inbound", sort_by="sweetness", sort_order="asc"),
+            [
+                TaskSpec(
+                    intent="inbound",
+                    subgoals=[
+                        Subgoal(goal_type="on_tier_slot", track_id="in1", target="tier_1_0"),
+                        Subgoal(goal_type="on_tier_slot", track_id="in4", target="tier_1_1"),
+                        Subgoal(goal_type="on_tier_slot", track_id="in7", target="tier_1_2"),
+                        Subgoal(goal_type="on_tier_slot", track_id="in2", target="tier_2_0"),
+                        Subgoal(goal_type="on_tier_slot", track_id="in5", target="tier_2_1"),
+                    ],
+                ),
+                TaskSpec(
+                    intent="inbound",
+                    subgoals=[
+                        Subgoal(goal_type="on_tier_slot", track_id="in8", target="tier_2_2"),
+                        Subgoal(goal_type="on_tier_slot", track_id="in6", target="tier_3_0"),
+                        Subgoal(goal_type="on_tier_slot", track_id="in9", target="tier_3_1"),
+                        Subgoal(goal_type="front_facing", track_id="in3"),
+                    ],
+                ),
+                TaskSpec(
+                    intent="inbound",
+                    subgoals=[Subgoal(goal_type="on_tier_slot", track_id="in3", target="tier_3_2")],
+                ),
+                TaskSpec(
+                    intent="inspect",
+                    subgoals=[
+                        Subgoal(goal_type="in_container", track_id="in7", target="disposal"),
+                        Subgoal(goal_type="in_container", track_id="in8", target="disposal"),
+                    ],
+                ),
+                TaskSpec(intent="inspect", subgoals=[]),
+            ],
+            lambda tr, w: (
+                tr.success
+                and w.products["in7"].pose_mm[:2] == [260.0, 290.0]
+                and w.products["in8"].pose_mm[:2] == [260.0, 290.0]
+                and (not w.products["in3"].is_backside)
+                and w.products["in1"].pose_mm[2] == 40.0
+                and w.products["in2"].pose_mm[2] == 140.0
+                and w.products["in9"].pose_mm[2] == 240.0,
+                "9개 입고·진열 및 불량 2개(in7,in8) 폐기 완료" if tr.success else tr.message,
+            ),
+        ),
+        (
+            "2. [손님] 포스틱 1개 주문 (FEFO: in4 우선)",
+            False,
+            "포스틱 하나 줘",
+            OrderConditions(intent="order", items=[ItemCondition(name="포스틱", quantity=1)]),
+            [
+                TaskSpec(
+                    intent="order",
+                    subgoals=[Subgoal(goal_type="in_container", track_id="in4", target="checkout")],
+                )
+            ],
+            lambda tr, w: (
+                tr.success and w.products["in4"].pose_mm[:2] == [260.0, -240.0],
+                "in4(2026.12.20 임박) 결제통 전달" if tr.success else tr.message,
+            ),
+        ),
+        (
+            "3. [손님] 토마토 주스 2개 주문 (전량 판매)",
+            False,
+            "토마토 주스 2개 줘",
+            OrderConditions(intent="order", items=[ItemCondition(name="토마토주스", quantity=2)]),
+            [
+                TaskSpec(
+                    intent="order",
+                    subgoals=[
+                        Subgoal(goal_type="in_container", track_id="in2", target="checkout"),
+                        Subgoal(goal_type="in_container", track_id="in5", target="checkout"),
+                    ],
+                )
+            ],
+            lambda tr, w: (
+                tr.success
+                and w.products["in2"].pose_mm[:2] == [260.0, -240.0]
+                and w.products["in5"].pose_mm[:2] == [260.0, -240.0],
+                "토마토주스 2개(in2,in5) 결제통 전달" if tr.success else tr.message,
+            ),
+        ),
+        (
+            "4. [손님] 토마토주스 추가 주문 (품절 안내)",
+            False,
+            "토마토주스 하나 줘",
+            OrderConditions(intent="order", items=[ItemCondition(name="토마토주스", quantity=1)]),
+            [TaskSpec(intent="order", subgoals=[], unfulfillable_reason="정상 토마토주스 재고 없음")],
+            lambda tr, _w: (
+                (not tr.success) and ("품절" in tr.message) and ("토마토주스" in tr.message),
+                tr.message,
+            ),
+        ),
+    ]
+
+    rows: list[BenchmarkRow] = []
+    for name, emp_mode, text, m_parsed, m_specs, post_check in steps_cfg:
+        fsm.set_employee_mode(emp_mode)
+        if mode != "live":
+            mock_state["parsed"] = m_parsed
+            mock_state["specs"] = m_specs
+            mock_state["spec_idx"] = 0
+
+        t0 = time.perf_counter()
+        trace = engine.handle_command(text, source=f"demo9:{mode}")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        rescans = sum(1 for a in trace.executed_actions if a.action_type == "scan_pose")
+        ok, detail = post_check(trace, world)
+        rows.append(
+            BenchmarkRow(
+                name=name,
+                passed=ok and len(world.safety_violations) == 0,
+                steps=len(trace.executed_actions),
+                rescans=rescans,
+                safety_violations=len(world.safety_violations),
+                elapsed_ms=elapsed_ms,
+                detail=detail,
+                actions=list(trace.executed_actions),
+                trace=trace,
+            )
+        )
+    return rows

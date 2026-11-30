@@ -201,7 +201,7 @@ def test_e2e_4_customer_blocked_and_employee_dispose() -> None:
     ]
     scan_expired = [(
         [{
-            "track_id": "t_exp", "product_name": "병음료", "yolo_class": "drink_front",
+            "track_id": "t_exp", "product_name": "토마토주스", "yolo_class": "drink_front",
             "is_backside": False, "pose_3d_base": [400.0, 100.0, 50.0, 0.0],
             "depth_layer": 1, "status": "Expired", "disposal_reason": "유통기한 만료",
         }],
@@ -228,7 +228,7 @@ def test_e2e_5_inbound_2layer_move_and_lifo_restore() -> None:
     ]
     scan1 = (
         [{
-            "track_id": "b1", "product_name": "병음료", "yolo_class": "drink_front",
+            "track_id": "b1", "product_name": "토마토주스", "yolo_class": "drink_front",
             "is_backside": False, "pose_3d_base": [350.0, 260.0, 90.0, 0.0],
             "depth_layer": 2, "status": "Normal",
         }],
@@ -237,7 +237,7 @@ def test_e2e_5_inbound_2layer_move_and_lifo_restore() -> None:
     scan2 = (
         [
             {
-                "track_id": "b1", "product_name": "병음료", "yolo_class": "drink_front",
+                "track_id": "b1", "product_name": "토마토주스", "yolo_class": "drink_front",
                 "is_backside": False, "pose_3d_base": [300.0, -280.0, 40.0, 0.0],
                 "depth_layer": 1, "status": "Normal",
             },
@@ -335,11 +335,11 @@ def test_e2e_7_multi_qty_same_species_order_with_reorient_and_rescan() -> None:
 
 
 def test_e2e_8_out_of_stock_returns_success_false() -> None:
-    parsed = OrderConditions(intent="order", items=[ItemCondition(name="병음료", quantity=1)])
-    specs = [TaskSpec(intent="order", subgoals=[], unfulfillable_reason="병음료 품절")]
+    parsed = OrderConditions(intent="order", items=[ItemCondition(name="토마토주스", quantity=1)])
+    specs = [TaskSpec(intent="order", subgoals=[], unfulfillable_reason="토마토주스 품절")]
     scan = [([], _containers_ok())]
     engine = _build_engine(parsed, specs, scan)
-    trace = engine.handle_command("병음료 하나 줘")
+    trace = engine.handle_command("토마토주스 하나 줘")
 
     assert trace.success is False
     assert trace.safety_stop is False
@@ -388,14 +388,14 @@ def test_e2e_10_safety_stop_on_j6_limit_violation() -> None:
 
 
 def test_e2e_11_grasp_fail_retries_once_after_rescan_and_out_of_reach_stops() -> None:
-    parsed = OrderConditions(intent="order", items=[ItemCondition(name="병음료", quantity=1)])
+    parsed = OrderConditions(intent="order", items=[ItemCondition(name="토마토주스", quantity=1)])
     specs = [
         TaskSpec(intent="order", subgoals=[Subgoal(goal_type="in_container", track_id="t1", target="checkout")]),
         TaskSpec(intent="order", subgoals=[Subgoal(goal_type="in_container", track_id="t1", target="checkout")]),
     ]
     scan = [(
         [{
-            "track_id": "t1", "product_name": "병음료", "yolo_class": "drink_front",
+            "track_id": "t1", "product_name": "토마토주스", "yolo_class": "drink_front",
             "is_backside": False, "pose_3d_base": [400.0, 100.0, 50.0, 0.0],
             "depth_layer": 1, "status": "Normal",
         }],
@@ -412,7 +412,7 @@ def test_e2e_11_grasp_fail_retries_once_after_rescan_and_out_of_reach_stops() ->
         return True, "OK"
 
     engine_retry = _build_engine(parsed, specs, scan, execute_fn=exec_grasp_once)
-    res_retry = engine_retry.handle_command("병음료 줘")
+    res_retry = engine_retry.handle_command("토마토주스 줘")
     assert res_retry.success is True
     assert [a.action_type for a in res_retry.executed_actions] == [
         "scan_pose", "pick_place", "scan_pose", "pick_place", "home"
@@ -422,7 +422,7 @@ def test_e2e_11_grasp_fail_retries_once_after_rescan_and_out_of_reach_stops() ->
         parsed, specs, scan,
         execute_fn=lambda step: (False, "GRASP_FAIL") if step.action_type == "pick_place" else (True, "OK"),
     )
-    res_fail2 = engine_fail2.handle_command("병음료 줘")
+    res_fail2 = engine_fail2.handle_command("토마토주스 줘")
     assert res_fail2.success is False
     assert [a.action_type for a in res_fail2.executed_actions] == [
         "scan_pose", "pick_place", "scan_pose", "pick_place"
@@ -432,7 +432,7 @@ def test_e2e_11_grasp_fail_retries_once_after_rescan_and_out_of_reach_stops() ->
         parsed, specs, scan,
         execute_fn=lambda step: (False, "OUT_OF_REACH") if step.action_type == "pick_place" else (True, "OK"),
     )
-    res_oor = engine_oor.handle_command("병음료 줘")
+    res_oor = engine_oor.handle_command("토마토주스 줘")
     assert res_oor.success is False
     assert [a.action_type for a in res_oor.executed_actions] == ["scan_pose", "pick_place"]
 
@@ -447,12 +447,12 @@ def test_e2e_12_inbound_3tier_sorting_with_backside_rescan() -> None:
                 Subgoal(goal_type="on_tier_slot", track_id="in4", target="tier_2_0"),
                 Subgoal(goal_type="front_facing", track_id="in7"),
             ],
-            reasoning="카테고리별 정렬: 1단 아몬드 빼빼로(박스), 2단 포스틱(봉지), 3단 병음료",
+            reasoning="카테고리별 정렬: 1단 아몬드 빼빼로(박스), 2단 포스틱(봉지), 3단 토마토주스",
         ),
         TaskSpec(
             intent="inbound",
             subgoals=[Subgoal(goal_type="on_tier_slot", track_id="in7", target="tier_3_0")],
-            reasoning="뒷면 판별 완료(병음료) → 3단 배치",
+            reasoning="뒷면 판별 완료(토마토주스) → 3단 배치",
         ),
     ]
     scan1 = (
@@ -484,7 +484,7 @@ def test_e2e_12_inbound_3tier_sorting_with_backside_rescan() -> None:
                 "is_backside": False, "pose_3d_base": [420.0, -150.0, 140.0, 0.0], "depth_layer": 1, "status": "Normal",
             },
             {
-                "track_id": "in7", "product_name": "병음료", "yolo_class": "drink_front",
+                "track_id": "in7", "product_name": "토마토주스", "yolo_class": "drink_front",
                 "is_backside": False, "pose_3d_base": [410.0, 240.0, 45.0, 0.0], "depth_layer": 1, "status": "Normal",
             },
         ],
@@ -519,7 +519,7 @@ def test_e2e_13_tier3_high_backside_reorient_via_buffer_and_restore() -> None:
     )
     scan2 = (
         [{
-            "track_id": "t_high", "product_name": "병음료", "yolo_class": "drink_front",
+            "track_id": "t_high", "product_name": "토마토주스", "yolo_class": "drink_front",
             "is_backside": False, "pose_3d_base": [300.0, -280.0, 40.0, 0.0],  # buffer_0
             "depth_layer": 1, "status": "Normal",
         }],

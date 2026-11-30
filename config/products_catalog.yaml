@@ -164,7 +164,7 @@ products:
   # 토마토주스 500ml PET (Ø63 × 208mm, 530~550g)
   drink:
     yolo_class: "drink_front"
-    name: "병음료"  # 실물=토마토주스 500ml PET. LLM 프롬프트·테스트 호환을 위해 정식명 병음료 유지, 토마토주스는 aliases로 인식
+    name: "토마토주스"
     aliases: ["bottle", "bottle_front", "drink_front", "drink_standing", "drink_lying", "토마토주스", "토마토 주스", "병음료", "음료", "음료수"]
     category: "bottle"
     display_category: "병음료"

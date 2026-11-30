@@ -45,7 +45,7 @@ def test_bfs_inbound_3tier_places_front_items_then_splits_on_reorient() -> None:
                 "depth_layer": 1, "status": "Normal",
             },
             {
-                "track_id": "t2", "product_name": "병음료", "yolo_class": "drink_front",
+                "track_id": "t2", "product_name": "토마토주스", "yolo_class": "drink_front",
                 "is_backside": False, "pose_3d_base": [360.0, 250.0, 45.0, 0.0],
                 "depth_layer": 1, "status": "Normal",
             },

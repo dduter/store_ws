@@ -89,23 +89,23 @@ def test_compute_recommended_tier_mapping_3_species_sweetness_and_category() -> 
     catalog = [
         {"name": "포스틱", "robot_category": "snack_bag", "sweetness_rank": 1, "requires_remote_auth": False},
         {"name": "아몬드 빼빼로", "robot_category": "paper_box", "sweetness_rank": 3, "requires_remote_auth": False},
-        {"name": "병음료", "robot_category": "bottle", "sweetness_rank": 2, "requires_remote_auth": False},
+        {"name": "토마토주스", "robot_category": "bottle", "sweetness_rank": 2, "requires_remote_auth": False},
         {"name": "모형 담배", "robot_category": "ciga", "sweetness_rank": 0, "requires_remote_auth": True},
     ]
     # 1) 단맛 오름차순/내림차순: 3종 각 1단씩(단당 3개 진열) 매핑
     assert compute_recommended_tier_mapping(catalog, "sweetness", "asc") == {
         "tier_1": "포스틱",
-        "tier_2": "병음료",
+        "tier_2": "토마토주스",
         "tier_3": "아몬드 빼빼로",
     }
     assert compute_recommended_tier_mapping(catalog, "sweetness", "desc") == {
         "tier_1": "아몬드 빼빼로",
-        "tier_2": "병음료",
+        "tier_2": "토마토주스",
         "tier_3": "포스틱",
     }
     # 2) 카테고리 정렬: paper_box(0) -> snack_bag(1) -> bottle(2)
     assert compute_recommended_tier_mapping(catalog, "category", "asc") == {
         "tier_1": "아몬드 빼빼로",
         "tier_2": "포스틱",
-        "tier_3": "병음료",
+        "tier_3": "토마토주스",
     }

@@ -322,11 +322,11 @@ class ActionDomain:
 
     @staticmethod
     def is_standing_drink(prod: ProductState) -> bool:
-        """세워진 음료(drink_standing)는 진열 위치에서 제자리 yaw 90° 보정만 하므로 Flip Zone/버퍼 하강 없이 처리한다."""
+        """세워진 음료(drink_standing)는 camera_orbit_scan으로 4면체 측면을 스캔하며 Flip Zone 경유가 필요하다."""
         return prod.robot_product_key == "drink_standing"
 
     def reorient_limit(self, prod: ProductState) -> int:
-        """상품별 reorient 허용 횟수. 세워진 주스의 제자리 yaw 보정은 1회 추가 허용해 즉시 폐기 규칙에서 제외한다."""
+        """상품별 reorient 허용 횟수. 4면체 음료(drink_standing)는 1회 후 필요 시 최대 2회까지 허용한다."""
         return self.max_reorient + 1 if self.is_standing_drink(prod) else self.max_reorient
 
     def check_precondition(self, state: WorldState, action: SymbolicAction) -> tuple[bool, str]:
@@ -406,8 +406,6 @@ class ActionDomain:
                 return False, f"상품 '{prod.track_id}'은(는) 뒷면 상태가 아닙니다."
             if prod.reorient_count >= self.reorient_limit(prod):
                 return False, f"상품 '{prod.track_id}'의 최대 reorient 횟수({self.reorient_limit(prod)})를 초과했습니다."
-            if self.is_standing_drink(prod):
-                return True, "OK"
             if self.flip_zone_pose is not None and prod.location != "flip_zone":
                 return False, f"상품 '{prod.track_id}'은(는) 고정 Flip Zone('flip_zone')으로 이동한 뒤 뒤집어야 합니다."
             if prod.pose[2] > self.max_reorient_z_mm:

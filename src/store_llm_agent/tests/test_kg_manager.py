@@ -21,7 +21,7 @@ def kg() -> KGManager:
 
 def test_query_catalog_by_slots_synonyms_and_exclude(kg: KGManager) -> None:
     all_normal = kg.query_catalog_by_slots({})
-    assert {item["name"] for item in all_normal} == {"포스틱", "아몬드 빼빼로", "병음료"}
+    assert {item["name"] for item in all_normal} == {"포스틱", "아몬드 빼빼로", "토마토주스"}
 
     # 브랜드 / 색상(유의어 포함) / 맛(유의어 포함) / 통칭 슬롯 매칭
     assert [item["name"] for item in kg.query_catalog_by_slots({"brand": "농심"})] == ["포스틱"]
@@ -30,7 +30,7 @@ def test_query_catalog_by_slots_synonyms_and_exclude(kg: KGManager) -> None:
     assert [item["name"] for item in kg.query_catalog_by_slots({"name": "빼빼로"})] == ["아몬드 빼빼로"]
     assert [item["name"] for item in kg.query_catalog_by_slots({"taste": "달달"})] == ["아몬드 빼빼로"]
     assert [item["name"] for item in kg.query_catalog_by_slots({"taste": "아몬드"})] == ["아몬드 빼빼로"]
-    assert [item["name"] for item in kg.query_catalog_by_slots({"name": "음료수"})] == ["병음료"]
+    assert [item["name"] for item in kg.query_catalog_by_slots({"name": "음료수"})] == ["토마토주스"]
 
     # 상위 카테고리 '과자'는 봉지과자·종이상자(Snack)만 반환하고 병음료는 제외
     snacks = kg.query_catalog_by_slots({"category": "과자"})
@@ -55,9 +55,9 @@ def test_query_catalog_by_slots_synonyms_and_exclude(kg: KGManager) -> None:
     assert kg.get_robot_product_key("product_back", "아몬드 빼빼로") == "pepero_almond"
 
     # '미정' 플레이스홀더 속성은 개념 노드를 생성하지 않아 억지 피어 매칭을 유발하지 않음
-    assert kg.query_by_relation("same_brand", name="병음료") == []
-    assert kg.query_by_relation("same_taste", name="병음료") == []
-    assert kg.query_by_relation("same_color", name="병음료") == []
+    assert kg.query_by_relation("same_brand", name="토마토주스") == []
+    assert kg.query_by_relation("same_taste", name="토마토주스") == []
+    assert kg.query_by_relation("same_color", name="토마토주스") == []
     assert kg.infer_ontology_relations({}, raw_text="미정 하나 줘")["match_type"] == "none"
 
     tobacco = kg.query_catalog_by_slots({"category": "담배", "include_remote_auth": True})
@@ -164,7 +164,7 @@ def test_sync_from_scan_and_query_sellable(kg: KGManager) -> None:
         [
             {
                 "track_id": "t99",
-                "product_name": "병음료",
+                "product_name": "토마토주스",
                 "yolo_class": "drink_front",
                 "is_backside": False,
                 "confidence": 0.93,
@@ -316,7 +316,7 @@ def test_infer_ontology_relations(kg: KGManager) -> None:
 
     rel_bev = kg.infer_ontology_relations({}, raw_text="음료수 아무거나")
     assert rel_bev["match_type"] == "related"
-    assert [c["name"] for c in rel_bev["related_candidates"]] == ["병음료"]
+    assert [c["name"] for c in rel_bev["related_candidates"]] == ["토마토주스"]
 
     for unrelated in ("김진곤 아버지 김진곤 아버지", "부산기사 tour", "눈치껏 하나 줘"):
         assert kg.infer_ontology_relations({}, raw_text=unrelated)["match_type"] == "none"
@@ -326,7 +326,7 @@ def test_owlrl_reasoning_and_sparql_relations() -> None:
     kg = KGManager(enable_owlrl=True)
     kg.load_initial_graph(TTL_PATH, CATALOG_PATH, zones_yaml=ZONES_PATH)
 
-    # 1) 정적 OWL 클래스/Restriction 추론: Snack 2종(포스틱·아몬드 빼빼로), Beverage 1종(병음료), RemoteRestrictedProduct(담배)
+    # 1) 정적 OWL 클래스/Restriction 추론: Snack 2종(포스틱·아몬드 빼빼로), Beverage 1종(토마토주스), RemoteRestrictedProduct(담배)
     snacks = kg.query_by_relation("by_class", class_name="Snack")
     assert {s["name"] for s in snacks} == {"포스틱", "아몬드 빼빼로"}
     bags = kg.query_by_relation("by_class", class_name="BagSnack")
@@ -334,7 +334,7 @@ def test_owlrl_reasoning_and_sparql_relations() -> None:
     boxes = kg.query_by_relation("by_class", class_name="BoxSnack")
     assert [b["name"] for b in boxes] == ["아몬드 빼빼로"]
     beverages = kg.query_by_relation("by_class", class_name="Beverage")
-    assert [b["name"] for b in beverages] == ["병음료"]
+    assert [b["name"] for b in beverages] == ["토마토주스"]
     restricted = kg.query_by_relation("remote_restricted")
     assert [r["name"] for r in restricted] == ["모형 담배"]
 
@@ -357,7 +357,7 @@ def test_owlrl_reasoning_and_sparql_relations() -> None:
                 "depth_layer": 2, "status": "Normal",
             },
             {
-                "track_id": "t_low", "product_name": "병음료", "yolo_class": "drink_front",
+                "track_id": "t_low", "product_name": "토마토주스", "yolo_class": "drink_front",
                 "is_backside": False, "pose_3d_base": [350.0, 260.0, 45.0, 0.0],  # inbound_box 1층
                 "depth_layer": 1, "status": "Normal",
             },

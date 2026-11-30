@@ -39,7 +39,7 @@ PRESETS = {
              "pose_3d_base": [400.0, 100.0, 50.0, 0.0], "depth_layer": 1, "status": "Normal"},
             {"track_id": "t2", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front", "is_backside": False,
              "pose_3d_base": [420.0, -50.0, 50.0, 0.0], "depth_layer": 1, "status": "Normal"},
-            {"track_id": "t3", "product_name": "병음료", "yolo_class": "drink_front", "is_backside": False,
+            {"track_id": "t3", "product_name": "토마토주스", "yolo_class": "drink_front", "is_backside": False,
              "pose_3d_base": [380.0, 150.0, 40.0, 0.0], "depth_layer": 1, "status": "Normal"},
         ],
         CONTAINERS_OK,
@@ -70,7 +70,7 @@ PRESETS = {
     ],
     "inbound_2layer": [
         (
-            [{"track_id": "b1", "product_name": "병음료", "yolo_class": "drink_front", "is_backside": False,
+            [{"track_id": "b1", "product_name": "토마토주스", "yolo_class": "drink_front", "is_backside": False,
               "pose_3d_base": [350.0, 260.0, 90.0, 0.0], "depth_layer": 2,
               "status": "Normal"}],
             CONTAINERS_OK,
@@ -87,7 +87,7 @@ PRESETS = {
             [
                 {"track_id": "in1", "product_name": "포스틱", "yolo_class": "postick_front",
                  "is_backside": False, "pose_3d_base": [310.0, 240.0, 45.0, 0.0], "depth_layer": 1, "status": "Normal"},
-                {"track_id": "in2", "product_name": "병음료", "yolo_class": "drink_front",
+                {"track_id": "in2", "product_name": "토마토주스", "yolo_class": "drink_front",
                  "is_backside": False, "pose_3d_base": [360.0, 240.0, 45.0, 0.0], "depth_layer": 1, "status": "Normal"},
                 {"track_id": "in3", "product_name": "", "yolo_class": "product_back",
                  "is_backside": True, "pose_3d_base": [410.0, 240.0, 45.0, 0.0], "depth_layer": 1,
@@ -99,7 +99,7 @@ PRESETS = {
             [
                 {"track_id": "in1", "product_name": "포스틱", "yolo_class": "postick_front",
                  "is_backside": False, "pose_3d_base": [300.0, -150.0, 40.0, 0.0], "depth_layer": 1, "status": "Normal"},
-                {"track_id": "in2", "product_name": "병음료", "yolo_class": "drink_front",
+                {"track_id": "in2", "product_name": "토마토주스", "yolo_class": "drink_front",
                  "is_backside": False, "pose_3d_base": [420.0, -150.0, 140.0, 0.0], "depth_layer": 1, "status": "Normal"},
                 {"track_id": "in3", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front",
                  "is_backside": False, "pose_3d_base": [410.0, 240.0, 45.0, 0.0], "depth_layer": 1, "status": "Normal"},

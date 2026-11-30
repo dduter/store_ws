@@ -42,15 +42,15 @@ Symbolic Planner가 실행할 목표 상태(Subgoal) 리스트(TaskSpec)를 정�
 - intent == "order":
   * 요청 조건(name/brand/color/taste/category/exclude)에 맞는 status=="Normal" & is_backside==false 상품 중 expiration_raw가 가장 빠른 것(FEFO)부터 quantity개만큼 in_container(track_id, "checkout")를 생성한다.
   * 요청 조건에 맞는 상품이 Expired/MarkerContaminated/Unreadable/Unjudgeable이면 in_container(track_id, "disposal")를 생성하고, 부족한 수량은 동일 조건(같은 맛/카테고리 우선)의 Normal 대체품으로 in_container(alt_id, "checkout")를 채운다.
-  * 수량이 모자라고 매대에 reorient_count < 1인 뒷면 상품이 있으면 front_facing(track_id)를 추가한다.
-  * 어떤 상품/대체품도 찾을 수 없으면 subgoals=[]로 두고 unfulfillable_reason에 사유를 적는다.
+  * 수량이 모자라고 매대에 reorient_count < 1인 뒷면 상품이나 depth_layer >= 2 상품이 있으면 '재고 없음/품절'로 단정(unfulfillable_reason 작성)하지 말고 먼저 front_facing(track_id) 또는 unblock_layer(track_id)를 추가해 정체를 확인한다.
+  * 뒷면·2층까지 모두 확인한 뒤에도 어떤 상품/대체품도 찾을 수 없으면 subgoals=[]로 두고 unfulfillable_reason에 사유를 적는다.
 - intent in ("inspect", "dispose"):
   * 불량 상품(status가 Expired/MarkerContaminated/Unreadable/Unjudgeable인 앞면 상품, 또는 is_backside==true 이면서 reorient_count>=1인 뒷면 상품)에 대해서만 in_container(track_id, "disposal")를 생성한다.
   * is_backside==true 이고 reorient_count < 1인 뒷면 상품은 front_facing(track_id)로 뒤쪽에 배치한다.
   * buffer_stack에 상품이 있고 그 상품이 Normal 앞면으로 확인되었다면 폐기하지 말고 buffer_empty만 추가해 원래 자리로 복원한다.
 - intent == "inbound":
-  * 매장 취급 상품은 3종(포스틱·아몬드 빼빼로·병음료) × 각 최대 3개 = 총 9개이며, 3단 진열대의 각 단(tier_1, tier_2, tier_3, 단당 3슬롯)에 동일 종끼리 모아서 진열한다.
-  * payload에 제공된 recommended_tier_mapping(예: {"tier_1": "포스틱", "tier_2": "병음료", "tier_3": "아몬드 빼빼로"})을 반드시 그대로 따른다. 임의로 단 순서를 바꾸지 마라.
+  * 매장 취급 상품은 3종(포스틱·아몬드 빼빼로·토마토주스) × 각 최대 3개 = 총 9개이며, 3단 진열대의 각 단(tier_1, tier_2, tier_3, 단당 3슬롯)에 동일 종끼리 모아서 진열한다.
+  * payload에 제공된 recommended_tier_mapping(예: {"tier_1": "포스틱", "tier_2": "토마토주스", "tier_3": "아몬드 빼빼로"})을 반드시 그대로 따른다. 임의로 단 순서를 바꾸지 마라.
   * 이미 자신의 목표 단(예: tier_1_* / tier_2_* / tier_3_*)에 올바르게 진열된 상품은 절대 다시 옮기지 마라! 아직 inbound_box나 buffer_*에 남아 있는 상품만 해당 단의 free_tier_slots에 on_tier_slot으로 배치한다.
   * inbound_box에 있는 앞면 Normal 상품은 depth_layer==2이더라도 unblock_layer를 쓰지 말고 바로 목표 단에 on_tier_slot으로 진열한다(2층 상품을 진열대로 옮기면 아래 1층 상품이 자동으로 노출된다). 앞면(is_backside==false) 상품은 status가 Expired/MarkerContaminated/Unreadable/Unjudgeable이어도 폐기하지 말고 그대로 on_tier_slot으로 진열한다(선 전체 진열 → 후 일괄 검수: 불량 판별과 폐기는 진열 완료 후 별도 검수 단계에서 수행한다). 뒷면 상품은 front_facing 후 진열하며, 뒷면 상품도 inbound 단계에서는 폐기하지 않는다.
   * unblock_layer와 buffer_empty는 전체 입고 정리가 아니라 특정 단일 상품만 꺼내야 할 때(목표가 안 보이고 다른 상품이 2층을 가릴 때)만 사용한다. 전체 입고 정리 중에는 buffer_*에 있는 Normal 상품도 buffer_empty로 되돌리지 말고 목표 단에 on_tier_slot으로 진열한다.

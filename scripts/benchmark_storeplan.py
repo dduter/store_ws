@@ -18,6 +18,7 @@ from store_llm_agent.core.sim_world import (
     build_live_engine,
     narrate_trace_korean,
     run_benchmark,
+    run_full_demo_9,
 )
 from store_llm_agent.core.voice_stt import WhisperSTT
 
@@ -135,10 +136,11 @@ def main() -> int:
     parser.add_argument("--interactive", action="store_true", help="음성/텍스트 반복 대화형 모드")
     parser.add_argument(
         "--preset",
-        choices=("default_store", "inbound_3tier", "order_fefo", "tier3_backside", "all_exceptions"),
+        choices=("default_store", "inbound_3tier", "demo_9_full", "order_fefo", "tier3_backside", "all_exceptions"),
         default="default_store",
         help="단발/대화형 실행 시 초기 가상 매장 프리셋",
     )
+    parser.add_argument("--demo", action="store_true", help="3종×3개(9개) 입고→진열·검수→판매→품절 연속 풀 시연")
     parser.add_argument("--emp", action="store_true", help="직원 모드(EMPLOYEE)로 시작")
     parser.add_argument("--verbose", action="store_true", help="일괄 벤치마크 시 자연어 논리 흐름까지 모두 출력")
     args = parser.parse_args()
@@ -171,10 +173,11 @@ def main() -> int:
         return _run_single_command(world, args.text, source="text", employee_mode=args.emp)
 
     mode = args.mode or "offline"
-    rows = run_benchmark(mode=mode)
+    rows = run_full_demo_9(mode=mode) if args.demo else run_benchmark(mode=mode)
     passed_cnt = sum(1 for r in rows if r.passed)
 
-    print(f"\n=== STOREPLAN CLI Benchmark (mode={mode}) ===")
+    title = "9-Item Full Demo (입고→진열·검수→판매→품절)" if args.demo else "STOREPLAN CLI Benchmark"
+    print(f"\n=== {title} (mode={mode}) ===")
     print(f"{'시나리오':34s} | {'결과':4s} | {'스텝':4s} | {'재스캔':6s} | {'안전위반':8s} | {'시간(ms)':8s} | 상세")
     print("-" * 110)
     for row in rows:

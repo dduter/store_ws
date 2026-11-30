@@ -151,6 +151,45 @@ class StorePipelineEngine:
         self._agent_logs: list[str] = []
         self._pending_clarification: dict[str, Any] | None = None
 
+    @staticmethod
+    def _describe_requested_items(parsed: OrderConditions) -> str:
+        """요청 상품명 또는 조건 슬롯을 한국어 라벨로 요약한다."""
+        labels: list[str] = []
+        for item in parsed.items:
+            if item.name:
+                labels.append(item.name)
+            else:
+                parts = [v for v in (item.color, item.taste, item.brand, item.category) if v]
+                if parts:
+                    labels.append(" ".join(parts))
+        return ", ".join(dict.fromkeys(labels)) if labels else "요청 상품"
+
+    def _format_stock_notice(
+        self,
+        parsed: OrderConditions,
+        fulfilled: int,
+        total: int,
+        detail: str | None = None,
+    ) -> str:
+        """재고 부족·품절 시 고객 안내문을 생성하고, 매대에 남은 대체 가능 상품을 함께 알린다."""
+        target = self._describe_requested_items(parsed)
+        avail = sorted({
+            str(s["name"]) for s in self.kg.query_sellable_by_slots({})
+            if s.get("name") and str(s["name"]) not in target
+        })
+        alt_hint = f" 대신 구매 가능한 상품: {', '.join(avail)}." if avail else ""
+        detail_hint = f" (사유: {detail})" if detail else ""
+
+        if fulfilled > 0:
+            return (
+                f"죄송합니다. '{target}' {total}개 중 {fulfilled}개만 준비되었으며, "
+                f"나머지 {total - fulfilled}개는 재고 부족으로 품절입니다.{detail_hint}{alt_hint}"
+            )
+        return (
+            f"죄송합니다. 현재 매대에 '{target}'의 판매 가능한 재고가 없어 품절입니다."
+            f"{detail_hint}{alt_hint}"
+        )
+
     def clear_clarification(self) -> None:
         """대기 중인 확인질문 대화 맥락을 초기화한다."""
         self._pending_clarification = None
@@ -162,6 +201,8 @@ class StorePipelineEngine:
         reason: str,
         candidates: list[str],
         raw_text: str,
+        kind: str = "clarify",
+        original_parsed: OrderConditions | None = None,
     ) -> PipelineTrace:
         """로봇 행동 없이 온톨로지 기반 확인질문(역질문)을 반환하고 다음 턴 맥락을 저장한다."""
         clean_q = question.strip() or (
@@ -174,12 +215,14 @@ class StorePipelineEngine:
         trace.success = False
         trace.message = clean_q
         self._pending_clarification = {
+            "kind": kind,
             "raw_text": raw_text,
             "question": clean_q,
             "candidates": trace.inferred_candidates,
             "reason": reason,
+            "original_parsed": original_parsed,
         }
-        self._log(trace, f"[CLARIFY] {reason} -> {clean_q}")
+        self._log(trace, f"[CLARIFY:{kind}] {reason} -> {clean_q}")
         return trace
 
     def _log(self, trace: PipelineTrace, msg: str) -> None:
@@ -220,18 +263,20 @@ class StorePipelineEngine:
         zone: str,
         run_vlm: bool,
         allow_pose_fail: bool = False,
+        skip_pose_move: bool = False,
     ) -> tuple[bool, list[Any], dict[str, dict[str, Any]]]:
-        pose_action = "scan_front_pose" if zone in ("shelf_front", "front") else "scan_pose"
-        ok, err = self._run_step(
-            trace,
-            RobotActionStep(action_type=pose_action, reason=f"스캔 위치 이동 (zone={zone})"),
-        )
-        if not ok:
-            if allow_pose_fail:
-                self._log(trace, f"[FRONT_SCAN_SKIP] {pose_action} 생략 ({err})")
+        if not skip_pose_move:
+            pose_action = "scan_front_pose" if zone in ("shelf_front", "front") else "scan_pose"
+            ok, err = self._run_step(
+                trace,
+                RobotActionStep(action_type=pose_action, reason=f"스캔 위치 이동 (zone={zone})"),
+            )
+            if not ok:
+                if allow_pose_fail:
+                    self._log(trace, f"[FRONT_SCAN_SKIP] {pose_action} 생략 ({err})")
+                    return False, [], {}
+                trace.message = f"{pose_action} 이동 실패: {err}"
                 return False, [], {}
-            trace.message = f"{pose_action} 이동 실패: {err}"
-            return False, [], {}
 
         scan_ok, scan_err, products, containers = self._scan_fn(zone, run_vlm)
         if not scan_ok:
@@ -251,6 +296,41 @@ class StorePipelineEngine:
         """자연어 명령을 받아 권한 확인 → 1차 파싱 → STOREPLAN 폐루프 실행을 수행한다."""
         trace = PipelineTrace(input_text=text, source=source, mode=self.fsm.mode)
         self._log(trace, f"[INPUT:{source}] '{text}' (mode={self.fsm.mode})")
+
+        # 직전 턴이 부분 품절 확인질문(partial_stock)이었던 경우, 순수 긍정/부정 응답만 즉시 처리
+        # ("농심꺼라도 줘", "포스틱만 줘" 등 품목/브랜드/속성이 포함된 발화는 새 주문으로 재파싱)
+        if self._pending_clarification and self._pending_clarification.get("kind") == "partial_stock":
+            prev_partial = self._pending_clarification
+            low_clean = (text or "").strip().lower().rstrip(".!?")
+            neg_tokens = ("아니", "취소", "안살", "안 살", "괜찮", "됐어", "안받", "안 받", "말아", "싫")
+            pos_tokens = ("응", "네", "예", "그래", "좋아", "오케이", "ok", "남은", "그거라도", "준비된", "줘", "주세요", "받을", "받아갈")
+            new_spec_hints = (
+                "포스틱", "빼빼로", "토마토", "주스", "병음료", "음료", "과자", "담배",
+                "농심", "롯데", "웅진", "파란", "초록", "빨간", "단", "짠", "만",
+            )
+            has_new_spec = any(h in low_clean for h in new_spec_hints)
+            if any(tok in low_clean for tok in neg_tokens) and not has_new_spec:
+                self._pending_clarification = None
+                trace.success = True
+                trace.allowed = True
+                trace.message = "알겠습니다. 주문을 취소했습니다."
+                self._log(trace, "[PARTIAL_CANCELLED] 고객 요청으로 부분 주문 취소")
+                return trace
+            if any(tok in low_clean for tok in pos_tokens) and not has_new_spec and prev_partial.get("original_parsed") is not None:
+                self._pending_clarification = None
+                orig_parsed = prev_partial["original_parsed"]
+                trace.parsed = orig_parsed
+                allowed, reason = self.fsm.check_permission(orig_parsed.intent)
+                trace.allowed = allowed
+                if not allowed:
+                    trace.message = reason
+                    return trace
+                self.fsm.set_task_active(True)
+                try:
+                    return self._run_storeplan_loop(trace, orig_parsed, zone="all", confirm_partial=True)
+                finally:
+                    self.fsm.set_task_active(False)
+            self._pending_clarification = None
 
         # 1) 1차 LLM 의도 및 슬롯 추출 (대기 중인 확인질문이 있으면 대화 맥락 전달)
         all_catalog = self.kg.query_catalog_by_slots({"include_remote_auth": True})
@@ -332,7 +412,10 @@ class StorePipelineEngine:
                 slots = parsed.items[0].to_slot_dict() if parsed.items else {}
                 sellable = self.kg.query_sellable_by_slots(slots)
                 trace.success = True
-                trace.message = f"판매 가능 재고 {len(sellable)}건: {[s['name'] for s in sellable]}"
+                if not sellable:
+                    trace.message = self._format_stock_notice(parsed, fulfilled=0, total=1)
+                else:
+                    trace.message = f"판매 가능 재고 {len(sellable)}건: {[s['name'] for s in sellable]}"
                 self._log(trace, f"[STOCK] {trace.message}")
                 return trace
 
@@ -450,6 +533,7 @@ class StorePipelineEngine:
         trace: PipelineTrace,
         parsed: OrderConditions,
         zone: str,
+        confirm_partial: bool = False,
     ) -> PipelineTrace:
         """STOREPLAN 통합 폐루프: 스캔 → 2차 LLM TaskSpec → Subgoal별 BFS → 1스텝 실행 → 재스캔."""
         reorient_counts: dict[str, int] = {}
@@ -461,10 +545,18 @@ class StorePipelineEngine:
         last_unfulfillable: str | None = None
         moved = False
         exceeded_loops = True
+        skip_next_scan_pose = False
 
         for cycle_idx in range(1, self.max_rescan_loops + 1):
             # 입고(inbound) 단계에서는 VLM 없이 좌표/앞뒤만 즉시 스캔하고, 후속 inspect 단계에서 VLM 일괄 검수
-            ok, _, _ = self._scan_and_sync(trace, zone=zone, run_vlm=(zone != "inbound"))
+            # camera_orbit_scan(drink_standing reorient) 직후에는 로봇이 90° 측면 촬영 자세이므로 scan_pose 이동 생략
+            ok, _, _ = self._scan_and_sync(
+                trace,
+                zone=zone,
+                run_vlm=(zone != "inbound"),
+                skip_pose_move=skip_next_scan_pose,
+            )
+            skip_next_scan_pose = False
             moved = True
             if not ok:
                 return trace
@@ -566,6 +658,52 @@ class StorePipelineEngine:
                 exceeded_loops = False
                 break
 
+            if parsed.intent == "order" and cycle_idx == 1 and not confirm_partial:
+                checkout_goals = [
+                    sg for sg in task_spec.subgoals
+                    if sg.goal_type == "in_container" and sg.target == "checkout"
+                ]
+                has_discovery = any(
+                    sg.goal_type in ("front_facing", "unblock_layer") for sg in task_spec.subgoals
+                )
+                # 매대에 미확인 뒷면(reorient_count < 1)이나 2층 적재(depth_layer >= 2) 상품이 남아 있으면
+                # 정체를 먼저 확인해야 하므로 성급히 품절 확인질문을 띄우지 않는다.
+                has_unverified_in_world = any(
+                    p.location not in ("checkout", "disposal")
+                    and ((p.is_backside and p.reorient_count < 1) or p.depth_layer >= 2)
+                    for p in world_state.products
+                )
+                if (
+                    0 < len(checkout_goals) < total_requested
+                    and not has_unverified_in_world
+                    and (bool(task_spec.unfulfillable_reason) or not has_discovery)
+                ):
+                    avail_names = [
+                        p.name for sg in checkout_goals
+                        if (p := world_state.get_product(sg.track_id)) is not None and p.name
+                    ]
+                    avail_summary = ", ".join(dict.fromkeys(avail_names)) or "준비 가능한 상품"
+                    reason_note = task_spec.unfulfillable_reason or "일부 상품 재고 부족"
+                    question = (
+                        f"요청하신 상품 중 일부가 품절입니다 ({reason_note}). "
+                        f"준비 가능한 '{avail_summary}' {len(checkout_goals)}개라도 먼저 받으시겠어요?"
+                    )
+                    trace.cycles.append(cycle_info)
+                    if moved:
+                        self._run_step(
+                            trace,
+                            RobotActionStep(action_type="home", reason="부분 품절 고객 확인 대기 홈 복귀"),
+                        )
+                    return self._finish_with_clarification(
+                        trace,
+                        question=question,
+                        reason=reason_note,
+                        candidates=avail_names,
+                        raw_text=parsed.raw_text,
+                        kind="partial_stock",
+                        original_parsed=parsed,
+                    )
+
             plan = self.planner.plan(world_state, task_spec, self.domain)
             cycle_info["planned_actions"] = [
                 {
@@ -626,6 +764,8 @@ class StorePipelineEngine:
                     checkout_fulfilled += 1
                 elif sym_act.action_type == "reorient":
                     reorient_counts[sym_act.track_id] = reorient_counts.get(sym_act.track_id, 0) + 1
+                    if step.product_category == "drink_standing":
+                        skip_next_scan_pose = True
 
                 cur_state = self.domain.apply(cur_state, sym_act)
                 moved_prod = cur_state.get_product(sym_act.track_id)
@@ -657,17 +797,24 @@ class StorePipelineEngine:
             if checkout_fulfilled >= total_requested and total_requested > 0:
                 trace.success = True
                 trace.message = "고객 주문 처리 완료"
+            elif checkout_fulfilled > 0 and confirm_partial:
+                trace.success = True
+                trace.message = f"요청하신 상품 중 준비 가능한 {checkout_fulfilled}개 전달 완료"
             elif checkout_fulfilled > 0:
                 trace.success = False
-                trace.message = (
-                    last_unfulfillable
-                    or f"주문 수량 일부만 처리되었습니다 ({checkout_fulfilled}/{total_requested}개, 잔여 품절)."
+                trace.message = self._format_stock_notice(
+                    parsed,
+                    fulfilled=checkout_fulfilled,
+                    total=total_requested,
+                    detail=last_unfulfillable,
                 )
             else:
                 trace.success = False
-                trace.message = (
-                    last_unfulfillable
-                    or "요청한 상품을 매대에서 찾지 못했습니다 (품절 또는 판독 불가)."
+                trace.message = self._format_stock_notice(
+                    parsed,
+                    fulfilled=0,
+                    total=total_requested,
+                    detail=last_unfulfillable,
                 )
             return trace
 

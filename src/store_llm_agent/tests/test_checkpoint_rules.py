@@ -74,20 +74,27 @@ def test_backside_product_still_cannot_be_displayed() -> None:
 
 
 def test_standing_drink_yaw_correction_is_not_disposed_after_first_reorient() -> None:
-    """세워진 주스(drink_standing)는 제자리 yaw 1회 후에도 즉시 폐기 대상이 아니며 Flip Zone도 요구하지 않는다."""
+    """세워진 주스(drink_standing)는 Flip Zone 경유 후 camera_orbit_scan을 수행하고 최대 2회까지 허용한다."""
+    assert load_flip_zone(ZONES_PATH)[:3] == [275.1, 0.1, 15.0]
     domain = _domain(with_flip_zone=True)
-    raw = {
+    # 진열대에 있을 때는 Flip Zone 경유 전 직접 reorient 금지 (선반 간섭/궤도 상승 방지)
+    raw_shelf = {
         "track_id": "d1", "product_name": "drink_standing", "yolo_class": "product_back",
         "is_backside": True, "status": "NeedsReorientation",
         "pose_3d_base": [410.0, 0.0, 140.0, 0.0], "depth_layer": 1,
     }
-    state0 = _state(domain, [raw], counts={"d1": 0})
-    assert state0.get_product("d1").robot_product_key == "drink_standing"
-    ok, reason = domain.check_precondition(state0, SymbolicAction(action_type="reorient", track_id="d1"))
-    assert ok, reason  # Flip Zone 경유·Z 상한 없이 진열 위치에서 바로 보정
+    state_shelf = _state(domain, [raw_shelf], counts={"d1": 0})
+    assert state_shelf.get_product("d1").robot_product_key == "drink_standing"
+    ok_direct, _ = domain.check_precondition(state_shelf, SymbolicAction(action_type="reorient", track_id="d1"))
+    assert not ok_direct
 
-    # yaw 1회 후에도 뒷면(2·4면)으로 재확인된 경우: 일반 상품이면 폐기 대상, 세워진 주스는 아직 아님
-    state1 = _state(domain, [raw], counts={"d1": 1})
+    # Flip Zone으로 이동 후 reorient 허용 + 1회 후에도 즉시 폐기 대상 아님
+    raw_flip = dict(raw_shelf, pose_3d_base=[430.0, 120.0, 30.0, 0.0])
+    state0 = _state(domain, [raw_flip], counts={"d1": 0})
+    ok, reason = domain.check_precondition(state0, SymbolicAction(action_type="reorient", track_id="d1"))
+    assert ok, reason
+
+    state1 = _state(domain, [raw_flip], counts={"d1": 1})
     ok, _ = domain.check_precondition(
         state1, SymbolicAction(action_type="pick_place", track_id="d1", dest_id="disposal")
     )
@@ -96,7 +103,7 @@ def test_standing_drink_yaw_correction_is_not_disposed_after_first_reorient() ->
     assert ok, reason
 
     # 2회 보정에도 해소되지 않으면 그때 폐기 허용 (무한 루프 방지)
-    state2 = _state(domain, [raw], counts={"d1": 2})
+    state2 = _state(domain, [raw_flip], counts={"d1": 2})
     ok, reason = domain.check_precondition(
         state2, SymbolicAction(action_type="pick_place", track_id="d1", dest_id="disposal")
     )
@@ -383,3 +390,202 @@ def test_front_scan_surface_offset_matches_top_scan_and_preserves_top_pose() -> 
     assert p["status"] == "NeedsReorientation"
     assert p["robot_product_key"] == "drink_standing"
     assert p["pose_3d_base"] == top_pose
+
+
+def test_out_of_stock_and_partial_stock_customer_notice() -> None:
+    """전량 품절·부분 재고 부족·재고 문의 0건 시 한국어 품절 안내문과 대체 가능 상품을 함께 안내한다."""
+    from unittest.mock import MagicMock
+    from store_llm_agent.core.llm_parser import ItemCondition, OrderConditions
+    from store_llm_agent.core.mode_fsm import ModeFSM
+    from store_llm_agent.core.pipeline_engine import StorePipelineEngine
+    from store_llm_agent.core.symbolic_planner import SymbolicPlanner
+    from store_llm_agent.core.task_formalizer import Subgoal, TaskSpec
+
+    kg = KGManager()
+    kg.load_initial_graph(TTL_PATH, CATALOG_PATH, zones_yaml=ZONES_PATH)
+    fsm = ModeFSM(required_vest_frames=1)
+
+    parser = MagicMock()
+    formalizer = MagicMock()
+    display_tiers = load_display_tiers(ZONES_PATH)
+    domain = ActionDomain(
+        display_tiers=display_tiers,
+        buffer_slots=load_buffer_slots(ZONES_PATH),
+        zone_bounds=load_zone_bounds(ZONES_PATH),
+    )
+
+    # 1) 토마토주스 전량 품절 + 매대에 포스틱만 남아 있는 경우
+    parser.parse_intent.return_value = OrderConditions(
+        intent="order", items=[ItemCondition(name="토마토주스", quantity=1)]
+    )
+    formalizer.formalize.return_value = (
+        TaskSpec(intent="order", subgoals=[], unfulfillable_reason="정상 토마토주스 없음"), []
+    )
+    scan_only_postick = [
+        {
+            "track_id": "p1", "product_name": "포스틱", "yolo_class": "postick_front",
+            "is_backside": False, "status": "Normal",
+            "pose_3d_base": [420.0, -100.0, 40.0, 0.0], "depth_layer": 1,
+        }
+    ]
+    engine = StorePipelineEngine(
+        kg_manager=kg,
+        mode_fsm=fsm,
+        llm_parser=parser,
+        task_formalizer=formalizer,
+        action_domain=domain,
+        symbolic_planner=SymbolicPlanner(),
+        scan_fn=lambda _z, _v: (True, "OK", scan_only_postick, _CONTAINERS),
+        execute_action_fn=lambda _s: (True, "OK"),
+        display_tiers=display_tiers,
+    )
+
+    trace_oos = engine.handle_command("토마토주스 하나 줘")
+    assert trace_oos.success is False
+    assert "토마토주스" in trace_oos.message
+    assert "품절" in trace_oos.message
+    assert "포스틱" in trace_oos.message
+
+    # 2) query_stock 0건일 때도 품절 안내문 출력
+    parser.parse_intent.return_value = OrderConditions(
+        intent="query_stock", items=[ItemCondition(name="토마토주스", quantity=1)]
+    )
+    trace_qs = engine.handle_command("토마토주스 남았어?")
+    assert trace_qs.success is True
+    assert "품절" in trace_qs.message
+    assert "포스틱" in trace_qs.message
+
+    # 3) 토마토주스 2개 요청 중 1개만 재고가 있는 경우: 결제통 이동 전 먼저 확인질문
+    parser.parse_intent.return_value = OrderConditions(
+        intent="order", items=[ItemCondition(name="토마토주스", quantity=2)]
+    )
+    scan_one_drink = [
+        {
+            "track_id": "d1", "product_name": "토마토주스", "yolo_class": "drink_front",
+            "is_backside": False, "status": "Normal",
+            "pose_3d_base": [420.0, 0.0, 140.0, 0.0], "depth_layer": 1,
+        }
+    ]
+    formalizer.formalize.side_effect = [
+        (TaskSpec(intent="order", subgoals=[Subgoal(goal_type="in_container", track_id="d1", target="checkout")], unfulfillable_reason="잔여 수량 부족"), []),
+        (TaskSpec(intent="order", subgoals=[Subgoal(goal_type="in_container", track_id="d1", target="checkout")], unfulfillable_reason="잔여 수량 부족"), []),
+        (TaskSpec(intent="order", subgoals=[], unfulfillable_reason="잔여 수량 부족"), []),
+    ]
+    engine._scan_fn = lambda _z, _v: (True, "OK", scan_one_drink, _CONTAINERS)
+    trace_ask = engine.handle_command("토마토주스 2개 줘")
+    assert trace_ask.needs_clarification is True
+    assert "1개라도" in trace_ask.clarification_question
+    assert all(a.action_type != "pick_place" for a in trace_ask.executed_actions)
+
+    # 3-a) 손님이 "응 남은 거라도 줘"라고 승낙하면 그때 결제통 이동 실행
+    scans = iter([scan_one_drink, []])
+    engine._scan_fn = lambda _z, _v: (True, "OK", next(scans, []), _CONTAINERS)
+    trace_yes = engine.handle_command("응 남은 거라도 줘")
+    assert trace_yes.success is True
+    assert any(a.action_type == "pick_place" for a in trace_yes.executed_actions)
+
+    # 3-b) 거절/취소 응답 시 0스텝 종료
+    formalizer.formalize.side_effect = [
+        (TaskSpec(intent="order", subgoals=[Subgoal(goal_type="in_container", track_id="d1", target="checkout")], unfulfillable_reason="잔여 수량 부족"), []),
+    ]
+    engine._scan_fn = lambda _z, _v: (True, "OK", scan_one_drink, _CONTAINERS)
+    engine.handle_command("토마토주스 2개 줘")
+    trace_no = engine.handle_command("아니 취소할래")
+    assert trace_no.success is True
+    assert trace_no.executed_actions == []
+    assert "취소" in trace_no.message
+
+
+def test_partial_stock_new_condition_reparses_and_unverified_backside_skips_early_prompt() -> None:
+    """1) 부분 품절 질문 뒤 '농심꺼라도 줘'처럼 새 조건이 오면 재파싱하고, 2) 미확인 뒷면이 남아있으면 먼저 뒤집기한다."""
+    from unittest.mock import MagicMock
+    from store_llm_agent.core.llm_parser import ItemCondition, OrderConditions
+    from store_llm_agent.core.mode_fsm import ModeFSM
+    from store_llm_agent.core.pipeline_engine import StorePipelineEngine
+    from store_llm_agent.core.symbolic_planner import SymbolicPlanner
+    from store_llm_agent.core.task_formalizer import Subgoal, TaskSpec
+
+    kg = KGManager()
+    kg.load_initial_graph(TTL_PATH, CATALOG_PATH, zones_yaml=ZONES_PATH)
+    fsm = ModeFSM(required_vest_frames=1)
+    parser = MagicMock()
+    formalizer = MagicMock()
+    display_tiers = load_display_tiers(ZONES_PATH)
+    domain = ActionDomain(
+        display_tiers=display_tiers,
+        buffer_slots=load_buffer_slots(ZONES_PATH),
+        zone_bounds=load_zone_bounds(ZONES_PATH),
+    )
+
+    # 1) 부분 품절 확인질문 후 "농심꺼라도 줘" -> parser 재호출로 포스틱만 실행
+    parser.parse_intent.side_effect = [
+        OrderConditions(
+            intent="order",
+            items=[ItemCondition(name="아몬드 빼빼로", quantity=1), ItemCondition(name="포스틱", quantity=1)],
+        ),
+        OrderConditions(intent="order", items=[ItemCondition(name="포스틱", quantity=1)]),
+    ]
+    scan_no_back = [
+        {
+            "track_id": "p1", "product_name": "포스틱", "yolo_class": "postick_front",
+            "is_backside": False, "status": "Normal",
+            "pose_3d_base": [420.0, -100.0, 40.0, 0.0], "depth_layer": 1,
+        }
+    ]
+    formalizer.formalize.side_effect = [
+        (TaskSpec(intent="order", subgoals=[Subgoal(goal_type="in_container", track_id="p1", target="checkout")], unfulfillable_reason="빼빼로 없음"), []),
+        (TaskSpec(intent="order", subgoals=[Subgoal(goal_type="in_container", track_id="p1", target="checkout")]), []),
+    ]
+    engine = StorePipelineEngine(
+        kg_manager=kg,
+        mode_fsm=fsm,
+        llm_parser=parser,
+        task_formalizer=formalizer,
+        action_domain=domain,
+        symbolic_planner=SymbolicPlanner(),
+        scan_fn=lambda _z, _v: (True, "OK", scan_no_back, _CONTAINERS),
+        execute_action_fn=lambda _s: (True, "OK"),
+        display_tiers=display_tiers,
+    )
+    ask = engine.handle_command("아몬드 빼빼로, 포스틱 둘 다 줘")
+    assert ask.needs_clarification is True
+
+    res_brand = engine.handle_command("농심꺼라도 줘")
+    assert parser.parse_intent.call_count == 2
+    assert res_brand.success is True
+
+    # 2) 매대에 미확인 뒷면(in3)이 남아있으면 partial_stock 질문 없이 먼저 뒤집기 실행
+    parser.parse_intent.side_effect = None
+    parser.parse_intent.return_value = OrderConditions(
+        intent="order",
+        items=[ItemCondition(name="아몬드 빼빼로", quantity=1), ItemCondition(name="포스틱", quantity=1)],
+    )
+    scan_with_back = [
+        {
+            "track_id": "p1", "product_name": "포스틱", "yolo_class": "postick_front",
+            "is_backside": False, "status": "Normal",
+            "pose_3d_base": [420.0, -100.0, 40.0, 0.0], "depth_layer": 1,
+        },
+        {
+            "track_id": "in3", "product_name": "product_back", "yolo_class": "product_back",
+            "is_backside": True, "status": "NeedsReorientation",
+            "pose_3d_base": [410.0, 220.0, 45.0, 0.0], "depth_layer": 1,
+        },
+    ]
+    scan_after_flip = [
+        {
+            "track_id": "in3", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front",
+            "is_backside": False, "status": "Normal",
+            "pose_3d_base": [410.0, 220.0, 45.0, 0.0], "depth_layer": 1,
+        },
+    ]
+    formalizer.formalize.side_effect = [
+        (TaskSpec(intent="order", subgoals=[Subgoal(goal_type="in_container", track_id="p1", target="checkout")], unfulfillable_reason="성급한 품절 가정"), []),
+        (TaskSpec(intent="order", subgoals=[Subgoal(goal_type="front_facing", track_id="in3")]), []),
+    ]
+    # 1차 스캔에 뒷면이 있으므로 partial_stock 차단 -> p1 이동 후 재스캔으로 뒷면 확인 가능
+    scans = iter([scan_with_back, scan_after_flip])
+    engine._scan_fn = lambda _z, _v: (True, "OK", next(scans, []), _CONTAINERS)
+    res_flip = engine.handle_command("둘 다 줘")
+    assert res_flip.needs_clarification is False
+    assert any(a.action_type == "pick_place" for a in res_flip.executed_actions)
