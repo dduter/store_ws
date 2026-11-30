@@ -15,9 +15,14 @@
 - `src/store_bringup/`: 통합 런치 (`mock_robot.launch.py`, `executor.launch.py`, `store_bot.launch.py`)
 
 ## Build & Test (Underlay: `ws_dsr` + Overlay: `store_ws`)
+> **Underlay 안내**: `ws_dsr`은 실물 하드웨어 제어용 공식 ROS 2 드라이버(`doosan-robot2`, `onrobot-ros2`, `rg2`)가 빌드된 기반 워크스페이스 예시입니다.  
+> - **실물 로봇(`executor_node`) 실행 시**: 두산/OnRobot 드라이버가 설치된 워크스페이스(`ws_dsr` 등 실물 PC의 해당 경로)를 먼저 `source`하세요.  
+> - **LLM · Mock 로봇 단독 빌드/테스트 시**: 실물 드라이버를 쓰지 않으므로 `ws_dsr` Underlay 없이 `/opt/ros/jazzy/setup.bash`와 `store_ws/.venv`만으로 독립 실행할 수 있습니다.
+
 ```bash
 cd ~/store_ws
 source /opt/ros/jazzy/setup.bash
+# 실물 로봇 드라이버 연동 시에만 Underlay source (예: ~/ws_cobot_pjt/ws_dsr/install/setup.bash)
 source ~/ws_cobot_pjt/ws_dsr/install/setup.bash
 colcon build --symlink-install
 source ~/store_ws/install/local_setup.bash
