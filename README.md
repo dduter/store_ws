@@ -99,7 +99,7 @@ REMOTE_ADMIN_KEY=my-secret ros2 launch store_bringup store_bot.launch.py \
 
 2. **Python 의존성 및 `.env` 환경변수**
    - `requirements.txt`에 `rdflib>=7.0`, `owlrl>=7.0`, `faster-whisper>=1.1`가 추가되었습니다. ROS 2 `rclpy`와 함께 쓰려면 `--system-site-packages` 옵션으로 venv를 생성하거나 시스템 Python 환경에 설치하세요.
-   - 워크스페이스 루트 `.env`에 `OPENAI_API_KEY`가 필요합니다. `STT_BACKEND`는 기본 `auto`(`faster-whisper` 로컬 VAD 우선, 불가 시 OpenAI `whisper-1` 폴백)를 권장하며, `HF_TOKEN`은 선택 사항입니다.
+   - 워크스페이스 루트 `.env`에 `OPENAI_API_KEY`가 필요합니다. `STT_BACKEND`는 기본 `openai` (`whisper-1`)로 확정되어 있으며, 오프라인 로컬 인식이 필요할 때만 `STT_BACKEND=local` (`faster-whisper`)로 전환할 수 있습니다.
 
 3. **파트 간 ROS 2 연동 규약 확인**
    - **`action_timeout_sec`**: 실기 장동작 대응을 위해 `orchestrator` 기본값을 `90.0`초로 상향했습니다.
@@ -114,7 +114,7 @@ REMOTE_ADMIN_KEY=my-secret ros2 launch store_bringup store_bot.launch.py \
 ## LLM · Ontology 파트 구현 기술 상세 (`store_llm_agent`)
 
 1. **음성 인식 (`core/voice_stt.py`)**
-   - `faster-whisper` (`vad_filter=True`, `beam_size=1`, GPU 시 `large-v3-turbo/float16`, CPU 시 `small/int8`) 로컬 우선 + 실패 시 OpenAI `whisper-1` 폴백, 매장 도메인 한국어 프롬프트(`DEFAULT_STT_PROMPT`) 적용.
+   - 기본 백엔드는 OpenAI `whisper-1` (`STT_BACKEND=openai`)이며, 매장 도메인 한국어 프롬프트(`DEFAULT_STT_PROMPT`)를 적용해 1~2초대 응답으로 동작합니다. 필요 시 `STT_BACKEND=local`로 로컬 `faster-whisper`(`vad_filter=True`, `beam_size=1`) 전환도 지원합니다.
 
 2. **3-에이전트 계층형 판단 파이프라인 (`OntoPlan` + `STOREPLAN`)**
    - **1차 파서 (`core/llm_parser.py`)**: OpenAI Structured Output(`OrderConditions`)으로 의도(`order`, `query_stock`, `inspect`, `dispose`, `inbound`, `remote`, `clarify`) 및 속성 슬롯 추출, 모호·미매칭 발화 시 로봇 동작 0스텝 정지 후 확인질문(`clarify`) 및 연속 대화 맥락 처리.

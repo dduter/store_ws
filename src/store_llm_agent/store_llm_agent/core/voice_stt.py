@@ -125,7 +125,7 @@ class WhisperSTT:
         self._resolved_device: str = ""
         self._resolved_compute: str = ""
 
-        env_backend = (backend or os.environ.get("STT_BACKEND") or "auto").strip().lower()
+        env_backend = (backend or os.environ.get("STT_BACKEND") or "openai").strip().lower()
         self.backend = "openai" if client is not None else env_backend
         self.model_size = (model_size or os.environ.get("STT_MODEL") or "").strip()
 
