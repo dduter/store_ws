@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: yolo-detection
     network_mode: host
+    ipc: host
     deploy:
       resources:
         reservations:

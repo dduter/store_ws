@@ -1221,3 +1221,27 @@
   - 격리 환경(`ROS_DOMAIN_ID=137`, `ROS_AUTOMATIC_DISCOVERY_RANGE=OFF`) `pytest` 전체 통과 (로봇 + 비전 + 웹 UI)
   - Codex 크로스모델 리뷰 `[P1]` 2건·`[P2]` 4건 전건 해결, 실물 로봇(`/dsr01`) 비접촉 준수.
 - **후속 조치**: 진열대 도착 후 `teach_zones` 8번(`scan_front_pose`)·6번(`display_tiers`) 실측, 비전 팀 로봇 사용 종료 후 토마토주스 실물로 `in_place_yaw_90`·`long_axis_roll_90` 실기 검증 진행.
+
+
+---
+
+## [2026-11-30 11:01] `ryu` 브랜치 비전 최신 작업분 `main` 통합 (`TEAM/store_ws`)
+
+- **목적 / 배경**: `origin/main` 통합본(로봇 제어·UI·정면 스캔·`drink_standing`/`drink_lying`·`get_current_posx`)을 보존한 상태에서 `ryu` 브랜치의 11/28~29 비전 작업(2단계 병렬 `VlmInspector`, `products_yolov8n.pt`, `vest.pt`, DDS/Docker 설정, 뷰어 스크립트, 빼빼로/포스틱 `depth_mm` 실측값)을 `/home/ms-04/TEAM/store_ws`에 병합·검증.
+- **담당 역할**:
+  - **Antigravity**: `origin/main` 클론 및 비전 자산·스크립트 복사, `perception_node.py` / `vision_vlm.py` / `yolo_docker_node.py` / `products_catalog.yaml` / `docker-compose.yaml` / `test_vision_core.py` 병합, `vision_vlm.py` 날짜 파싱(`YY.MM.DD` 지원 및 혼합 구분자 거부) 보완, `colcon build` 및 `pytest` 전체 검증.
+  - **Codex**: `codex exec review --uncommitted` 실행 시 Linux `bubblewrap` 샌드박스 권한 오류로 미검증(Graceful Fallback).
+- **변경 파일 및 핵심 내용**:
+  - [config/products_catalog.yaml](file:///home/ms-04/TEAM/store_ws/config/products_catalog.yaml): `pepero_almond`에 `depth_mm: 23.0`, `postick`에 `depth_mm: 57.0` 추가 (`origin/main`의 `drink_standing`/`drink_lying`/`product_back` 및 로봇 파라미터 유지).
+  - [config/weights/products_yolov8n.pt](file:///home/ms-04/TEAM/store_ws/config/weights/products_yolov8n.pt), [config/weights/vest.pt](file:///home/ms-04/TEAM/store_ws/config/weights/vest.pt): `ryu` 학습 가중치 배치 및 [.gitignore](file:///home/ms-04/TEAM/store_ws/.gitignore) 예외 허용(`!config/weights/products_yolov8n.pt`, `!config/weights/vest.pt`).
+  - [config/cyclonedds.xml](file:///home/ms-04/TEAM/store_ws/config/cyclonedds.xml), [docker/docker-compose.yaml](file:///home/ms-04/TEAM/store_ws/docker/docker-compose.yaml): `lo` 바인딩 + `AllowMulticast=true` + `ipc: host` 적용.
+  - [docker/vision_ws/store_yolo_docker/store_yolo_docker/yolo_docker_node.py](file:///home/ms-04/TEAM/store_ws/docker/vision_ws/store_yolo_docker/store_yolo_docker/yolo_docker_node.py): `origin/main`의 `minAreaRect` 축 반전 수정·D435i `vest` 비상정지 유지, `vest_weights_path` 기본값만 `/config/weights/vest.pt`로 변경.
+  - [src/store_vision/store_vision/core/vision_vlm.py](file:///home/ms-04/TEAM/store_ws/src/store_vision/store_vision/core/vision_vlm.py) & [src/store_vision/store_vision/nodes/perception_node.py](file:///home/ms-04/TEAM/store_ws/src/store_vision/store_vision/nodes/perception_node.py): `origin/main`의 `get_current_posx`·`shelf_front`·`drink_standing`/`drink_lying`·`assign_depth_layers`를 유지하고 `ryu`의 `VlmInspector` 병렬 검수 및 `/store/vlm_inspection_debug` 발행을 통합. `parse_expiration_date()`에 2자리 연도(`YY.MM.DD`) 및 일관된 구분자 검사 반영.
+  - [src/store_vision/tests/test_vision_core.py](file:///home/ms-04/TEAM/store_ws/src/store_vision/tests/test_vision_core.py): `origin/main` 크기 역추정·`shelf_front`·`vest` 테스트 유지 + `VlmInspector`·1/2단계 `handle_scan` 테스트 통합.
+  - `scripts/`: `view_d435i_yolo.py`, `view_vest_ros.py`, `view_vest_webcam.py`, `view_vest_topic.py`, `merge_datasets.py`, `train_yolo.py`, `mobile_yolo_test.py` 추가.
+- **테스트 / 리뷰 결과**:
+  - `colcon build --symlink-install --packages-select store_interfaces store_vision store_robot_control store_web_ui store_bringup`: 5개 패키지 모두 빌드 성공 (`12.1s`).
+  - `pytest src/store_vision/tests src/store_robot_control/tests -q`: **397 passed in 41.43s** (`test_web_ui.py`는 시스템 Python에 `fastapi` 미설치로 제외).
+  - `codex exec review --uncommitted`: Codex `bubblewrap` 샌드박스 오류로 미검증.
+- **남은 TODO**:
+  - 변경 내역 확인 후 `/home/ms-04/TEAM/store_ws`에서 `git add` / `git commit` / `git push origin main` 진행.

@@ -12,9 +12,13 @@ venv/
 
 # Secrets & local env
 .env
+.certs/
 
 # Large binary weights & runtime data
 config/weights/*.pt
+!config/weights/products_yolov8n.pt
+!config/weights/vest.pt
+runs/
 data/snapshots/*
 !data/snapshots/.gitkeep
 data/logs/*

@@ -20,7 +20,7 @@ class YoloDockerNode(Node):
         super().__init__('yolo_docker_node')
         self.declare_parameter('weights_path', '/config/weights/products_yolov8n.pt')
         self.declare_parameter('conf_threshold', 0.40)
-        self.declare_parameter('vest_weights_path', '/config/weights/vest_yolov8n.pt')
+        self.declare_parameter('vest_weights_path', '/config/weights/vest.pt')
         self.declare_parameter('vest_conf_threshold', 0.70)
         self._d435i_vest_estop_enabled = self.declare_parameter('d435i_vest_estop_enabled', True).value
         self._d435i_vest_conf_threshold = self.declare_parameter('d435i_vest_conf_threshold', 0.70).value

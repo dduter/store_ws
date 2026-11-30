@@ -1,6 +1,5 @@
 import json
 import os
-from functools import partial
 from pathlib import Path
 from threading import Event, Lock
 
@@ -35,7 +34,7 @@ from store_vision.core.coordinate_math import (
     pose_6d_to_matrix,
 )
 from store_vision.core.depth_layer import assign_depth_layers
-from store_vision.core.vision_vlm import inspect_crop_with_openai, inspect_crops_parallel
+from store_vision.core.vision_vlm import VlmInspector, crop_roi_bgr
 from store_vision.nodes.image_utils import image_msg_to_numpy
 
 
@@ -51,6 +50,7 @@ class PerceptionNode(Node):
             ('depth_topic', '/camera/aligned_depth_to_color/image_raw'),
             ('camera_info_topic', '/camera/color/camera_info'),
             ('vlm_enabled', True), ('vlm_model', 'gpt-4o'), ('vlm_timeout_sec', 12.0),
+            ('vlm_max_workers', 4), ('vlm_roi_pad_ratio', 0.05),
             ('d435i_vest_estop_enabled', True), ('d435i_vest_conf_threshold', 0.70),
             ('layer_gap_mm', 25.0), ('heartbeat_period_sec', 2.0),
             ('fx', 615.0), ('fy', 615.0), ('cx', 320.0), ('cy', 240.0),
@@ -74,6 +74,11 @@ class PerceptionNode(Node):
         self._vlm_enabled = param('vlm_enabled').value
         self._vlm_model = param('vlm_model').value
         self._vlm_timeout = param('vlm_timeout_sec').value
+        self._vlm_max_workers = param('vlm_max_workers').value
+        self._vlm_roi_pad_ratio = param('vlm_roi_pad_ratio').value
+        self.vlm_inspector = VlmInspector(
+            model=self._vlm_model, timeout_sec=self._vlm_timeout
+        )
         self._layer_gap_mm = param('layer_gap_mm').value
         self._pose_timeout = param('robot_pose_timeout_sec').value
         self._intrinsics = tuple(param(name).value for name in ('fx', 'fy', 'cx', 'cy'))
@@ -113,6 +118,7 @@ class PerceptionNode(Node):
             String, '/store/yolo_detections', self.on_yolo, 10, callback_group=self._io_group
         )
         self._health_pub = self.create_publisher(NodeHealth, '/store/node_health', 10)
+        self.vlm_debug_pub = self.create_publisher(String, '/store/vlm_inspection_debug', 10)
         self.create_subscription(
             String, '/store/node_health_raw', self.on_health_raw, 10, callback_group=self._io_group
         )
@@ -330,43 +336,60 @@ class PerceptionNode(Node):
             product.depth_layer = item['depth_layer']
             products.append(product)
 
-        if request.run_vlm_inspection and self._vlm_enabled:
-            api_key = os.environ.get('OPENAI_API_KEY')
-            if color is not None and api_key:
-                self._inspect_products(products, color, api_key)
+        front_indices = [idx for idx, product in enumerate(products) if not product.is_backside]
+        if request.run_vlm_inspection and self._vlm_enabled and front_indices:
+            has_key = bool(
+                os.environ.get('OPENAI_API_KEY')
+                or self.vlm_inspector.api_key
+                or self.vlm_inspector._client is not None
+            )
+            if color is not None and has_key:
+                self._inspect_products(products, color, front_indices)
             else:
                 self.get_logger().warning('VLM 검수가 요청되었으나 컬러 프레임 또는 OPENAI_API_KEY가 없어 Unjudgeable로 표시합니다.')
-                for product in products:
-                    if not product.is_backside:
-                        product.status = 'Unjudgeable'
+                for prod_idx in front_indices:
+                    products[prod_idx].status = 'Unjudgeable'
 
         response.products = products
         response.success = True
         response.error_code = 'OK'
         return response
 
-    def _inspect_products(self, products, color, api_key) -> None:
-        height, width = color.shape[:2]
-        candidates, crops = [], []
-        for product in products:
-            if product.is_backside:
-                continue
-            x1, y1, x2, y2 = product.bbox_px
-            product.status = 'Unreadable'
-            if x2 > 0 and y2 > 0:
-                crop = color[max(0, y1):min(height, y2), max(0, x1):min(width, x2)]
-                if crop.size:
-                    candidates.append(product)
-                    crops.append(crop)
-
-        inspect = partial(
-            inspect_crop_with_openai, api_key=api_key, model=self._vlm_model,
-            timeout_sec=self._vlm_timeout,
+    def _inspect_products(
+        self, products: list[DetectedProduct], color: np.ndarray, front_indices: list[int]
+    ) -> None:
+        vlm_tasks = [
+            (
+                prod_idx,
+                crop_roi_bgr(
+                    color,
+                    products[prod_idx].bbox_px,
+                    pad_ratio=self._vlm_roi_pad_ratio,
+                ),
+                products[prod_idx].product_name,
+            )
+            for prod_idx in front_indices
+        ]
+        vlm_results = self.vlm_inspector.inspect_batch_parallel(
+            vlm_tasks, max_workers=self._vlm_max_workers
         )
-        for product, result in zip(candidates, inspect_crops_parallel(crops, inspect)):
-            product.expiration_raw = result['expiration_raw']
-            product.status = result['status']
-            product.disposal_reason = result['disposal_reason']
+        for prod_idx, vlm_res in vlm_results.items():
+            products[prod_idx].expiration_raw = vlm_res.expiration_raw
+            products[prod_idx].status = vlm_res.status
+            products[prod_idx].disposal_reason = vlm_res.disposal_reason
+
+        debug_items = [
+            {
+                'bbox_px': [int(v) for v in p.bbox_px],
+                'yolo_class': p.yolo_class,
+                'is_backside': p.is_backside,
+                'expiration_raw': p.expiration_raw,
+                'status': p.status,
+                'disposal_reason': p.disposal_reason,
+            }
+            for p in products
+        ]
+        self.vlm_debug_pub.publish(String(data=json.dumps({'products': debug_items})))
 
 
 def main(args=None) -> None:

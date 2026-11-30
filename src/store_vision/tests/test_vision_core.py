@@ -1,4 +1,5 @@
 from datetime import date
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,12 +26,11 @@ from store_vision.core.coordinate_math import (
 )
 from store_vision.core.depth_layer import assign_depth_layers
 from store_vision.core.vision_vlm import (
-    classify_inspection_result,
-    inspect_crop_with_openai,
-    inspect_crops_parallel,
+    VlmInspector,
+    crop_roi_bgr,
     is_expired,
     parse_expiration_date,
-    parse_vlm_json,
+    resolve_vlm_status,
 )
 
 
@@ -129,63 +129,207 @@ def test_expiration_check():
     assert is_expired('unreadable', today=TODAY) is None
 
 
-@pytest.mark.parametrize(('raw', 'marker', 'backside', 'expected'), [
-    ('26.11.25', True, True, ('NeedsReorientation', '')),
-    ('26.11.25', True, False, ('MarkerContaminated', '검정 마카 오염')),
-    (' 26.11.25 ', False, False, ('Expired', '유통기한 만료 (26.11.25)')),
-    ('26.11.26', False, False, ('Normal', '')),
-    ('', False, False, ('Unreadable', '')),
-])
-def test_classify_inspection(raw, marker, backside, expected):
-    assert classify_inspection_result(raw, marker, is_backside=backside, today=TODAY) == expected
+def _make_mock_openai_client(responses_by_product: dict[str, str | Exception]):
+    """Build a minimal mock OpenAI client keyed by product_name in prompt text."""
+
+    class _Completions:
+        def create(self, **kwargs):
+            user_content = kwargs['messages'][1]['content']
+            prompt_text = user_content[0]['text']
+            for key, val in responses_by_product.items():
+                if key in prompt_text:
+                    if isinstance(val, Exception):
+                        raise val
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content=val))]
+                    )
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content='{"expiration_raw": "2026.12.31", "is_contaminated": false, "contamination_reason": ""}'
+                        )
+                    )
+                ]
+            )
+
+    return SimpleNamespace(chat=SimpleNamespace(completions=_Completions()))
 
 
-@pytest.mark.parametrize('wrapper', ['{}', '```json\n{}\n```', '```\n{}\n```'])
-def test_parse_vlm_json(wrapper):
-    payload = '{"expiration_raw": " 26.11.26 ", "marker_contaminated": true, "product_hint": "포스틱"}'
-    assert parse_vlm_json(wrapper.format(payload)) == {
-        'expiration_raw': '26.11.26', 'marker_contaminated': True, 'product_hint': '포스틱',
-    }
+def test_crop_roi_bgr_clamping_and_invalid():
+    frame = np.zeros((100, 120, 3), dtype=np.uint8)
+    crop = crop_roi_bgr(frame, [10, 20, 50, 60], pad_ratio=0.1)
+    assert crop.shape == (48, 48, 3)
+
+    clamped = crop_roi_bgr(frame, [-10, -5, 130, 110], pad_ratio=0.05)
+    assert clamped.shape == (100, 120, 3)
+
+    empty = crop_roi_bgr(frame, [50, 50, 50, 80])
+    assert empty.size == 0
 
 
-@pytest.mark.parametrize('raw', [
-    'bad JSON', '[1, 2]', 'null', '{"expiration_raw": 23, "marker_contaminated": "false", "product_hint": []}',
-])
-def test_parse_vlm_json_defaults(raw):
-    assert parse_vlm_json(raw) == {'expiration_raw': '', 'marker_contaminated': False, 'product_hint': ''}
+def test_resolve_vlm_status_priority():
+    assert resolve_vlm_status(True, '2026.11.01', True, 'marker', today=TODAY) == (
+        'NeedsReorientation',
+        '',
+    )
+    assert resolve_vlm_status(False, '2026.11.01', False, '', 'vlm_timeout', today=TODAY) == (
+        'Unjudgeable',
+        'vlm_timeout',
+    )
+    assert resolve_vlm_status(False, '2026.12.10', True, 'black_marker_stain', today=TODAY) == (
+        'MarkerContaminated',
+        'black_marker_stain',
+    )
+    assert resolve_vlm_status(False, '2026.11.20', False, '', today=TODAY) == (
+        'Expired',
+        'expired:2026.11.20',
+    )
+    assert resolve_vlm_status(False, '', False, '', today=TODAY) == (
+        'Unreadable',
+        'unreadable_expiration',
+    )
+    assert resolve_vlm_status(False, '2026.12.10', False, '', today=TODAY) == ('Normal', '')
 
 
-def test_inspect_crops_parallel_preserves_order():
-    assert inspect_crops_parallel([3, 1, 2, 0], lambda value: {'crop': value}, max_workers=2) == [
-        {'crop': 3}, {'crop': 1}, {'crop': 2}, {'crop': 0},
-    ]
-    assert inspect_crops_parallel([], lambda value: value) == []
+def test_vlm_inspector_parallel_batch():
+    client = _make_mock_openai_client(
+        {
+            'pepero': json.dumps(
+                {
+                    'expiration_raw': '2026.12.15',
+                    'is_contaminated': False,
+                    'contamination_reason': '',
+                }
+            ),
+            'drink': '```json\n{"expiration_raw": "2026.11.01", "is_contaminated": false, "contamination_reason": ""}\n```',
+            'postick': json.dumps(
+                {
+                    'expiration_raw': '2026.12.20',
+                    'is_contaminated': True,
+                    'contamination_reason': 'black_marker_stain',
+                }
+            ),
+            'broken': RuntimeError('network down'),
+        }
+    )
+    inspector = VlmInspector(client=client)
+    roi = np.full((64, 64, 3), 200, dtype=np.uint8)
+    results = inspector.inspect_batch_parallel(
+        [
+            (0, roi, 'pepero'),
+            (1, roi, 'drink'),
+            (2, roi, 'postick'),
+            (3, roi, 'broken'),
+        ],
+        max_workers=4,
+        today=TODAY,
+    )
+    assert results[0].status == 'Normal'
+    assert results[0].expiration_raw == '2026.12.15'
+    assert results[1].status == 'Expired'
+    assert results[1].disposal_reason == 'expired:2026.11.01'
+    assert results[2].status == 'MarkerContaminated'
+    assert results[2].disposal_reason == 'black_marker_stain'
+    assert results[3].status == 'Unjudgeable'
+    assert 'RuntimeError' in results[3].disposal_reason
 
 
-def test_inspect_crop_with_mock_client():
-    def create(**request):
-        assert request['model'] == 'gpt-4o'
-        assert request['timeout'] == 12.0
-        image_url = request['messages'][0]['content'][1]['image_url']['url']
-        assert image_url.startswith('data:image/jpeg;base64,')
-        message = SimpleNamespace(content='{"expiration_raw":"26.11.25","product_hint":"포스틱"}')
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+def test_perception_node_scan_split_stages():
+    from threading import Lock
 
-    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    crop = np.zeros((8, 8, 3), dtype=np.uint8)
-    assert inspect_crop_with_openai(crop, client=client, today=TODAY) == {
-        'expiration_raw': '26.11.25', 'product_hint': '포스틱', 'status': 'Expired',
-        'marker_contaminated': False, 'disposal_reason': '유통기한 만료 (26.11.25)',
-    }
+    from store_interfaces.srv import ScanWorkspace
+    from store_vision.nodes.perception_node import PerceptionNode
 
-    def timeout(**_):
-        raise TimeoutError
+    call_count = {'n': 0}
 
-    client.chat.completions.create = timeout
-    assert inspect_crop_with_openai(crop, client=client) == {
-        'expiration_raw': '', 'product_hint': '', 'status': 'Unreadable',
-        'marker_contaminated': False, 'disposal_reason': '',
-    }
+    class _CountingClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=self)
+
+        def create(self, **kwargs):
+            _ = kwargs
+            call_count['n'] += 1
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps(
+                                {
+                                    'expiration_raw': '2025.01.01',
+                                    'is_contaminated': True,
+                                    'contamination_reason': 'black_marker_stain',
+                                }
+                            )
+                        )
+                    )
+                ]
+            )
+
+    debug_msgs = []
+    node = SimpleNamespace(
+        _lock=Lock(),
+        _latest_color=None,
+        _latest_depth=np.full((480, 640), 400, dtype=np.uint16),
+        _latest_detections=[
+            {
+                'class_name': 'pepero_almond_front',
+                'is_backside': False,
+                'conf': 0.95,
+                'bbox_px': [100, 100, 200, 220],
+                'yaw_deg': 12.5,
+            },
+            {
+                'class_name': 'product_back',
+                'is_backside': True,
+                'conf': 0.91,
+                'bbox_px': [300, 100, 400, 220],
+                'yaw_deg': -5.0,
+            },
+        ],
+        _intrinsics=(500.0, 500.0, 320.0, 240.0),
+        _has_camera_info=True,
+        _containers=[],
+        _catalog=load_catalog_index(CONFIG / 'products_catalog.yaml'),
+        _layer_gap_mm=25.0,
+        _t_gripper2camera=np.eye(4),
+        _scan_transform=np.eye(4),
+        _scan_front_transform=np.eye(4),
+        _pose_client=None,
+        _vlm_enabled=True,
+        _vlm_max_workers=4,
+        _vlm_roi_pad_ratio=0.05,
+        vlm_inspector=VlmInspector(client=_CountingClient()),
+        vlm_debug_pub=SimpleNamespace(publish=debug_msgs.append),
+        get_logger=lambda: SimpleNamespace(warning=lambda _: None),
+    )
+    node._base_to_gripper = lambda zone: PerceptionNode._base_to_gripper(node, zone)
+    node._inspect_products = lambda products, color, front_indices: PerceptionNode._inspect_products(
+        node, products, color, front_indices
+    )
+
+    # Stage 1: run_vlm_inspection=False -> no VLM calls
+    req1 = ScanWorkspace.Request(zone='inbound', run_vlm_inspection=False)
+    res1 = PerceptionNode.handle_scan(node, req1, ScanWorkspace.Response())
+    assert res1.success is True
+    assert call_count['n'] == 0
+    assert [p.status for p in res1.products] == ['Normal', 'NeedsReorientation']
+
+    # Stage 2 without color frame -> Unjudgeable for front product
+    req2 = ScanWorkspace.Request(zone='inspect', run_vlm_inspection=True)
+    res2 = PerceptionNode.handle_scan(node, req2, ScanWorkspace.Response())
+    assert res2.success is True
+    assert [p.status for p in res2.products] == ['Unjudgeable', 'NeedsReorientation']
+
+    # Stage 2 with color frame -> VLM runs ONLY for front-side product + debug topic published
+    node._latest_color = np.full((480, 640, 3), 180, dtype=np.uint8)
+    res3 = PerceptionNode.handle_scan(node, req2, ScanWorkspace.Response())
+    assert res3.success is True
+    assert call_count['n'] == 1
+    assert res3.products[0].status == 'MarkerContaminated'
+    assert res3.products[0].expiration_raw == '2025.01.01'
+    assert res3.products[1].status == 'NeedsReorientation'
+    assert len(debug_msgs) == 1
 
 
 @pytest.mark.parametrize(('key', 'canonical', 'category', 'width'), [
