@@ -1812,3 +1812,17 @@
   - `scripts/view_d435i_yolo.py`: `status == 'MarkerContaminated'`일 때 `exp_raw`를 붙이지 않고 `status_ko`(`오염`)만 표시하도록 수정. (`Expired`/`Normal`은 기존처럼 날짜 유지)
 - **테스트 / 리뷰 결과**: `python3 -m py_compile scripts/view_d435i_yolo.py` 통과.
 - **남은 TODO**: 없음.
+
+## [2026-11-30 18:16] `origin/LLM` (`store_llm_agent`) 로컬 `store_ws` 병합
+
+- **목적 / 배경**: `/home/ms-04/TEAM/LLM`에 `origin/LLM` 최신본(`4202f5b`)을 내려받아 보존하고, 로컬 `/home/ms-04/store_ws` (`main`)에 병합.
+- **담당 역할**: Antigravity 단독 병합 및 충돌 해결·빌드 검증.
+- **변경 파일 및 핵심 내용**:
+  - `/home/ms-04/TEAM/LLM`: `git pull --ff-only origin LLM` 완료 (`4202f5b`).
+  - `/home/ms-04/store_ws`: `git merge --no-ff origin/LLM` (`cfd1c75`).
+  - `config/products_catalog.yaml` 충돌 해결: `main`의 로봇 파지·스캔 파라미터(`camera_orbit_scan`, `grasp_width_mm` 등)를 유지하고 `LLM`의 `drink.aliases`(`drink_lying`, `병음료` 등) 및 치수 주석 병합.
+- **테스트 / 리뷰 결과**:
+  - `colcon build --packages-select store_vision store_bringup store_llm_agent --symlink-install`: 3개 패키지 모두 빌드 성공 (1.75s).
+  - `pytest src/store_vision/tests/test_vision_core.py -v`: **87 passed in 0.68s**.
+  - `src/store_llm_agent/tests`: 현재 Vision PC 시스템 파이썬에 `networkx` 미설치로 수집 단계 중단 (`ModuleNotFoundError: No module named 'networkx'`).
+- **남은 TODO**: 원격 `origin/main` 푸시 여부는 사용자 확인 후 진행 (`cfd1c75` 현재 로컬 커밋 상태).
