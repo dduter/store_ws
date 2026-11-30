@@ -366,7 +366,7 @@ def test_config_directory(monkeypatch, tmp_path):
 def test_real_workspace_zones():
     zones = CONFIG / 'workspace_zones.yaml'
     assert load_scan_pose_6d(zones) == pytest.approx(
-        [295.733734, 18.080362, 402.806458, 60.482437, -177.727463, 57.507275],
+        [331.202362, 17.502460, 489.169159, 178.385834, -160.021973, -91.133484],
     )
     assert load_default_containers(zones) == [
         dict(container_type='checkout', drop_pose_base=[-69.8, -477.4, -40.0], valid=True, confidence=1.0),
