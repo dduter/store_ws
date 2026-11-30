@@ -168,32 +168,32 @@ class SimWorld:
                            true_status="Expired", expiration_raw="2025.01.01", disposal_reason="유통기한 만료"),
             ]
         elif preset_name == "inbound_3tier":
-            # 확정 3종 × 각 2개 = 6개 입고 상자 배치 (뒷면 + 2층 가림 포함, disposal[260,290] 회피)
+            # 확정 3종 × 각 2개 = 6개 입고 상자 배치 (뒷면 + 2층 가림 포함)
             items = [
-                SimProduct("in1", "포스틱", "postick_front", "snack_bag", [310.0, 225.0, 45.0, 0.0]),
-                SimProduct("in2", "토마토주스", "drink_front", "bottle", [360.0, 225.0, 45.0, 0.0]),
-                SimProduct("in3", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [410.0, 225.0, 45.0, 0.0], is_backside=True),
-                SimProduct("in4", "포스틱", "postick_front", "snack_bag", [410.0, 320.0, 45.0, 0.0]),
-                SimProduct("in5", "토마토주스", "drink_front", "bottle", [355.0, 320.0, 90.0, 0.0], depth_layer=2),
-                SimProduct("in6", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [355.0, 320.0, 45.0, 0.0], hidden_under="in5"),
+                SimProduct("in1", "포스틱", "postick_front", "snack_bag", [120.0, -420.0, 45.0, 0.0]),
+                SimProduct("in2", "토마토주스", "drink_front", "bottle", [190.0, -420.0, 45.0, 0.0]),
+                SimProduct("in3", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [260.0, -420.0, 45.0, 0.0], is_backside=True),
+                SimProduct("in4", "포스틱", "postick_front", "snack_bag", [330.0, -520.0, 45.0, 0.0]),
+                SimProduct("in5", "토마토주스", "drink_front", "bottle", [200.0, -520.0, 90.0, 0.0], depth_layer=2),
+                SimProduct("in6", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [200.0, -520.0, 45.0, 0.0], hidden_under="in5"),
             ]
         elif preset_name == "order_fefo":
             # 동일 종(포스틱 3개) 중 만료 제외 + 유통기한 임박(FEFO: f_soon) 우선 선택 검증
             items = [
-                SimProduct("f_late", "포스틱", "postick_front", "snack_bag", [300.0, -150.0, 40.0, 0.0],
+                SimProduct("f_late", "포스틱", "postick_front", "snack_bag", [445.5, -6.2, 15.0, 0.0],
                            expiration_raw="2027.12.01"),
-                SimProduct("f_soon", "포스틱", "postick_front", "snack_bag", [300.0, 0.0, 40.0, 0.0],
+                SimProduct("f_soon", "포스틱", "postick_front", "snack_bag", [459.3, -202.5, 15.0, 0.0],
                            expiration_raw="2026.12.01"),
-                SimProduct("f_exp", "포스틱", "postick_front", "snack_bag", [300.0, 150.0, 40.0, 0.0],
+                SimProduct("f_exp", "포스틱", "postick_front", "snack_bag", [663.0, 9.8, 120.0, 0.0],
                            true_status="Expired", expiration_raw="2025.01.01", disposal_reason="유통기한 만료"),
-                SimProduct("f_alt", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [420.0, 0.0, 140.0, 0.0],
+                SimProduct("f_alt", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [654.3, -126.8, 120.0, 0.0],
                            expiration_raw="2027.04.01"),
             ]
         elif preset_name == "tier3_backside":
             items = [
-                SimProduct("t_high", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [520.0, 0.0, 240.0, 0.0],
+                SimProduct("t_high", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [634.5, 226.7, 205.3, 0.0],
                            is_backside=True, expiration_raw="2027.05.01"),
-                SimProduct("t_exp", "포스틱", "postick_front", "snack_bag", [300.0, 0.0, 40.0, 0.0],
+                SimProduct("t_exp", "포스틱", "postick_front", "snack_bag", [445.5, -6.2, 15.0, 0.0],
                            true_status="Expired", expiration_raw="2025.02.01", disposal_reason="유통기한 만료"),
             ]
         elif preset_name == "demo_9_full":
@@ -728,7 +728,7 @@ def run_benchmark(
         lambda tr, w: (
             tr.success
             and (not w.products["t_high"].is_backside)
-            and w.products["t_high"].pose_mm[:3] == [520.0, 0.0, 240.0]
+            and w.products["t_high"].pose_mm[:3] == [634.5, 226.7, 205.3]
             and w.products["t_exp"].pose_mm[:2] == [260.0, 290.0],
             "폐기+하강+뒤집기+3단복원 완료" if tr.success else tr.message,
         ),
@@ -765,12 +765,12 @@ def run_benchmark(
         ],
         lambda tr, w: (
             tr.success
-            and w.products["in1"].pose_mm[2] == 40.0
-            and w.products["in4"].pose_mm[2] == 40.0
-            and w.products["in2"].pose_mm[2] == 140.0
-            and w.products["in5"].pose_mm[2] == 140.0
-            and w.products["in3"].pose_mm[2] == 240.0
-            and w.products["in6"].pose_mm[2] == 240.0
+            and w.products["in1"].pose_mm[2] == 15.0
+            and w.products["in4"].pose_mm[2] == 15.0
+            and w.products["in2"].pose_mm[2] == 120.0
+            and w.products["in5"].pose_mm[2] == 120.0
+            and w.products["in3"].pose_mm[2] == 205.3
+            and w.products["in6"].pose_mm[2] == 205.3
             and (not w.products["in3"].is_backside)
             and len({tuple(p.pose_mm[:2]) for p in w.products.values()}) == 6,
             "6개 상품 3단 종별 배치+뒷면+2층 완료" if tr.success else tr.message,

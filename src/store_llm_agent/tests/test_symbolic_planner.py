@@ -41,17 +41,17 @@ def test_bfs_inbound_3tier_places_front_items_then_splits_on_reorient() -> None:
         [
             {
                 "track_id": "t1", "product_name": "포스틱", "yolo_class": "postick_front",
-                "is_backside": False, "pose_3d_base": [320.0, 250.0, 45.0, 0.0],
+                "is_backside": False, "pose_3d_base": [150.0, -480.0, -70.0, 0.0],
                 "depth_layer": 1, "status": "Normal",
             },
             {
                 "track_id": "t2", "product_name": "토마토주스", "yolo_class": "drink_front",
-                "is_backside": False, "pose_3d_base": [360.0, 250.0, 45.0, 0.0],
+                "is_backside": False, "pose_3d_base": [220.0, -480.0, -70.0, 0.0],
                 "depth_layer": 1, "status": "Normal",
             },
             {
                 "track_id": "t3", "product_name": "", "yolo_class": "product_back",
-                "is_backside": True, "pose_3d_base": [400.0, 250.0, 45.0, 0.0],
+                "is_backside": True, "pose_3d_base": [290.0, -480.0, -70.0, 0.0],
                 "depth_layer": 1, "status": "NeedsReorientation",
             },
         ],
@@ -72,8 +72,8 @@ def test_bfs_inbound_3tier_places_front_items_then_splits_on_reorient() -> None:
     assert plan.safety_stop is False
     assert plan.needs_rescan is True  # 4-A: reorient 직후 즉시 분할
     assert [a.action_type for a in plan.actions] == ["pick_place", "pick_place", "reorient"]
-    assert plan.actions[0].dest_pose == [300.0, -150.0, 40.0, 0.0]   # tier_1_0
-    assert plan.actions[1].dest_pose == [420.0, -150.0, 140.0, 0.0]  # tier_2_0
+    assert plan.actions[0].dest_pose == [445.5, -6.2, 15.0, 0.0]   # tier_1_0
+    assert plan.actions[1].dest_pose == [663.0, 9.8, 120.0, 0.0]   # tier_2_0
     assert plan.actions[2].track_id == "t3"
 
 
@@ -85,7 +85,7 @@ def test_bfs_auto_discovers_buffer_lowering_for_tier3_backside_reorient() -> Non
         [
             {
                 "track_id": "t_high", "product_name": "", "yolo_class": "product_back",
-                "is_backside": True, "pose_3d_base": [520.0, 0.0, 240.0, 0.0],  # tier_3 Z=240mm > 200mm
+                "is_backside": True, "pose_3d_base": [634.5, 226.7, 205.3, 0.0],  # tier_3_1 Z=205.3mm > 200mm
                 "depth_layer": 1, "status": "NeedsReorientation",
             },
         ],

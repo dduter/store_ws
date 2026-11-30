@@ -71,12 +71,22 @@ class VoiceNode(Node):
     def _capture_and_publish(self, source: str) -> None:
         if not self._lock.acquire(blocking=False):
             return
+        paused = False
         try:
+            if hasattr(self._detector, "pause"):
+                self._detector.pause()
+                paused = True
+            self.get_logger().info(f"{self._stt.duration_sec:.0f}초 동안 말씀하세요...")
             text = self._stt.speech2text()
             self._publish_transcript(text, source=source)
         except Exception as exc:
             self.get_logger().error(f"STT 처리 오류: {exc}")
         finally:
+            if paused and self._running and self._enable_wakeword and hasattr(self._detector, "resume"):
+                try:
+                    self._detector.resume()
+                except Exception as exc:
+                    self.get_logger().error(f"WakeWord 재개 오류: {exc}")
             self._lock.release()
 
     def _wakeword_loop(self) -> None:
@@ -116,7 +126,8 @@ def main(args=None) -> None:
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

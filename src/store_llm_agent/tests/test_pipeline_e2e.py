@@ -459,15 +459,15 @@ def test_e2e_12_inbound_3tier_sorting_with_backside_rescan() -> None:
         [
             {
                 "track_id": "in1", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front",
-                "is_backside": False, "pose_3d_base": [310.0, 240.0, 45.0, 0.0], "depth_layer": 1, "status": "Normal",
+                "is_backside": False, "pose_3d_base": [150.0, -480.0, -70.0, 0.0], "depth_layer": 1, "status": "Normal",
             },
             {
                 "track_id": "in4", "product_name": "포스틱", "yolo_class": "postick_front",
-                "is_backside": False, "pose_3d_base": [360.0, 240.0, 45.0, 0.0], "depth_layer": 1, "status": "Normal",
+                "is_backside": False, "pose_3d_base": [220.0, -480.0, -70.0, 0.0], "depth_layer": 1, "status": "Normal",
             },
             {
                 "track_id": "in7", "product_name": "", "yolo_class": "product_back",
-                "is_backside": True, "pose_3d_base": [410.0, 240.0, 45.0, 0.0], "depth_layer": 1,
+                "is_backside": True, "pose_3d_base": [290.0, -480.0, -70.0, 0.0], "depth_layer": 1,
                 "status": "NeedsReorientation",
             },
         ],
@@ -477,15 +477,15 @@ def test_e2e_12_inbound_3tier_sorting_with_backside_rescan() -> None:
         [
             {
                 "track_id": "in1", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front",
-                "is_backside": False, "pose_3d_base": [300.0, -150.0, 40.0, 0.0], "depth_layer": 1, "status": "Normal",
+                "is_backside": False, "pose_3d_base": [445.5, -6.2, 15.0, 0.0], "depth_layer": 1, "status": "Normal",
             },
             {
                 "track_id": "in4", "product_name": "포스틱", "yolo_class": "postick_front",
-                "is_backside": False, "pose_3d_base": [420.0, -150.0, 140.0, 0.0], "depth_layer": 1, "status": "Normal",
+                "is_backside": False, "pose_3d_base": [663.0, 9.8, 120.0, 0.0], "depth_layer": 1, "status": "Normal",
             },
             {
                 "track_id": "in7", "product_name": "토마토주스", "yolo_class": "drink_front",
-                "is_backside": False, "pose_3d_base": [410.0, 240.0, 45.0, 0.0], "depth_layer": 1, "status": "Normal",
+                "is_backside": False, "pose_3d_base": [290.0, -480.0, -70.0, 0.0], "depth_layer": 1, "status": "Normal",
             },
         ],
         _containers_ok(),
@@ -500,7 +500,7 @@ def test_e2e_12_inbound_3tier_sorting_with_backside_rescan() -> None:
     assert actual[: len(inbound_actions)] == inbound_actions
     assert actual[len(inbound_actions)] == "scan_pose" and actual[-1] == "home"
     assert any("[INBOUND→INSPECT]" in line for line in trace.logs)
-    assert trace.executed_actions[5].dest_pose == [520.0, -150.0, 240.0, 0.0]  # tier_3_0
+    assert trace.executed_actions[5].dest_pose == [498.1, 227.6, 205.3, 0.0]  # tier_3_0
 
 
 def test_e2e_13_tier3_high_backside_reorient_via_buffer_and_restore() -> None:

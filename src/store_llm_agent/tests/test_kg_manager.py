@@ -248,7 +248,7 @@ def test_world_state_snapshot_and_same_species_fefo_ordering(kg: KGManager) -> N
 
     tiers = load_display_tiers(ZONES_PATH)
     assert set(tiers.keys()) == {"tier_1", "tier_2", "tier_3"}
-    assert all(len(slots) == 3 for slots in tiers.values())
+    assert all(len(slots) == 2 for slots in tiers.values())
 
     bounds = load_zone_bounds(ZONES_PATH)
     assert set(bounds.keys()) == {"display_area", "inbound_box"}
@@ -343,22 +343,22 @@ def test_owlrl_reasoning_and_sparql_relations() -> None:
         [
             {
                 "track_id": "t_disp", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front",
-                "is_backside": False, "pose_3d_base": [300.0, -150.0, 40.0, 0.0],  # tier_1_0
+                "is_backside": False, "pose_3d_base": [445.5, -6.2, 15.0, 0.0],  # tier_1_0
                 "depth_layer": 1, "status": "Expired", "disposal_reason": "만료",
             },
             {
                 "track_id": "t_back", "product_name": "", "yolo_class": "product_back",
-                "is_backside": True, "pose_3d_base": [520.0, 0.0, 240.0, 0.0],  # tier_3_1
+                "is_backside": True, "pose_3d_base": [634.5, 226.7, 205.3, 0.0],  # tier_3_1
                 "depth_layer": 1, "status": "NeedsReorientation",
             },
             {
                 "track_id": "t_top", "product_name": "포스틱", "yolo_class": "postick_front",
-                "is_backside": False, "pose_3d_base": [350.0, 260.0, 90.0, 0.0],  # inbound_box 2층
+                "is_backside": False, "pose_3d_base": [200.0, -480.0, -25.0, 0.0],  # inbound_box 2층
                 "depth_layer": 2, "status": "Normal",
             },
             {
                 "track_id": "t_low", "product_name": "토마토주스", "yolo_class": "drink_front",
-                "is_backside": False, "pose_3d_base": [350.0, 260.0, 45.0, 0.0],  # inbound_box 1층
+                "is_backside": False, "pose_3d_base": [200.0, -480.0, -70.0, 0.0],  # inbound_box 1층
                 "depth_layer": 1, "status": "Normal",
             },
         ],

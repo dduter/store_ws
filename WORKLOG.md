@@ -1826,3 +1826,33 @@
   - `pytest src/store_vision/tests/test_vision_core.py -v`: **87 passed in 0.68s**.
   - `src/store_llm_agent/tests`: 현재 Vision PC 시스템 파이썬에 `networkx` 미설치로 수집 단계 중단 (`ModuleNotFoundError: No module named 'networkx'`).
 - **남은 TODO**: 원격 `origin/main` 푸시 여부는 사용자 확인 후 진행 (`cfd1c75` 현재 로컬 커밋 상태).
+
+
+## [2026-11-30 18:48] 취합 후속 정리: `workspace_zones.yaml` 중복 키 제거 및 `store_llm_agent` 실측 좌표 동기화
+
+- **목적 / 배경**: `origin/LLM` 병합 후 발견된 `config/workspace_zones.yaml`의 중복 `flip_zone` 키를 정리하고, `store_llm_agent` 시뮬레이션·테스트의 임시 가상 좌표를 현재 `main`의 실측 캘리브레이션 좌표(`inbound_box`, `display_area`, `display_tiers`) 기준으로 동기화함.
+- **담당 역할**: Codex 위임(`codex exec -s workspace-write`) 및 교차 리뷰(`codex exec review --uncommitted`) 시도 시 컨테이너 `bwrap` 샌드박스 오류(`RTM_NEWADDR: Operation not permitted`)가 발생해 Antigravity가 직접 수정·검증 수행.
+- **변경 파일 및 핵심 내용**:
+  - `config/workspace_zones.yaml`: 병합 시 중복 추가된 하단 `flip_zone` 블록(161~166행) 제거.
+  - `/home/ms-04/yolo_venv`: `rdflib==7.6.0`, `owlrl==7.6.2`, `faster-whisper==1.2.1`, `numpy==1.26.4` 설치.
+  - `src/store_llm_agent/store_llm_agent/core/sim_world.py`: `inbound_3tier`, `order_fefo`, `tier3_backside` 프리셋 및 `run_benchmark` 기대값을 실측 좌표(`tier_1`: `Z=15.0`, `tier_2`: `Z=120.0`, `tier_3`: `Z=205.3`, `inbound_box`: `x:[36.1, 425.7], y:[-631.4, -341.3]`) 기준으로 갱신.
+  - `src/store_llm_agent/tests/test_action_domain.py`, `test_checkpoint_rules.py`, `test_kg_manager.py`, `test_pipeline_e2e.py`, `test_symbolic_planner.py`: 실측 `workspace_zones.yaml` 좌표 및 단당 2슬롯(`len(slots) == 2`) 기준으로 테스트 입력 및 기대값 갱신.
+- **테스트 / 리뷰 결과**:
+  - `store_llm_agent/tests`: **53 passed** (37.16s, `yolo_venv` PYTHONPATH 포함).
+  - `store_vision/tests` + `store_robot_control/tests` + `store_web_ui/tests`: **483 passed** (5.64s) → **전체 536 passed**.
+  - `git diff --check`: 통과.
+  - `codex exec review --uncommitted`: `bwrap` 샌드박스 제한으로 미실행.
+- **남은 TODO**: 사용자 요청에 따라 `origin` 원격 저장소 연결 해제(`git remote remove origin`) 상태 유지 중.
+
+
+## [2026-11-30 19:05] `voice_node` ALSA 마이크 중복 점유(`PaErrorCode -9985`) 및 종료 가드 수정
+
+- **목적 / 배경**: `WakeWordDetector`가 `C270 HD WEBCAM: USB Audio (hw:1,0)` ALSA 스트림을 열어둔 상태에서 호출어 감지 후 `WhisperSTT.speech2text()`가 동일 장치를 다시 열려다 `Device unavailable [PaErrorCode -9985]` 오류가 발생하는 문제 해결.
+- **담당 역할**: Antigravity 단독 진단 및 수정·검증.
+- **변경 파일 및 핵심 내용**:
+  - `src/store_llm_agent/store_llm_agent/core/voice_stt.py`: `WakeWordDetector`에 `pause()`/`resume()` 추가(모델 재로드 없이 오디오 스트림만 일시 해제/재개), `is_wakeup()` 일시정지 중 안전 대기 처리.
+  - `src/store_llm_agent/store_llm_agent/nodes/voice_node.py`: `_capture_and_publish()`에서 STT 녹음 전 `pause()`, `"5초 동안 말씀하세요..."` 안내 로그 출력, `finally`에서 `resume()` 호출, `main()` 종료 시 `if rclpy.ok(): rclpy.shutdown()` 가드 추가.
+- **테스트 / 리뷰 결과**:
+  - `pytest -q src/store_llm_agent/tests/test_voice_stt.py`: **3 passed** (0.36s).
+  - `git diff --check`: 통과.
+- **남은 TODO**: 없음.

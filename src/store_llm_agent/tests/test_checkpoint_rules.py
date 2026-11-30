@@ -181,12 +181,12 @@ def test_partial_observation_inbound_rescan_only_updates_inbound_zone() -> None:
             {
                 "track_id": "in1", "product_name": "포스틱", "yolo_class": "postick_front",
                 "is_backside": False, "status": "Normal",
-                "pose_3d_base": [400.0, 240.0, 45.0, 0.0], "depth_layer": 1,
+                "pose_3d_base": [200.0, -480.0, -70.0, 0.0], "depth_layer": 1,
             },
             {
                 "track_id": "t1", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front",
                 "is_backside": False, "status": "Normal",
-                "pose_3d_base": [420.0, -100.0, 40.0, 0.0], "depth_layer": 1,
+                "pose_3d_base": [445.5, -6.2, 15.0, 0.0], "depth_layer": 1,
             },
         ],
         _CONTAINERS,
@@ -232,7 +232,7 @@ def test_inspect_runs_front_scan_and_gracefully_handles_uncalibrated() -> None:
                 {
                     "track_id": "det_0", "product_name": "drink_standing", "yolo_class": "drink_front",
                     "is_backside": False, "status": "Expired",
-                    "pose_3d_base": [420.0, 0.0, 140.0, 0.0], "depth_layer": 1,
+                    "pose_3d_base": [663.0, 9.8, 120.0, 0.0], "depth_layer": 1,
                 },
             ], _CONTAINERS
         if len(scan_zones) == 1:
@@ -240,7 +240,7 @@ def test_inspect_runs_front_scan_and_gracefully_handles_uncalibrated() -> None:
                 {
                     "track_id": "det_0", "product_name": "drink_standing", "yolo_class": "drink_front",
                     "is_backside": False, "status": "Normal",
-                    "pose_3d_base": [420.0, 0.0, 140.0, 0.0], "depth_layer": 1,
+                    "pose_3d_base": [663.0, 9.8, 120.0, 0.0], "depth_layer": 1,
                 },
             ], _CONTAINERS
         return True, "OK", [], _CONTAINERS

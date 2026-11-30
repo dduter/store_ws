@@ -42,12 +42,12 @@ def test_zone_classification_and_slot_occupancy() -> None:
         [
             {
                 "track_id": "t_in", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front",
-                "is_backside": False, "pose_3d_base": [350.0, 260.0, 45.0, 0.0],
+                "is_backside": False, "pose_3d_base": [200.0, -480.0, -70.0, 0.0],
                 "depth_layer": 1, "status": "Normal",
             },
             {
                 "track_id": "t_tier3", "product_name": "", "yolo_class": "product_back",
-                "is_backside": True, "pose_3d_base": [520.0, 0.0, 240.0, 0.0],
+                "is_backside": True, "pose_3d_base": [634.5, 226.7, 205.3, 0.0],
                 "depth_layer": 1, "status": "NeedsReorientation",
             },
             {
@@ -73,7 +73,7 @@ def test_reorient_blocked_above_200mm_and_allowed_after_buffer_lowering() -> Non
         [
             {
                 "track_id": "t_high", "product_name": "", "yolo_class": "product_back",
-                "is_backside": True, "pose_3d_base": [520.0, 0.0, 240.0, 0.0],
+                "is_backside": True, "pose_3d_base": [634.5, 226.7, 205.3, 0.0],
                 "depth_layer": 1, "status": "NeedsReorientation",
             }
         ],
@@ -81,7 +81,7 @@ def test_reorient_blocked_above_200mm_and_allowed_after_buffer_lowering() -> Non
     )
     state = domain.build_world_state(snap)
 
-    # 1) Z=240mm > 200mm 에서는 직접 reorient 불가
+    # 1) Z=205.3mm > 200mm 에서는 직접 reorient 불가
     ok_direct, reason = domain.check_precondition(state, SymbolicAction(action_type="reorient", track_id="t_high"))
     assert ok_direct is False
     assert f"{MAX_REORIENT_Z_MM:.0f}mm" in reason
@@ -106,7 +106,7 @@ def test_reorient_blocked_above_200mm_and_allowed_after_buffer_lowering() -> Non
         track_id="t_high",
         buffer_slot="buffer_0",
         original_location="tier_3_1",
-        original_pose=(520.0, 0.0, 240.0, 0.0),
+        original_pose=(634.5, 226.7, 205.3, 0.0),
         purpose="lower_for_reorient",
     )
 
@@ -118,7 +118,7 @@ def test_reorient_blocked_above_200mm_and_allowed_after_buffer_lowering() -> Non
     restore_act = SymbolicAction(action_type="restore_from_buffer", track_id="t_high")
     step3, err3 = domain.ground_to_robot_step(state3, restore_act)
     assert step3 is not None and err3 == "OK"
-    assert step3.dest_pose == [520.0, 0.0, 240.0, 0.0]
+    assert step3.dest_pose == [634.5, 226.7, 205.3, 0.0]
 
     state4 = domain.apply(state3, restore_act)
     assert state4.get_product("t_high").location == "tier_3_1"

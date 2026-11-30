@@ -67,6 +67,21 @@ class WakeWordDetector:
 
         openwakeword.utils.download_models()
         self._model = Model(wakeword_models=[str(self.model_path)])
+        self.resume()
+
+    def pause(self) -> None:
+        """녹음 중 ALSA 마이크 중복 점유를 피하기 위해 오디오 스트림만 일시 해제한다."""
+        if self._stream is not None:
+            self._stream.stop()
+            self._stream.close()
+            self._stream = None
+
+    def resume(self) -> None:
+        """모델 재로드 없이 오디오 입력 스트림을 다시 연다."""
+        if self._stream is not None:
+            return
+        import sounddevice as sd
+
         self._stream = sd.InputStream(
             samplerate=self.sample_rate,
             channels=1,
@@ -77,18 +92,18 @@ class WakeWordDetector:
         self._stream.start()
 
     def is_wakeup(self) -> bool:
-        if self._stream is None or self._model is None:
+        if self._model is None:
             raise RuntimeError("WakeWordDetector.open()을 먼저 호출해야 합니다.")
+        if self._stream is None:
+            time.sleep(0.05)
+            return False
         audio_chunk, _ = self._stream.read(self.frame_size)
         prediction = self._model.predict(audio_chunk.flatten())
         confidence = float(prediction.get(self.model_name, 0.0))
         return confidence > self.threshold
 
     def close(self) -> None:
-        if self._stream is not None:
-            self._stream.stop()
-            self._stream.close()
-            self._stream = None
+        self.pause()
 
 
 class WhisperSTT:
