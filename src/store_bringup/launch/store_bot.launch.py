@@ -3,6 +3,7 @@ from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -34,11 +35,22 @@ def generate_launch_description():
         DeclareLaunchArgument("check_grip_detection", default_value="true"),
         DeclareLaunchArgument("apply_grasp_depth_offset", default_value="true"),
         DeclareLaunchArgument("enable_vision", default_value="false"),
+        DeclareLaunchArgument("vlm_enabled", default_value="true"),
         DeclareLaunchArgument("enable_webcam", default_value="true"),
         DeclareLaunchArgument("enable_realsense_mock", default_value="false"),
         include(
-            "vision.launch.py", ("config_dir", "enable_webcam", "enable_realsense_mock"),
+            "vision.launch.py", ("config_dir", "enable_webcam", "enable_realsense_mock", "vlm_enabled"),
             IfCondition(LaunchConfiguration("enable_vision")),
+        ),
+        DeclareLaunchArgument("inbound_flip_zone_trial", default_value="false"),
+        Node(
+            package="store_llm_agent", executable="orchestrator", output="screen",
+            parameters=[{
+                "inbound_flip_zone_trial": True,
+                "action_timeout_sec": 90.0,
+                "employee_timeout_sec": 120.0,
+            }],
+            condition=IfCondition(LaunchConfiguration("inbound_flip_zone_trial")),
         ),
         DeclareLaunchArgument("enable_web_ui", default_value="false"),
         DeclareLaunchArgument("web_ui_host", default_value="0.0.0.0"),

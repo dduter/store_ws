@@ -1,8 +1,10 @@
 import json
 import os
+from collections import deque
 from pathlib import Path
-from threading import Event, Lock
+from threading import Condition, Event, Lock
 
+import cv2
 import numpy as np
 import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
@@ -84,6 +86,9 @@ class PerceptionNode(Node):
         self._intrinsics = tuple(param(name).value for name in ('fx', 'fy', 'cx', 'cy'))
 
         self._lock = Lock()
+        self._frame_ready = Condition(self._lock)
+        self._detection_stamp_ns = 0
+        self._depth_frames: deque[tuple[int, np.ndarray]] = deque(maxlen=48)
         self._latest_detections: list[dict] = []
         self._latest_depth: np.ndarray | None = None
         self._latest_color: np.ndarray | None = None
@@ -139,7 +144,7 @@ class PerceptionNode(Node):
             self.get_logger().error(f'카메라 보정 행렬을 읽지 못했습니다 ({path}). {exc}')
             return None
 
-    def _base_to_gripper(self, zone='all') -> np.ndarray:
+    def _base_to_gripper(self, zone='all') -> np.ndarray | None:
         client = self._pose_client
         if client is not None and client.service_is_ready():
             try:
@@ -155,6 +160,9 @@ class PerceptionNode(Node):
                     future.cancel()
             except (RuntimeError, ValueError) as exc:
                 self.get_logger().warning(f'로봇 자세 조회 실패. {exc}')
+        if zone == 'inbound_trial':
+            return None
+        if client is not None:
             self.get_logger().warning('로봇 자세를 받지 못해 설정된 스캔 자세를 사용합니다.')
         if zone in ('shelf_front', 'front'):
             return self._scan_front_transform
@@ -185,6 +193,13 @@ class PerceptionNode(Node):
                     break
         with self._lock:
             self._latest_detections = detections
+            sec = payload.get('stamp_sec', 0)
+            nanosec = payload.get('stamp_nanosec', 0)
+            self._detection_stamp_ns = (
+                sec * 1_000_000_000 + nanosec if type(sec) is int and type(nanosec) is int else 0
+            )
+            if hasattr(self, '_frame_ready'):
+                self._frame_ready.notify_all()
 
     def on_color(self, msg: Image) -> None:
         try:
@@ -209,6 +224,9 @@ class PerceptionNode(Node):
             return
         with self._lock:
             self._latest_depth = depth
+            stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+            self._depth_frames.append((stamp_ns, depth))
+            self._frame_ready.notify_all()
 
     def on_camera_info(self, msg: CameraInfo) -> None:
         fx, fy, cx, cy = msg.k[0], msg.k[4], msg.k[2], msg.k[5]
@@ -251,9 +269,32 @@ class PerceptionNode(Node):
         self, request: ScanWorkspace.Request, response: ScanWorkspace.Response
     ) -> ScanWorkspace.Response:
         response.containers = [ContainerPose(**entry) for entry in self._containers]
+        inbound_trial = request.zone == 'inbound_trial'
         with self._lock:
+            depth = self._latest_depth
+            if inbound_trial:
+                scan_started_ns = self.get_clock().now().nanoseconds
+
+                def matched_depth():
+                    stamp = self._detection_stamp_ns
+                    if stamp <= scan_started_ns:
+                        return None
+                    # CPU 추론이 끝날 때는 최신 깊이 프레임이 이미 앞서 갈 수 있다.
+                    # 검출 영상과 가장 가까운 촬영 후 깊이를 이력에서 찾는다.
+                    closest = min(
+                        ((abs(ts - stamp), ts, frame)
+                         for ts, frame in self._depth_frames if ts > scan_started_ns),
+                        key=lambda item: item[:2], default=None,
+                    )
+                    return closest if closest is not None and closest[0] <= 100_000_000 else None
+
+                depth_match = self._frame_ready.wait_for(matched_depth, timeout=8.0)
+                if depth_match is None:
+                    response.error_code = 'NO_FRESH_SCAN_FRAMES'
+                    return response
+                depth = depth_match[2]
             detections = self._latest_detections.copy()
-            depth = None if self._latest_depth is None else self._latest_depth.copy()
+            depth = None if depth is None else depth.copy()
             color = None if self._latest_color is None else self._latest_color.copy()
             fx, fy, cx, cy = self._intrinsics
             has_camera_info = self._has_camera_info
@@ -265,10 +306,16 @@ class PerceptionNode(Node):
             response.error_code = 'NO_CAMERA_CALIBRATION'
             return response
 
+        if inbound_trial and not has_camera_info:
+            response.error_code = 'NO_CAMERA_INFO'
+            return response
         height, width = depth.shape
         if not has_camera_info:
             cx, cy = width / 2.0, height / 2.0
         t_base2gripper = self._base_to_gripper(request.zone)
+        if t_base2gripper is None:
+            response.error_code = 'NO_LIVE_ROBOT_POSE'
+            return response
         items = []
         for idx, det in enumerate(detections):
             if not isinstance(det, dict):
@@ -294,6 +341,10 @@ class PerceptionNode(Node):
                 continue
 
             depth_mm = float(np.median(valid))
+            if inbound_trial:
+                u, v, yaw = self._refine_pose_from_depth_silhouette(
+                    depth, bbox, depth_mm, u, v, yaw, color=color,
+                )
             p_cam = pixel_to_camera_3d(u, v, depth_mm, fx, fy, cx, cy)
             p_base = camera_to_base_3d(p_cam, t_base2gripper, self._t_gripper2camera)
             base_rz = camera_yaw_to_base_rz(yaw, t_base2gripper, self._t_gripper2camera)
@@ -354,6 +405,102 @@ class PerceptionNode(Node):
         response.success = True
         response.error_code = 'OK'
         return response
+
+    @staticmethod
+    def _refine_pose_from_depth_silhouette(
+        depth: np.ndarray,
+        bbox: list[int],
+        depth_mm: float,
+        u0: float,
+        v0: float,
+        fallback_yaw: float,
+        *,
+        color: np.ndarray | None = None,
+    ) -> tuple[float, float, float]:
+        """상자 바닥 배경과의 색차(LAB) 또는 기울기 보정 깊이로 상품 외곽 볼록껍질(convexHull)의 중심과 파지 각도를 계산한다.
+
+        1) 컬러 프레임이 있으면 YOLO 박스 바깥 테두리(상자 바닥 배경) 색상을 기준으로 상품 전체 외곽 마스크를 추출한 뒤
+           convexHull + minAreaRect를 적용해 표지 내부의 대각선 막대과자 그림을 무시하고 실제 상자 회전각을 구한다.
+        2) 컬러 프레임이 없으면 21.2° 카메라 기울기(Y축 깊이 구배)를 선형 보정한 평면 깊이 실루엣을 사용한다.
+        """
+        h_img, w_img = depth.shape[:2]
+        x1, y1, x2, y2 = bbox
+        bw, bh = x2 - x1, y2 - y1
+        if bw < 20 or bh < 20:
+            return u0, v0, fallback_yaw
+        pad = max(16, int(0.15 * max(bw, bh)))
+        px1, py1 = max(0, x1 - pad), max(0, y1 - pad)
+        px2, py2 = min(w_img, x2 + pad), min(h_img, y2 + pad)
+        rh_px, rw_px = py2 - py1, px2 - px1
+        if rh_px < 20 or rw_px < 20:
+            return u0, v0, fallback_yaw
+
+        ix1, iy1 = max(2, x1 - px1), max(2, y1 - py1)
+        ix2, iy2 = min(rw_px - 2, x2 - px1), min(rh_px - 2, y2 - py1)
+        border = np.ones((rh_px, rw_px), dtype=bool)
+        border[iy1:iy2, ix1:ix2] = False
+
+        fg = None
+        if color is not None and color.shape[:2] == depth.shape[:2] and np.count_nonzero(border) >= 30:
+            roi_bgr = color[py1:py2, px1:px2]
+            roi_lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+            bg_med = np.median(roi_lab[border], axis=0)
+            d_ab = np.hypot(roi_lab[:, :, 1] - bg_med[1], roi_lab[:, :, 2] - bg_med[2])
+            d_l = np.abs(roi_lab[:, :, 0] - bg_med[0])
+            bg_ab_p95 = float(np.percentile(d_ab[border], 95))
+            bg_l_p95 = float(np.percentile(d_l[border], 95))
+            cand = ((d_ab > max(12.0, bg_ab_p95 + 8.0)) | (d_l > max(35.0, bg_l_p95 + 15.0))).astype(np.uint8) * 255
+            inner = np.zeros_like(cand)
+            inner[iy1:iy2, ix1:ix2] = 255
+            cand = cv2.bitwise_and(cand, inner)
+            cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((5, 5), dtype=np.uint8))
+            cand = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, np.ones((15, 15), dtype=np.uint8))
+            fill = float(np.count_nonzero(cand)) / float(max(1, bw * bh))
+            if 0.25 <= fill <= 0.96:
+                fg = cand
+
+        if fg is None:
+            roi = depth[py1:py2, px1:px2].astype(np.float32)
+            valid = np.isfinite(roi) & (roi > 0)
+            border_valid = valid & border
+            if np.count_nonzero(border_valid) >= 20:
+                # 카메라 기울기에 의한 Y축 방향 배경 깊이 구배를 선형 피팅해 제거한다.
+                by_idx, bx_idx = np.nonzero(border_valid)
+                bz_val = roi[border_valid]
+                A = np.column_stack([bx_idx, by_idx, np.ones_like(bx_idx)])
+                coeffs, _, _, _ = np.linalg.lstsq(A, bz_val, rcond=None)
+                yy, xx = np.indices((rh_px, rw_px), dtype=np.float32)
+                floor_plane = coeffs[0] * xx + coeffs[1] * yy + coeffs[2]
+                # 상자 바닥 평면보다 12mm 이상 카메라 쪽으로 솟아오른 영역이 상품 실루엣이다.
+                elev = floor_plane - roi
+                cand = (valid & (elev >= 12.0) & (elev <= 90.0)).astype(np.uint8) * 255
+                inner = np.zeros_like(cand)
+                inner[iy1:iy2, ix1:ix2] = 255
+                cand = cv2.bitwise_and(cand, inner)
+                cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8))
+                cand = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, np.ones((9, 9), dtype=np.uint8))
+                fill = float(np.count_nonzero(cand)) / float(max(1, bw * bh))
+                if 0.15 <= fill <= 0.94:
+                    fg = cand
+
+        if fg is None:
+            return u0, v0, fallback_yaw
+        contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return u0, v0, fallback_yaw
+        largest = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(largest) < 0.20 * max(1, bw * bh):
+            return u0, v0, fallback_yaw
+        hull = cv2.convexHull(largest)
+        (cx, cy), (rw, rh), angle = cv2.minAreaRect(hull)
+        if rw > rh:
+            angle += 90.0
+        angle = normalize_rz_deg(float(angle))
+        u_ref = float(px1 + cx)
+        v_ref = float(py1 + cy)
+        if abs(u_ref - u0) > 0.25 * bw or abs(v_ref - v0) > 0.25 * bh:
+            u_ref, v_ref = u0, v0
+        return u_ref, v_ref, round(angle, 2)
 
     def _inspect_products(
         self, products: list[DetectedProduct], color: np.ndarray, front_indices: list[int]

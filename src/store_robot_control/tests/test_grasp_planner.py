@@ -131,7 +131,7 @@ def test_measured_product_overrides(planner):
     assert planner.plan_grasp("postick_front") == postick
     drink = planner.plan_grasp("drink_front")
     assert drink.category == "drink"
-    assert drink.reorient_mode == "in_place_yaw_90"
+    assert drink.reorient_mode == "camera_orbit_scan"
     assert planner.plan_grasp("ciga") == planner.plan_grasp("cigarette_mock")
 
 
@@ -183,16 +183,17 @@ def test_product_back_safe_fallback(planner):
     assert plan.reorient_mode == "back_tilt_vertical_flip"
     assert plan.vertical_edge_offset_mm == 65.0
 
-@pytest.mark.parametrize("key, category, mode, depth", [
-    ("drink", "drink", "in_place_yaw_90", 45.0),
-    ("토마토주스", "drink", "in_place_yaw_90", 45.0),
-    ("drink_standing", "drink_standing", "in_place_yaw_90", 45.0),
-    ("drink_lying", "drink_lying", "long_axis_roll_90", 30.0),
+@pytest.mark.parametrize("key, category, mode, open_w, grasp_w, force_n, depth", [
+    ("drink", "drink", "camera_orbit_scan", 80.0, 45.0, 35.0, 45.0),
+    ("drink_front", "drink", "camera_orbit_scan", 80.0, 45.0, 35.0, 45.0),
+    ("토마토주스", "drink", "camera_orbit_scan", 80.0, 45.0, 35.0, 45.0),
+    ("drink_standing", "drink_standing", "camera_orbit_scan", 80.0, 45.0, 35.0, 45.0),
+    ("drink_lying", "drink_lying", "long_axis_roll_90", 50.0, 0.0, 40.0, 15.0),
 ])
-def test_tomato_juice_profiles(planner, key, category, mode, depth):
+def test_tomato_juice_profiles(planner, key, category, mode, open_w, grasp_w, force_n, depth):
     plan = planner.plan_grasp(key)
     assert plan.category == category
     assert plan.reorient_mode == mode
-    assert (plan.open_width_mm, plan.grasp_width_mm, plan.grasp_force_n) == (95.0, 45.0, 35.0)
+    assert (plan.open_width_mm, plan.grasp_width_mm, plan.grasp_force_n) == (open_w, grasp_w, force_n)
     assert plan.grasp_depth_offset_mm == depth
     assert {"drink_standing", "drink_lying"}.isdisjoint(planner.products)

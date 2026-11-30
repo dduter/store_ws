@@ -55,9 +55,9 @@ def _save_workspace(path, workspace):
 
 
 def _update_workspace(choice, workspace, pose, joints, read_pose=None):
-    if choice in {"1", "2", "8"}:
+    if choice in {"1", "2", "8", "9"}:
         poses = workspace["poses"]
-        name = {"1": "home", "2": "scan_pose", "8": "scan_front_pose"}[choice]
+        name = {"1": "home", "2": "scan_pose", "8": "scan_front_pose", "9": "scan_inbound_pose"}[choice]
         poses[f"{name}_joint_deg"] = joints
         poses[f"{name}_cartesian"] = pose
         if choice == "8":
@@ -130,12 +130,13 @@ def _teach(api, path):
             "\n1. home  2. scan_pose  3. z_min_mm  4. 버퍼 슬롯"
             "\n5. 뒤집기 구역 (flip_zone)  6. 진열대 슬롯 (display_tiers)"
             "\n7. 구역 범위 (inbound_box / display_area)"
-            "\n8. 진열대 정면 스캔 자세 (scan_front_pose)  q. 종료"
+            "\n8. 진열대 정면 스캔 자세 (scan_front_pose)"
+            "\n9. 입고상자 스캔 자세 (scan_inbound_pose)  q. 종료"
         )
         choice = input("저장할 항목> ").strip().lower()
         if choice == "q":
             return
-        if choice not in {"1", "2", "3", "4", "5", "6", "7", "8"}:
+        if choice not in {"1", "2", "3", "4", "5", "6", "7", "8", "9"}:
             print("메뉴에 있는 항목을 선택하세요.")
             continue
         try:

@@ -956,6 +956,18 @@ def test_continuous_ik_preserves_elbow_and_prefers_wrist_continuity(node, monkey
     solutions[4] = [0, 10, 120, 2, -50, 148]  # J6 허용 범위 안
     assert robot.solve_continuous_ik(pose, near_limit_ref, j6_limits=(-150.0, 150.0)) == solutions[4]
 
+    # 손목 방향이나 J2 제한을 위반한 후보가 유효한 후보보다 먼저 선택되지 않아야 합니다.
+    solutions[:] = [
+        [0, 93, 80, 0, 80, 0],
+        [0, 0, 80, 0, -1, 0],
+        [0] * 6,
+        [0, 90, 80, 3, 80, 3],
+        *([[0] * 6] * 4),
+    ]
+    assert robot.solve_continuous_ik(
+        pose, [0, 45, 80, 0, 80, 0], max_j2_abs=92.0, preserve_wrist_direction=True,
+    ) == solutions[3]
+
 
 @pytest.mark.parametrize(("grip_detected", "edge_offset_mm", "expected_y"), [
     (True, 65.0, -65),
@@ -1208,11 +1220,10 @@ def test_back_tilt_vertical_flip_rotates_tilt_axis_with_rz(node, monkeypatch):
     assert ik_poses[3][3:] == pytest.approx([65.0, -135.0, 90.0])
     assert ik_poses[4][3:] == pytest.approx([0.0, 180.0, 25.0])
 
-@pytest.mark.parametrize("category, stage, joint_moves", [
-    ("drink_standing", "rotate_90", 0),
-    ("drink_lying", "roll_90", 4),
+@pytest.mark.parametrize("category, stage, expected_fkin_checks", [
+    ("drink_lying", "roll_90", 16),
 ])
-def test_drink_reorient_dry_run_and_mock_parity(node, tmp_path, monkeypatch, category, stage, joint_moves):
+def test_drink_reorient_dry_run_and_mock_parity(node, tmp_path, monkeypatch, category, stage, expected_fkin_checks):
     from store_robot_control.nodes.mock_robot import MockRobot
 
     mock = MockRobot(parameter_overrides=[
@@ -1239,7 +1250,7 @@ def test_drink_reorient_dry_run_and_mock_parity(node, tmp_path, monkeypatch, cat
         assert node._robot.get_current_joints()[5] == mock._j6
         assert executor_goal.feedback == ["open_gripper", *mock_goal.feedback]
         assert stage in executor_goal.feedback
-        assert len(checks) == 2 * joint_moves
+        assert len(checks) == expected_fkin_checks
 
         for server in (node, mock):
             assert run_goal(server, GoalHandle("scan_pose")).success
@@ -1264,5 +1275,210 @@ def test_long_axis_roll_rejects_unsafe_intermediate_z_before_joint_move(node, mo
     result = run_goal(node, handle)
     assert result.error_code == "Z_MIN_VIOLATION"
     assert result.stopped_for_safety
-    assert handle.feedback[-1] == "lift"
+    assert handle.feedback[-1] == "approach"
     assert not joint_moves
+
+
+def test_camera_orbit_dry_run_and_mock_parity(node, tmp_path, monkeypatch):
+    from store_robot_control.nodes.mock_robot import MockRobot
+    from store_robot_control.nodes import executor_node, mock_robot
+
+    mock = MockRobot(parameter_overrides=[
+        Parameter("config_dir", value=str(make_test_config_dir(tmp_path))),
+        Parameter("step_delay_sec", value=0.0),
+        Parameter("log_dir", value=str(tmp_path)),
+    ])
+    target = [350.0, -20.0, 150.0, 25.0]
+    node._camera_orbit["num_steps"] = mock._reorient["camera_orbit_steps"] = 4
+    events = []
+    solve = node._robot.solve_continuous_ik
+    move = node._robot.move_joint
+
+    def solve_ik(*args, **kwargs):
+        events.append(("ik", kwargs["max_joint_deltas"], kwargs["max_j3_abs"]))
+        return solve(*args, **kwargs)
+
+    def move_joint(*args, **kwargs):
+        events.append(("move", args[1:]))
+        return move(*args, **kwargs)
+
+    def unexpected_gripper_call(*args):
+        pytest.fail("비접촉 스캔에서 그리퍼가 호출됐습니다.")
+
+    monkeypatch.setattr(node._robot, "solve_continuous_ik", solve_ik)
+    monkeypatch.setattr(node._robot, "move_joint", move_joint)
+    for name in ("open_mm", "move_mm", "is_grip_detected"):
+        monkeypatch.setattr(node._gripper, name, unexpected_gripper_call)
+    for module in (executor_node, mock_robot):
+        planner = module.plan_camera_orbit_scan
+
+        def check_target(pose, *args, planner=planner, **kwargs):
+            assert pose == target
+            return planner(pose, *args, **kwargs)
+
+        monkeypatch.setattr(module, "plan_camera_orbit_scan", check_target)
+    try:
+        executor_goal = GoalHandle("reorient", target=target, category="drink_standing")
+        mock_goal = GoalHandle("reorient", target=target, category="drink_standing")
+        executor_result = run_goal(node, executor_goal)
+        mock_result = run_goal(mock, mock_goal)
+        assert executor_result.success and mock_result.success
+        assert list(executor_result.final_pose) == list(mock_result.final_pose)
+        assert executor_goal.feedback == mock_goal.feedback == [
+            "approach_orbit", "orbit_45", "orbit_60", "orbit_75", "orbit_90",
+        ]
+        count = len(executor_goal.feedback)
+        assert [event[0] for event in events] == ["ik"] * count + ["move"] * count
+        assert events[0][1] == (160.0, 120.0, 120.0, 120.0, 140.0, 300.0)
+        assert events[1][1] == (65.0, 60.0, 65.0, 65.0, 65.0, 90.0)
+        assert all(event[2] == 134.0 for event in events[:count])
+        assert all(event[1] == (30.0, 30.0) for event in events[count:])
+    finally:
+        mock.destroy_node()
+
+
+def test_camera_orbit_cancel_during_pause(node, monkeypatch):
+    from store_robot_control.nodes import executor_node
+
+    handle = GoalHandle("reorient", target=[350, 0, 150, 0], category="drink_standing")
+    node._step_delay = 0.01
+
+    def cancel_during_pause(duration):
+        if handle.feedback[-1] == "orbit_45" and duration < node._step_delay:
+            handle.is_cancel_requested = True
+
+    monkeypatch.setattr(executor_node, "sleep", cancel_during_pause)
+    result = run_goal(node, handle)
+    assert result.error_code == "CANCELED"
+    assert handle.status == "canceled"
+    assert handle.feedback == ["approach_orbit", "orbit_45"]
+
+
+def test_camera_orbit_rejects_late_ik_failure_before_any_move(node, monkeypatch):
+    solve = node._robot.solve_continuous_ik
+    count = 0
+
+    def fail_last(*args, **kwargs):
+        nonlocal count
+        count += 1
+        return None if count == 4 else solve(*args, **kwargs)
+
+    monkeypatch.setattr(node._robot, "solve_continuous_ik", fail_last)
+    monkeypatch.setattr(node._robot, "move_joint", lambda *a, **kw: pytest.fail("사전 검사 완료 전 이동"))
+    handle = GoalHandle("reorient", target=[350, 0, 150, 0], category="drink_standing")
+    result = run_goal(node, handle)
+    assert result.error_code == "OUT_OF_REACH"
+    assert not handle.feedback
+
+
+def test_camera_orbit_raises_before_low_approach(node, monkeypatch):
+    robot = node._robot
+    robot.set_simulated_reference_pose([380, 0, 182, 0, 180, 0])
+    move = robot.move_joint
+    poses = []
+
+    def record_pose(*args, simulated_pose):
+        poses.append(simulated_pose)
+        return move(*args, simulated_pose=simulated_pose)
+
+    monkeypatch.setattr(robot, "move_joint", record_pose)
+    handle = GoalHandle("reorient", target=[350, -65, 150, 0], category="drink_standing")
+    assert run_goal(node, handle).success
+    assert len(poses) == 5
+    assert poses[0] == [380, 0, 280, 0, 180, 0]
+    assert poses[1][2] < poses[0][2]
+    assert handle.feedback == ["approach_orbit", "orbit_45", "orbit_67.5", "orbit_90"]
+
+
+def test_camera_orbit_rejects_fk_path_near_bottle_before_motion(node, monkeypatch):
+    robot = node._robot
+    warnings = []
+    monkeypatch.setattr(node.get_logger(), "warning", warnings.append)
+    monkeypatch.setattr(robot, "predict_forward_pose", lambda joints: [350, 0, 100, 0, 90, 0])
+    monkeypatch.setattr(robot, "move_joint", lambda *a, **kw: pytest.fail("위험 경로로 이동"))
+    handle = GoalHandle("reorient", target=[350, 0, 150, 0], category="drink_standing")
+    assert run_goal(node, handle).error_code == "OUT_OF_REACH"
+    assert not handle.feedback
+    assert any("approach_orbit 경로 검사 실패" in message and "세워진 병" in message
+               for message in warnings)
+
+
+@pytest.mark.parametrize("use_legacy_j6_delta", [False, True])
+def test_camera_orbit_lifts_from_directly_above_flip_zone(node, monkeypatch, use_legacy_j6_delta):
+    # 실물 재현: 직전 작업 후 플립존 바로 위(Z=130) 대기 자세에서도 수직 상승 후 궤도 스캔을 시작합니다.
+    robot = node._robot
+    robot.set_simulated_reference_pose([275.1, 0.1, 130.0, 18.5, -180.0, 108.5])
+    # 당시 읽기 전용 IK 기록의 상승 J6와 궤도 관절 해를 사용해 첫 접근의 관절 연속성을 재현합니다.
+    solutions = iter([
+        [-0.73, -10.89, 84.39, -0.10, 106.51, 88.88],
+        [104.40, -1.57, 115.72, -30.74, 118.70, -122.34],
+        [104.3, 9.8, 126.3, -27.0, 99.4, -111.3],
+        [81.1, 22.0, 108.9, -28.1, 103.7, -114.2],
+        [62.6, 33.6, 89.8, -25.8, 111.9, -114.8],
+    ])
+    monkeypatch.setattr(robot, "get_current_joints", lambda: [-1.3, -12.7, 109.3, 0.0, 83.4, 88.9])
+
+    def solve_recorded_pose(pose, reference, *, max_joint_deltas, max_j3_abs, j6_limits,
+                            max_j2_abs, preserve_wrist_direction):
+        candidate = next(solutions)
+        if use_legacy_j6_delta and max_joint_deltas[-1] == 300.0:
+            max_joint_deltas = (*max_joint_deltas[:-1], 160.0)
+        if (abs(candidate[1]) > max_j2_abs or abs(candidate[2]) > max_j3_abs
+                or not j6_limits[0] <= candidate[5] <= j6_limits[1]
+                or (preserve_wrist_direction and candidate[4] * reference[4] <= 0)
+                or any(abs(a - b) > limit for a, b, limit in zip(candidate, reference, max_joint_deltas))):
+            return None
+        return candidate
+
+    monkeypatch.setattr(robot, "solve_continuous_ik", solve_recorded_pose)
+    move = robot.move_joint
+    poses = []
+
+    def record_pose(*args, simulated_pose):
+        poses.append(simulated_pose)
+        return move(*args, simulated_pose=simulated_pose)
+
+    monkeypatch.setattr(robot, "move_joint", record_pose)
+    handle = GoalHandle("reorient", target=[275.1, 0.1, 15.0, 0.0], category="drink_standing")
+    warnings = []
+    monkeypatch.setattr(node.get_logger(), "warning", warnings.append)
+    result = run_goal(node, handle)
+    if use_legacy_j6_delta:
+        assert result.error_code == "OUT_OF_REACH"
+        assert not poses
+        assert not handle.feedback
+        assert any("approach_orbit의 연속 관절 해가 없습니다" in message for message in warnings)
+        return
+    assert result.success, result.error_code
+    assert poses[0][:3] == pytest.approx([275.1, 0.1, 280.0])
+    assert handle.feedback == ["approach_orbit", "orbit_45", "orbit_67.5", "orbit_90"]
+
+
+@pytest.mark.parametrize("target_rz", [-32.87, -25.03, 14.55, -53.92])
+def test_pick_place_after_scan_inbound_pose_unwinds_j6(node, target_rz, monkeypatch):
+    # 실기 로그 재현: 실제 workspace_zones.yaml의 scan_inbound_pose(J6=+145.73°, ry=-158.80°) 직후
+    # 비전 검출값 [258.85, -459.09, -89.22, target_rz] -> 실기 확정 파지점 [231.35, -486.09, -129.22, 0.0] 보정 검증
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    poses, grips = [], []
+    orig_move = node._robot.move_linear_4d
+    orig_grip = node._gripper.move_mm
+    monkeypatch.setattr(
+        node._robot, "move_linear_4d", lambda p, *a, **k: (poses.append(list(p)), orig_move(p, *a, **k))[1],
+    )
+    monkeypatch.setattr(
+        node._gripper, "move_mm", lambda w, f: (grips.append((w, f)), orig_grip(w, f))[1],
+    )
+    scan_res = run_goal(node, GoalHandle("scan_inbound_pose"))
+    assert scan_res.success
+    pick_res = run_goal(node, GoalHandle(
+        "pick_place",
+        target=[258.85, -459.09, -89.22, target_rz],
+        destination=[275.1, 0.1, 15.0, 0.0],
+        category="pepero_almond",
+    ))
+    assert pick_res.success, pick_res.error_code
+    assert abs(node._robot.get_current_joints()[5]) <= 150.0
+    assert poses[0] == pytest.approx([231.35, -486.09, -129.22, -target_rz])
+    assert grips == [(84.0, 10.0)]

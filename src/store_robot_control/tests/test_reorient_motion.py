@@ -1,3 +1,4 @@
+from copy import deepcopy
 from pathlib import Path
 import ast
 
@@ -6,7 +7,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from store_robot_control.core.reorient_motion import (
-    ReorientPlanningError, plan_back_tilt_vertical_flip, plan_edge_pivot_flip,
+    ReorientPlanningError, plan_back_tilt_vertical_flip, plan_camera_orbit_scan, plan_edge_pivot_flip,
     plan_gentle_flip, plan_in_place_yaw_90, plan_long_axis_roll_90,
     plan_reorient, plan_two_stage_flip,
 )
@@ -16,7 +17,7 @@ from conftest import TEST_WORKSPACE
 
 @pytest.fixture
 def guard():
-    return SafetyGuard(TEST_WORKSPACE)
+    return SafetyGuard(deepcopy(TEST_WORKSPACE))
 
 
 @pytest.mark.parametrize(("start", "end", "rz"), [(-150, 30, 190), (150, -30, -170)])
@@ -280,40 +281,133 @@ def test_in_place_yaw_90(guard, current, expected):
     assert all(guard.validate_pose(point.pose).ok for point in points)
 
 
-@pytest.mark.parametrize("y, roll_sign", [(20, 1), (0, 1), (-20, -1)])
+@pytest.mark.parametrize("x", [275.1, 300.0, 420.0])
 @pytest.mark.parametrize("rz", [-90, -23, 0, 48, 90])
-def test_long_axis_roll_preserves_tool_y(guard, y, roll_sign, rz):
-    points = plan_long_axis_roll_90([350, y, 180, rz], guard)
+def test_long_axis_roll_preserves_tool_y(guard, x, rz):
+    points = plan_long_axis_roll_90([x, 20, 180, rz], guard)
     assert [point.stage for point in points] == [
-        "approach", "descend", "grasp", "lift", "roll_90", "place_rolled",
-        "release", "lift_after_roll", "retreat",
+        "approach", "tilt_approach", "descend", "grasp", "lift", "roll_mid", "roll_90",
+        "place_rolled", "release", "retract_off_cap", "retreat",
     ]
-    assert [point.pose[2] for point in points] == [260, 180, 180, 290, 290, 205, 205, 290, 260]
-    assert points[2].check_grip and points[6].action == "release"
-    pick = Rotation.from_euler("ZYZ", [0, 180, rz], degrees=True)
-    expected = Rotation.from_euler("Y", roll_sign * 90, degrees=True).as_matrix()
-    for index in (4, 5, 6, 7):
-        rolled = Rotation.from_euler("ZYZ", points[index].orientation_zyz, degrees=True)
-        np.testing.assert_allclose((pick.inv() * rolled).as_matrix(), expected, atol=1e-12)
-        np.testing.assert_allclose(rolled.as_matrix()[:, 1], pick.as_matrix()[:, 1], atol=1e-12)
+    assert [point.pose[2] for point in points[:9]] == [260, 260, 180, 180, 240, 240, 240, 190, 190]
+    assert points[9].pose[2] > points[8].pose[2]
+    assert points[10].pose[2] == 260
+    assert points[3].check_grip and points[8].action == "release"
+    assert points[6].pose[0] == pytest.approx(x)
+    end_rz = rz - 90.0 if rz >= 0.0 else rz + 90.0
+    yaw_delta = end_rz - rz
+    start = Rotation.from_euler("ZYZ", points[1].orientation_zyz, degrees=True)
+    mid = Rotation.from_euler("ZYZ", points[5].orientation_zyz, degrees=True)
+    end = Rotation.from_euler("ZYZ", points[6].orientation_zyz, degrees=True)
+    expected_mid = (
+        Rotation.from_euler("Z", -yaw_delta / 2.0, degrees=True)
+        * start
+        * Rotation.from_euler("Y", -37.5, degrees=True)
+    )
+    expected_end = (
+        Rotation.from_euler("Z", -yaw_delta, degrees=True)
+        * start
+        * Rotation.from_euler("Y", -75.0, degrees=True)
+    )
+    np.testing.assert_allclose(mid.as_matrix(), expected_mid.as_matrix(), atol=1e-12)
+    np.testing.assert_allclose(end.as_matrix(), expected_end.as_matrix(), atol=1e-12)
+    for point in points:
+        rot = Rotation.from_euler("ZYZ", point.orientation_zyz, degrees=True)
+        assert rot.as_matrix()[2, 2] < -0.3  # 손목이 수평(0) 이하로 내려오지 않고 상방 여유를 유지
     assert [point.stage for point in points if point.action == "move_joint_6d"] == [
-        "roll_90", "place_rolled", "lift_after_roll", "retreat",
+        "tilt_approach", "roll_mid", "roll_90", "retreat",
     ]
-    assert points[-1].orientation_zyz == [0, 180, rz]
+    assert [point.stage for point in points if point.action == "move_linear"] == [
+        "approach", "descend", "lift", "place_rolled", "retract_off_cap",
+    ]
+    assert points[-1].orientation_zyz == [0, 180, end_rz]
     assert all(guard.validate_pose(point.pose).ok for point in points)
+
+
+def test_long_axis_roll_retract_falls_back_at_boundary(guard):
+    boundary = plan_long_axis_roll_90([300, -420, 180, 0], guard, retract_mm=900.0)
+    retract_b = next(point for point in boundary if point.stage == "retract_off_cap")
+    assert retract_b.pose[2] == 240.0
+
+    # 상방 여유가 retract_mm보다 작아도 후퇴 벡터가 -toolZ와 정확히 공선이어야 합니다.
+    clamped = plan_long_axis_roll_90([300, 0, 180, 0], guard, retract_mm=900.0)
+    place = next(point for point in clamped if point.stage == "place_rolled")
+    retract_c = next(point for point in clamped if point.stage == "retract_off_cap")
+    assert retract_c.pose[2] == pytest.approx(260.0)
+    delta = np.array(retract_c.pose[:3]) - np.array(place.pose[:3])
+    neg_tool_z = -Rotation.from_euler("ZYZ", place.orientation_zyz, degrees=True).as_matrix()[:, 2]
+    np.testing.assert_allclose(delta / np.linalg.norm(delta), neg_tool_z, atol=1e-12)
 
 
 @pytest.mark.parametrize("pose, kwargs, code", [
     ([350, 20, 40, 91], {}, "INVALID_POSE"),
     ([350, 20, 40, 0], {"roll_deg": 101}, "INVALID_POSE"),
     ([350, 20, 40, 0], {"roll_deg": float("nan")}, "INVALID_POSE"),
+    ([350, 20, 40, 0], {"pre_tilt_deg": -1}, "INVALID_POSE"),
+    ([350, 20, 40, 0], {"pre_tilt_deg": 90}, "INVALID_POSE"),
+    ([350, 20, 40, 0], {"roll_deg": 100, "pre_tilt_deg": 5}, "INVALID_POSE"),
     ([350, 20, 40, 0], {"lift_delta_mm": 0}, "INVALID_POSE"),
     ([350, 20, 40, 0], {"release_z_offset_mm": -1}, "INVALID_POSE"),
-    ([350, 20, 320, 0], {}, "OUT_OF_REACH"),
-    ([350, 20, 40, 0], {"release_z_offset_mm": 221}, "OUT_OF_REACH"),
+    ([350, 20, 40, 0], {"retract_mm": -1}, "INVALID_POSE"),
+    ([350, 20, 350, 0], {}, "OUT_OF_REACH"),
+    ([350, 20, 40, 0], {"release_z_offset_mm": 61}, "OUT_OF_REACH"),
     ([350, 20, 10, 0], {}, "Z_MIN_VIOLATION"),
 ])
 def test_long_axis_roll_rejects_invalid_plan(guard, pose, kwargs, code):
     with pytest.raises(ReorientPlanningError) as exc:
         plan_long_axis_roll_90(pose, guard, **kwargs)
     assert exc.value.error_code == code
+
+
+def test_camera_orbit_geometry(guard):
+    guard.bounds["x_min"] = 100.0
+    target = [275.1, 0.1, 15.0, 0.0]
+    points = plan_camera_orbit_scan(target, guard)
+    assert [p.stage for p in points] == ["approach_orbit", "orbit_45", "orbit_67.5", "orbit_90"]
+    assert all(p.action == "move_joint_6d" for p in points)
+    assert points[0].pose[:2] == points[1].pose[:2]
+    assert points[0].orientation_zyz == points[1].orientation_zyz
+    assert points[0].pose[2] == pytest.approx(points[1].pose[2] + 120.0)
+    for point, phi in zip(points[1:], (135, 112.5, 90)):
+        tcp = np.asarray(point.pose[:3])
+        tool = Rotation.from_euler("ZYZ", point.orientation_zyz, degrees=True).as_matrix()
+        camera = tcp + tool @ [32.75, 78.03, -216.29]
+        delta = camera[:2] - target[:2]
+        assert np.linalg.norm(delta) == pytest.approx(310.0)
+        assert np.degrees(np.arctan2(delta[1], delta[0])) == pytest.approx(phi)
+        assert camera[2] == pytest.approx(270.0)
+        ray = np.array([*target[:2], 95.0]) - camera
+        assert tool[:, 2] == pytest.approx(ray / np.linalg.norm(ray))
+        assert -tool[2, 1] < 0.0
+        assert np.linalg.norm(tcp[:2] - target[:2]) >= 120.0
+        assert tcp[2] >= 50.0
+        assert guard.validate_pose(point.pose).ok
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"orbit_radius_mm": 179.0}, {"orbit_z_mm": float("nan")}, {"aim_z_mm": 270.0},
+    {"start_angle_deg": 0.0}, {"start_angle_deg": 91.0}, {"end_angle_deg": 136.0},
+    {"num_steps": 1}, {"num_steps": 2.5}, {"approach_z_mm": float("inf")},
+    {"cam_offset_xyz_mm": (0, 0)}, {"cam_offset_xyz_mm": (0, float("nan"), 0)},
+])
+def test_camera_orbit_invalid_settings(guard, kwargs):
+    with pytest.raises(ReorientPlanningError) as exc:
+        plan_camera_orbit_scan([350, 0, 15, 0], guard, **kwargs)
+    assert exc.value.error_code == "INVALID_POSE"
+
+
+def test_camera_orbit_workspace_fallback(guard):
+    target = [400, 390, 15, 0]
+    points = plan_camera_orbit_scan(target, guard)
+    assert all(point.pose[1] < target[1] for point in points)
+    assert all(guard.validate_pose(point.pose).ok for point in points)
+    guard.bounds["y_min"] = 380
+    with pytest.raises(ReorientPlanningError) as exc:
+        plan_camera_orbit_scan(target, guard)
+    assert exc.value.error_code == "OUT_OF_REACH"
+
+
+def test_camera_orbit_prefers_negative_y_for_deep_target(guard):
+    target = [400, -200, 15, 0]
+    points = plan_camera_orbit_scan(target, guard)
+    assert all(point.pose[1] < target[1] for point in points)

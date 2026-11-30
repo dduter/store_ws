@@ -184,6 +184,7 @@ class DoosanRobotInterface:
         max_joint_deltas=(35.0, 90.0, 95.0, 45.0, 185.0, 45.0),
         max_j3_abs: float = 155.0, max_j5_abs: float = 130.0,
         j6_limits: tuple[float, float] | None = None,
+        max_j2_abs: float | None = None, preserve_wrist_direction: bool = False,
     ) -> list[float] | None:
         pose = self._six_values(pose_6d, "ikin")
         reference = self._six_values(reference_joints, "ikin 기준 관절")
@@ -206,6 +207,10 @@ class DoosanRobotInterface:
             except Exception:
                 continue
             if not any(candidate) or abs(candidate[2]) > max_j3_abs or abs(candidate[4]) > max_j5_abs:
+                continue
+            if max_j2_abs is not None and abs(candidate[1]) > max_j2_abs:
+                continue
+            if preserve_wrist_direction and candidate[4] * reference[4] <= 0.0:
                 continue
             if j6_limits is not None and not (j6_limits[0] <= candidate[5] <= j6_limits[1]):
                 continue

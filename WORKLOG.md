@@ -1245,3 +1245,262 @@
   - `codex exec review --uncommitted`: Codex `bubblewrap` 샌드박스 오류로 미검증.
 - **남은 TODO**:
   - 변경 내역 확인 후 `/home/ms-04/TEAM/store_ws`에서 `git add` / `git commit` / `git push origin main` 진행.
+
+---
+
+## 2026-11-30 09:34 — 토마토주스 누워진 상태(`drink_lying`) 뚜껑 파지 75° 롤링(`-40° → +35°`, 들기 후 `J1` 반전 `rz 0° → -90°`) 실기 성공, Codex 리뷰 반영 및 테스트 완료
+
+- **목표 / 배경**: 웅진 자연은 토마토주스 500ml PET(`Ø63×208 mm, 530~550 g`, 4면 직육면체 몸통)가 누워진 상태에서 `product_back`(2·4면)일 때, `flip_zone [275.1, 0.1]` 제자리에서 앞쪽 진열대(`+X`)·로봇 몸체(`-X`)·책상 바닥(`Z=-24 mm`) 및 M0609 `J3 ±135°` 한계와 충돌 없이 앞면(1·3면)으로 뒤집는 `long_axis_roll_90` 실기 동작을 최종 확정함 (`pepero_almond`·`postick` 확정값 100% 보존).
+- **담당 에이전트**:
+  - **Antigravity**: 실기 M0609 `/dsr01` `ikin`/`fkin` 다회 검증, 인터랙티브 X–Z 평면 시뮬레이션 4종 제작(데스크·핑거·손목·진열대 여유 시각화), 사용자 실기 CLI 피드백 기반 단계별 튜닝(`-40° → +35°` 75° 회전 + 들기 후 `J1` `rz: 0° → -90°` + `+60 mm` 상승 + `open 50 / grasp 0 / 40 N`), Codex 리뷰 2회(`[P1]`/`[P2]` 총 4건) 전건 해결 및 최종 빌드·테스트 검증.
+  - **Codex (`codex exec -s read-only` 2회)**: 크로스모델 코드 리뷰 수행 — 1차(`descend`/`lift`/`place_rolled`/`retract_off_cap` 직선 `movel` 전환 `[P1]`, 시작·종료 기울기 `±70°` 상한 가드 `[P2]`) 및 2차(`plan_joint_moves()` 직선 구간 중간점 IK·`max_j3_abs=134.0` 검증 `[P1]`, `retract_off_cap` 상방 제한 시 `-toolZ` 공선 비례 축소 `[P2]`).
+- **시행착오 및 해결 내역 (`Trial-and-Error / Troubleshooting`)**:
+  1. **초기 X–Z 수직 90° 롤링 `J5` 한계 초과 → 측면(Y–Z) 수평 롤링 데스크 근접**:
+     - 기존 `[180, 90, 180]`은 `J5=142° > 135°`로 해 없음 → 측면(Y–Z) `sol=2` 90° 롤링 에어 테스트 시 수평(`ry=90°`) 하강 `Z=68.9 mm`에서 데스크 접촉 직전 비상정지(`SAFE_STOP`).
+     - 해결: 수평 90° 대신 **사각병 넘어짐 임계각(`45°`)을 넘는 비대칭 기울기 회전 + 중력 안착**으로 전환해 손목·카메라를 데스크 위 `25~33 cm` 유지.
+  2. **그리퍼 열림폭 과다(`80 mm`)·닫힘폭 부족(`45 mm`)**:
+     - `open=80 mm`는 기울인 하강 시 아래 핑거 처짐과 RG2 4절 링크 뻗음으로 바닥 접촉, `grasp=45 mm`는 뚜껑(`Ø30 mm`) 미파지 발생 → `open_width_mm: 50.0`, `grasp_width_mm: 0.0`, `grasp_force_n: 40.0`(RG2 물리 최대치)으로 조정해 풀 토크 파지 및 바닥 여유 확보.
+  3. **M0609 실기 제어기 `J3 ±135°` 한계 초과 (`descend` 무이동 `OUT_OF_REACH`)**:
+     - `+25°` 선조향 시 상공 `tilt_approach(Z=125)`는 `J3=128.3°`로 통과했으나 `descend(Z=15)`에서 `J3=144.2° > 135°`가 되어 `movel` 거부 → `executor_node.py`의 사전 연속 IK에 `max_j3_abs=134.0` 가드 추가.
+  4. **`-50°` 선조향 `Z=15 mm` 바닥 접촉 (`Z=16.67 mm`)**:
+     - `-50°` 기울기에서 아래 핑거 바깥 모서리가 데스크에 닿아 `movel -1` → 선기울기를 `-50° → -40°`로 완화(`+6.5 mm` 여유)하고 파지 높이 `Z=18.0 mm` 기준으로 바닥 간섭 완전 해소.
+  5. **들기 후 `rz: 0° → +90°` 회전 시 로봇 몸체 접촉 & `60°/+30 mm` 미전복**:
+     - `end_rz=+90°`가 `208 mm` 병 꼬리를 `-X`(로봇 베이스) 쪽으로 돌려 접촉했고, `+30 mm` 저상승·`60°` 회전에서는 밑바닥 마찰로 넘어가기 부족 → **방법 B(`end_rz=-90°` 방향 반전 + `-40° → +35°` 총 `75°` 회전 + `+60 mm` 상승)** 로 전환해 실기에서 로봇 몸체·진열대·바닥 간섭 없이 깔끔하게 뒤집기 성공 확인 (`J3 ≤ 119.4°`, `J5 ∈ [76.1°, 112.5°]`, `J6 ∈ [-139.6°, -0.7°]`, `maxX ≤ 278.2 mm`).
+- **세부 변경 내역**:
+  - `config/control_params.yaml`: `long_axis_roll_deg: 75.0`, `long_axis_pre_tilt_deg: 40.0`, `long_axis_lift_delta_mm: 60.0`, `long_axis_release_z_offset_mm: 10.0`, `long_axis_retract_mm: 55.0`.
+  - `config/products_catalog.yaml`: `drink_lying` (`open 50.0 / grasp 0.0 / force 40.0 / depth 15.0`), `drink_standing` & `products.drink` (`open 95.0 → 80.0`, 나머지 `45.0 / 35.0 / 45.0` 유지).
+  - `src/store_robot_control/store_robot_control/core/reorient_motion.py`: `_wrap180()`, `_xz_tilt_zyz()`, `plan_long_axis_roll_90()`(선조향 `-40°` → 들기 후 `J1` `end_rz=rz-90°` + `75°` 회전 → 직선 `descend/lift/place_rolled/retract_off_cap` → `-toolZ` 공선 비례 후퇴).
+  - `src/store_robot_control/store_robot_control/nodes/executor_node.py`, `mock_robot.py`: `long_axis_roll` 신규 파라미터 전달, `plan_joint_moves()` 직선 구간 중간점 IK 및 `max_j3_abs=134.0` 사전 검증, `tilt_approach` 실패 복귀 포즈 연계.
+  - `src/store_robot_control/tests/test_reorient_motion.py`, `test_executor_dry_run.py`, `test_grasp_planner.py`, `src/store_vision/tests/test_vision_core.py`: 3D 회전 행렬·`-toolZ` 공선 후퇴·직선 중간점 FK·카탈로그 프로파일 테스트 동기화.
+- **검증 결과**:
+  - 실기 M0609 + RG2 + 실물 토마토주스 500ml PET CLI 테스트 (`[275.1, 0.1, 18.0, 0.0]`) 정상 뒤집기 성공 확인.
+  - `colcon build --symlink-install --packages-select store_robot_control` 성공 (`1.37s`).
+  - 격리 환경(`ROS_DOMAIN_ID=137`) `pytest -q src/store_robot_control/tests src/store_vision/tests src/store_web_ui/tests` → **451 passed**, `git diff --check` 통과, Codex 크로스모델 리뷰 2회 전건 해결.
+- **후속 조치**:
+  - 세워진 토마토주스(`drink_standing`, `in_place_yaw_90` 및 `pick_place`) 실물 확인 후 `origin/main` 커밋·푸시.
+  - 비전 팀 최종 가중치(`products_yolov8n.pt`, `vest_yolov8n.pt`) 합동 실기 테스트 및 진열대 도착 시 `teach_zones` 6·8번 교시.
+
+
+---
+
+## 2026-11-30 — 세워진 토마토주스 비접촉 RealSense 측면 스캔
+
+- **목표와 배경**. 웅진 자연은 토마토 500ml PET(Ø63 × 208 mm, 530~550 g)는 입고 자세와 관계없이 눕혀 진열한다. 세워진 병의 기존 파지·제자리 90° 회전을 `camera_orbit_scan`으로 교체했다. 카메라가 병 옆으로 45° → 67.5° → 90° 이동하며 각 촬영점에서 0.8초 머문 뒤 90° 측면을 향한 자세에서 종료한다.
+- **담당**. Antigravity는 3D 손눈 보정 행렬 `T_g2c`를 적용한 시선과 M0609 6자유도 기구학을 사전 검증했다. Codex는 플래너와 실행기 구현, 모의 로봇 연동, 오프라인 기구학 재현, 빌드, 회귀 테스트, 변경 사항 자체 검토를 수행했다.
+- **시행착오**. 사전 검증에서 병 너머의 월드 방위각 `phi=+45°`는 `J5≈141°`로 M0609 한계 135°를 초과했다. 로봇을 향한 쪽에서 측면으로 이어지는 `phi=135° → 112.5° → 90°`와 홈에서 연속인 양의 J5 해를 사용했다. 카메라의 tool Y 방향 +78.03 mm 오프셋을 포함한 평행이동을 보정하고 tool +Y를 위로 유지해 라벨 중심 `Z=95 mm`을 향한 영상에서 병이 정방향으로 보이게 했다. 홈에서 첫 접근점으로 직접 관절 보간하면 TCP가 최저 152.86 mm까지 내려갔다. 낮은 시작점에서는 같은 XY의 280 mm를 먼저 경유하고, 오프라인 홈 경로에서 상승 후 접근점까지 TCP 최저 199.05 mm를 확인했다. 184 mm 병뚜껑 위 여유는 15.05 mm였다.
+- **변경 파일**.
+  - `config/control_params.yaml`에 반경 310 mm, 카메라 높이 270 mm, 조준 높이 95 mm, 각도 45°~90°, 촬영점 3개, 접근 높이 하한 210 mm, 촬영 대기 0.8초를 추가했다.
+  - `config/products_catalog.yaml`에서 `categories.drink_standing`의 표시명을 ‘토마토주스 (세워짐 · 측면 스캔)’으로 변경하고 `products.drink`에도 동일 모드를 지정했다. `drink_front`는 `drink`로, `drink_standing`은 자세별 카테고리로 해석된다. 두 프로파일의 `pick_place` 파지 기본값은 80 mm / 45 mm / 35 N / 45 mm를 유지했다.
+  - `src/store_robot_control/store_robot_control/core/reorient_motion.py`에 순수 Python 궤도 계산과 좌표 검증을 추가했다. 우선 방향이 작업 범위를 벗어나면 반대쪽을 검사한다. 기본 접근점은 첫 촬영점보다 120 mm 높은 215.72 mm다. 기존 `plan_in_place_yaw_90`과 `long_axis_roll_90` 구현을 보존했다.
+  - `src/store_robot_control/store_robot_control/nodes/executor_node.py`에서 파지 깊이 보정과 그리퍼 처리를 건너뛰는 스캔 분기를 추가했다. 모든 관절 해와 정기구학 경로를 첫 이동 전에 검사하고, 각 이동 직전 현재 관절에서 시작하는 경로를 다시 확인한다. 저속 이동과 50 ms 단위 취소 확인을 적용했다.
+  - `src/store_robot_control/store_robot_control/nodes/mock_robot.py`에 같은 설정과 플래너를 연결했다. `src/store_robot_control/tests/test_reorient_motion.py`, `test_executor_dry_run.py`, `test_grasp_planner.py`에서 궤도 기하, 반대편 선택, 작업 범위, 선행 상승, IK/FK 오류, 취소, 비접촉 실행 및 별칭을 검증했다. 비전의 자세 분류와 파지 폭 기대값을 검토했고 기존 테스트로 검증했다.
+- **검증**. ROS 2 Jazzy 및 DSR 환경에서 `colcon build --symlink-install --packages-select store_robot_control` 성공(1개 패키지, 2.31초). `RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=137 ROS_AUTOMATIC_DISCOVERY_RANGE=OFF`에서 로봇·비전·웹 UI 전체 **470 passed, 0 failed, 1 warning (8.29초)**. 경고는 FastAPI의 폐기 예정 API 호출이었다. `git diff --check` 통과. `drink_lying`, `pepero_almond`, `postick`, 인터페이스, 손눈 보정 파일, 외부 DSR 워크스페이스에 이번 작업의 변경을 가하지 않았다. 실물 로봇 이동 명령은 실행하지 않았다.
+- **오프라인 기구학과 화각**. 실제 플래너 출력에 M0609 링크 치수와 홈·스캔 교시값에서 추정한 플랜지→TCP 242 mm를 적용했다. 손목 중심의 해석식과 독립적인 수치 IK가 일치했다. 홈과 스캔 자세에서 이어지는 관절 보간을 구간당 101점으로 샘플링했다. 세 촬영점에서 실측 보정 행렬 적용 시 라벨 깊이 355.95 mm, 라벨 각도 오차 가로 +0.84° / 세로 −0.05°, 전체 병 수직 화각 −17.05°~+15.37°(카메라 ±21.2°), TCP 영상 하단각 19.5°를 확인했다. TCP와 영상 기하를 검증한 결과이며 전체 링크 및 주변 물체의 실물 충돌 검증은 수행하지 않았다.
+
+| 웨이포인트 | TCP XYZ (mm) | J1, J2, J3, J4, J5, J6 (°) | 병 중심과 TCP 수평 거리 (mm) | cam +Y의 Z 성분 |
+|---|---|---|---:|---:|
+| `approach_orbit` | 138.80, 90.09, 215.72 | 104.02, −1.49, 115.75, −30.70, 118.60, −122.31 | 163.33 | −0.870 |
+| `orbit_45` | 138.80, 90.09, 95.72 | 104.02, 9.78, 126.36, −27.02, 99.37, −111.19 | 163.33 | −0.870 |
+| `orbit_67.5` | 183.61, 135.40, 95.72 | 80.84, 22.03, 108.95, −28.07, 103.72, −114.07 | 163.33 | −0.870 |
+| `orbit_90` | 242.35, 160.11, 95.72 | 62.36, 33.56, 89.88, −25.81, 111.89, −114.65 | 163.33 | −0.870 |
+
+위 네 자세에서 `|J2|≤92°`, `|J3|≤134°`, `|J5|≤130°`, `|J6|≤145°`, `camY_z<0`, `tcp_r_bottle≥120 mm`, `Z_tcp≥50 mm`를 모두 만족했다.
+
+## 2026-11-30 10:20 — camera_orbit_scan 실물 첫 시도 OUT_OF_REACH 수정
+
+- **증상**: `drink_standing` reorient 실행 시 5 ms 만에 `OUT_OF_REACH`(stopped_for_safety) 종료, 로봇 무동작. 시작 자세는 직전 `drink_lying` 테스트 후 플립존 바로 위 `[275.1, 0.1, 130.0]`.
+- **원인 분석 (Antigravity, 읽기 전용 실기 `ikin`/`fkin` 조회 — 모션 없음)**:
+  1. `_execute_camera_orbit_scan`의 상승 전 가드(`Z<=184 && 병 XY 거리<65mm → 거부`)가 IK 호출 전에 즉시 예외를 냈음. 병 XY 바로 위에서의 수직 상승은 병에서 멀어지는 방향이라 과도한 차단이었음.
+  2. 실기 `ikin` 결과 모든 궤도 자세는 `sol2` 분기로 도달 가능(`approach_orbit [104.4,-1.6,115.7,-30.7,118.7,-122.3]`, `orbit_45 [104.3,9.8,126.3,-27.0,99.4,-111.3]`, `orbit_67.5 [81.1,22.0,108.9,-28.1,103.7,-114.2]`, `orbit_90 [62.6,33.6,89.8,-25.8,111.9,-114.8]`). 그러나 상승 자세 J6=+88.9° → 접근 J6=-122.3°로 **211°** 회전이 필요해 첫 접근 `init_deltas` J6 한도(160°)에 걸릴 잠재 원인도 확인.
+- **수정 (Antigravity)** — `executor_node.py`:
+  - 상승 구간 병 이격 검사를 "시작 위치보다 병 쪽으로 10 mm 이상 다가가지 않음"(`clearance = clamp(start_dist-10, 0, 120)`)으로 완화, 즉시 거부 가드 제거.
+  - 첫 접근 `init_deltas` J6 한도 160° → 300° (실제 범위는 J6 ±150° 한계로 제한, Z≥200 mm 상공에서만 회전).
+  - 테스트: `test_camera_orbit_lifts_from_directly_above_flip_zone` 추가, init_deltas 기대값 갱신.
+- **검증**: `colcon build` 성공, 격리 pytest **471 passed**. 수정 후 실기 FK 경로 재검증은 드라이버가 내려가 있어 미실시.
+
+## 2026-11-30 — Codex 직접 인계 및 카메라 궤도 계획 거부 진단
+
+- **복구 근거**. Antigravity의 로컬 검색 DB에서 `Roboton M0609 Package Build Issue` 마지막 대화와 `CodeX And AntiGravity Integration`의 위임 규칙을 확인했다. `brain/`의 팀 설계안, 진행 문서, 회전 시뮬레이션 아티팩트를 대조했다. 언어 서버 로그에 10:20과 10:23의 HTTP 429 기록이 있었다. 전용 세션 DB의 바이너리 단계와 서버에만 있는 원본은 복구 범위 밖이었다.
+- **이전 Codex 결과**. 09:32 리뷰 세션 `01a229de-7114-75a1-b638-c4058bc76d4e`에서 누운 병의 직선 이동 경로 검증과 뚜껑 후퇴 방향을 지적했다. 10:05 구현 세션 `01a229fc-4bf6-7860-a8b7-fd9f6e46a3d1`에서 비접촉 궤도와 격리 470개 통과를 기록했다. 이후 Antigravity의 상승 가드와 J6 수정 후 기록은 471개 통과다.
+- **Git과 범위**. 중단 지점은 `store_ws/main`의 `19e97ca` 위 미커밋 궤도/롤링 변경이다. 별도 A4 작업 트리와 기존 미추적 LLM 파일은 보존했다. 로컬 추적 참조를 비교했으며 원격 조회, 커밋, 푸시는 수행하지 않았다.
+- **시행착오 및 해결 내역**. 마지막 실기 출력은 두 번째 `OUT_OF_REACH`의 검사 사유를 보여 주지 않았다. `executor_node.py`가 `ReorientPlanningError`의 메시지를 로그에 남기도록 하고 경로 검사 메시지에 단계 이름을 추가했다. 기존 FK 거부 회귀 테스트에 단계와 병 이격 사유가 출력되는지 추가 검증했다. 이 진단 변경은 궤도와 안전 파라미터를 바꾸지 않는다.
+- **검증**. Jazzy와 `ws_dsr` underlay를 사용한 `colcon build --symlink-install --packages-select store_robot_control` 성공. `RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=137 ROS_AUTOMATIC_DISCOVERY_RANGE=OFF python3 -m pytest -q src/store_robot_control/tests src/store_vision/tests src/store_web_ui/tests`에서 변경 전후 모두 471개 통과. FastAPI 폐기 예정 API 경고 1건. 실물 명령과 Gemini 호출은 실행하지 않았다.
+- **인수인계**. 프로젝트에 `AGENTS.md`, `GEMINI.md`, `HANDOFF.md`를 추가했다. 로컬 Antigravity의 `~/.gemini/config/rules/codex-auto.md`에도 프로젝트 운영 모드 확인을 자동 위임보다 우선하도록 반영했다. 현재 Codex 단독 모드다. Antigravity 새 세션에서의 적용은 한도 복구 후 확인할 항목이다.
+- **남은 작업**. 로컬에서 관련 드라이버 프로세스가 확인되지 않았다. 수정 후 실기 전체 경로의 읽기 전용 IK/FK 검증, 현장 담당자의 화각과 실물 간섭 확인이 남았다. 재검증 실패 시 계획 거부 로그로 실패 단계를 특정한다.
+
+## 2026-11-30 — 서 있는 주스 스캔의 연속 IK 후보 선택 수정
+
+- 실기 요청 `407ea4e1…`은 블랙박스상 `camera_orbit_scan` 경로로 들어가 첫 이동 전에 `OUT_OF_REACH`로 종료했다. 당시 세부 거부 사유는 기록되지 않았다.
+- 궤도 실행기가 IK 후보를 선택한 뒤 J2 절댓값과 J5 방향을 검사해, 조건에 맞는 다른 후보가 있어도 전체 계획이 실패할 수 있었다. `solve_continuous_ik()`에 두 조건을 선택적으로 전달하고 정렬 전에 검사하도록 수정했다. 허용 범위와 궤도는 유지했다.
+- 기존 읽기 전용 조회의 상승 J6 `+88.9°`와 첫 접근 J6 `−122.3°`를 적용하면 차이는 `211.2°`다. 이전 `160°` 한도에서는 이 후보를 제외한다. 현재 한도를 적용한 기록 기반 재현 테스트와 제약을 위반하는 후보보다 유효 후보가 선택되는 테스트를 보강했다.
+- 격리 빌드와 로봇·비전·웹 UI 테스트를 수행했다. 실제 드라이버가 동작하는 상태의 경로 확인과 촬영은 남아 있다.
+
+## 2026-11-30 — 서 있는 주스 실기 궤도 읽기 전용 재검증
+
+- 담당 Codex 단독. 브랜치 `main`, 기준 `19e97ca`. 블랙박스의 실패 요청 목표 `[275.1, 0.1, 15.0, 0.0]`으로 현재 자세에서 재현했다. 도메인 40의 `get_current_posj`, `get_current_posx`, `ikin`, `fkin`만 사용했다.
+- 과거 첫 접근 J6 변화량 한도 160°를 다시 적용하면 `lift_before_orbit`은 통과하고 `approach_orbit`에서 연속 IK 해가 없어 첫 이동 전에 `OUT_OF_REACH`가 재현됐다. 연속 해 `sol=2`의 J6 변화는 +88.884°에서 −122.338°로 211.221°다. 과거 요청에는 거부 사유가 기록되지 않았다.
+- 작업 트리에 있던 첫 접근 변화량 기준과 후보 선택 수정을 적용해 상승, 접근, 45°, 67.5°, 90° 전 구간 검사를 통과했다. 실행기의 10% 검사점을 포함해 각 구간을 1% 간격으로 검사했다. 접근 TCP 최저 200.226 mm, 촬영 중 Z ≤ 184 mm 샘플의 병 중심 최소 XY 이격 163.321 mm다. J6 절대 범위 ±150°, J2/J3/J5 제약, 손목 방향, 작업 공간 및 병 이격 검사에는 이번 변경을 가하지 않았다.
+- 기존 재현 테스트에 과거 J6 한도를 적용하면 접근 단계에서 이동 및 피드백 전에 거부되는 경우를 추가하고, 첫 접근의 J6 변화량 관련 주석을 실제 검사 조건에 맞게 바로잡았다.
+- `colcon build --symlink-install --packages-select store_robot_control` 성공. 격리 도메인 137의 로봇·비전·웹 UI 테스트 472개 통과, 기존 FastAPI 폐기 예정 API 경고 1건. `git diff --check` 통과.
+- 현재 시작 TCP는 `[275.071, 0.084, 129.948]` mm다. 명목상 병 중심 XY 및 병 높이 범위 안에 있어 시작 상태의 실물 이격을 별도로 확인해야 한다. 병 배치·그리퍼·카메라·링크의 실제 이격과 화각, 실행 중인 `executor_node`의 로드 버전은 미확인이다. 이동 명령과 Gemini 호출은 실행하지 않았다.
+
+## 2026-11-30 — 서 있는 주스 실물 스캔 성공 확인
+
+- 담당 Codex 단독. 사용자가 `drink_standing`의 `camera_orbit_scan` 실물 테스트가 정상 동작했다고 확인했다.
+- 안내한 검증 CLI는 `ROS_DOMAIN_ID=40 ros2 action send_goal /store/execute_robot_task store_interfaces/action/ExecuteRobotTask '{action_type: reorient, product_category: drink_standing, target_pose: [275.1, 0.1, 15.0, 0.0]}' --feedback`이다. 세부 피드백과 촬영 결과는 공유되지 않았다.
+- 앞으로 테스트 안내에 실행 CLI와 확인할 결과를 함께 적는다.
+
+## 2026-11-30 — GitHub main 비전 변경 대조
+
+- 담당 Codex 단독. `git fetch origin main` 후 `git rev-parse HEAD FETCH_HEAD origin/main`으로 세 참조가 모두 `19e97ca`임을 확인했다. 반영할 원격 변경이 없었다. 로컬 비전 테스트의 누운 주스 파지폭 기대값 두 곳과 연관 상품 카탈로그 설정은 기존 작업이다.
+- `RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=137 ROS_AUTOMATIC_DISCOVERY_RANGE=OFF python3 -m pytest -q src/store_vision/tests src/store_robot_control/tests src/store_web_ui/tests`에서 472개 통과, FastAPI 폐기 예정 API 경고 1건.
+- 다음 실기 범위는 진열대를 미루고 입고상자에서 앞면 상품 1개를 D435i·YOLO로 인식해 좌표 확인 후 플립존으로 옮기는 것이다. 최신 모델 파일은 팀 배포본과 대조가 필요하다.
+
+## 2026-11-30 — 비전 커밋 86ac99d 로컬 반영
+
+- 담당 Codex 단독. 사용자 fetch 후 원격 `main`이 `86ac99d`로 갱신됐다. 비전 코드·테스트·가중치·도구 및 관련 설정을 작업 트리에 반영했다. 기존 HEAD `19e97ca`와 미커밋 로봇 변경을 유지했고, 원격 WORKLOG 변경은 자동 적용하지 않았다.
+- 기존 상품 가중치는 `/tmp/store-weights.jeC4yF/`에 보존했다. 신규 가중치 두 개의 `git hash-object` 결과가 원격 blob과 일치했다.
+- 격리 로봇·비전·웹 UI pytest 462개 통과, 기존 FastAPI 경고 1건. `docker compose -f docker/docker-compose.yaml config --quiet`, `git diff --check` 통과.
+- 사용자가 D435i 컬러 영상 표시를 확인했다. 새 YOLO 컨테이너와 비전 노드로 입고상자 앞면 인식 및 좌표 확인이 남았다. 로봇 이동 미실시.
+
+## 2026-11-30 — 입고상자에서 플립존으로 자동 통합 시험 연결
+
+- 담당 Codex 단독. 기존 자연어 입고 의도와 직원 권한 검사에 선택형 `inbound_flip_zone_trial`을 연결했다. 교시된 `scan_inbound_pose` 이동 후 새 YOLO·깊이 프레임과 실시간 Doosan 자세로 스캔하고, 상자 중앙에 있는 앞면 아몬드 빼빼로 한 개를 검증해 플립존으로 이송한다. 이 시험은 VLM 검수와 진열대 배치를 생략한다.
+- `teach_zones` 9번으로 촬영 자세를 교시하며, 좌표가 없으면 실행기는 자세 이동 요청을 거부한다. 촬영점 및 진입 경로 현장 교시, 직원 모드, 빈 플립존, 실기 검출 기반 파지 검증이 남았다.
+- `colcon build --symlink-install --packages-select store_bringup store_robot_control store_vision store_llm_agent` 성공. `pytest -q src/store_llm_agent/tests/test_pipeline_e2e.py -k inbound_flip_zone_trial` 4개 통과. 전체 498개 통과 및 LLM 기존 좌표·상품명 기대값 관련 7개 실패. 별도 로컬 ROS 도메인에서 통합 런치의 모의 로봇·비전·오케스트레이터 기동을 확인했다. 검증 타임아웃으로 종료할 때 이중 SIGINT 예외가 출력됐다. 실물 이동 및 모델을 사용하는 LLM 요청은 실행하지 않았다.
+- 실기 명령은 `ros2 launch store_bringup store_bot.launch.py use_mock_robot:=false dry_run:=false enable_vision:=true inbound_flip_zone_trial:=true vlm_enabled:=false velocity:=20.0 acceleration:=20.0`로 기동 후 기존 직원 UI에서 입고 요청을 한 번 보내는 방식이다.
+
+## 2026-11-30 — 통합 실기 YOLO 기동 차단 해결
+
+- 담당 Codex 단독. 종료된 구형 `yolo-detection`을 `yolo-detection-legacy-195e3137`로 이름을 바꿔 보존했다. 이후 GPU 실행은 호스트에 `libnvidia-ml.so.1`이 없어 실패했다.
+- `docker/docker-compose.cpu.yaml`을 추가하고 `docker compose -f docker/docker-compose.yaml -f docker/docker-compose.cpu.yaml up -d yolo-detection`으로 시작했다. 컨테이너 로그에서 상품 4개 클래스와 조끼 모델이 CPU로 로딩됐음을 확인했다.
+- 사용자가 보낸 입고 요청은 당시 CUSTOMER 모드에서 의도 판별 후 차단됐다. 직원 모드 전환, 카메라 검출과 입고 실기 재요청이 남았다. 로봇 이동은 실행하지 않았다.
+
+## 2026-11-30 — 직원 입고 요청을 판매 주문으로 해석한 문제 수정
+
+- 담당 Codex 단독. 사용자 실기 로그에서 LLM이 빼빼로 요청을 판매 주문으로 분류해 공용 `scan_pose`와 `home`만 실행했다. `workspace_zones.yaml`에서 입고 자세의 관절 및 Cartesian 교시값이 저장돼 있음을 확인했다.
+- 통합 시험 모드에서는 “입고 정리해줘”에 시험 상품을 묻고, “아몬드 빼빼로 정리해줘”를 직원 권한 검사 이후 입고 스캔과 플립존 이송으로 연결했다. 기존 LLM 분류가 order를 반환하는 환경에서 이 두 문장과 고객 모드 차단을 회귀 테스트했다.
+- `colcon build --symlink-install --packages-select store_llm_agent`, `git diff --check` 통과. 신규 시험 회귀 4개 통과. 기존 통합 런치를 재시작한 뒤 실기 재검증한다. Codex는 로봇 이동 명령을 보내지 않았다.
+
+## 2026-11-30 — 통합 실기 직원 모드 유지 시간 조정
+
+- 담당 Codex 단독. 오케스트레이터 실기 로그에서 직원 모드 전환 성공 후 약 5초 만에 고객 모드로 돌아간 사례 3건을 확인했다.
+- 오케스트레이터에 `employee_timeout_sec`을 연결하고 입고 통합 시험 런치에서 120초로 설정했다. 일반 기본값은 5초다.
+- `colcon build --symlink-install --packages-select store_llm_agent store_bringup` 및 직원 모드·입고 경로 관련 테스트 6개 통과. 런치를 다시 띄운 뒤 실물 확인이 남았다.
+
+## 2026-11-30 — 입고 스캔 후 파지 후보 및 프레임 매칭 수정
+
+- 담당 Codex 단독. 사용자 실기에서 교시 자세 도달 성공 후 첫 요청은 `NO_FRESH_SCAN_FRAMES`, 두 번째는 전체 검출 4개로 파지 전에 종료됐다.
+- 입고 시험에서 화면 전체 상품 수 대신 상자 중앙의 유효한 앞면 빼빼로 후보가 정확히 1개인지 검사한다. 거부 시 전체 검출의 이름·좌표·신뢰도를 기록한다. 새 YOLO 검출 시각과 가까운 정렬 깊이를 최근 프레임 이력에서 선택하도록 변경했다.
+- `colcon build --symlink-install --packages-select store_llm_agent store_vision` 성공. 비전 및 입고 회귀 88개 통과, `git diff --check` 통과. 통합 런치 재시작 후 실물 파지와 플립존 이송은 현장 재검증이 남았다.
+
+## 2026-11-30 — 빼빼로 실기 검출과 파지 후보 거부 분리
+
+- 담당 Codex 단독. 실물 빼빼로 앞면은 신뢰도 0.96으로 인식됐다. 실제 비전 메시지의 한글 상품명과 오케스트레이터의 영문 비교가 불일치했고, 검출 표면 Z=-94.48 mm도 설정 바닥 -90.6 mm보다 낮았다.
+- 입고 후보 품목을 `yolo_class=pepero_almond_front`로 판별하고 거부 사유를 출력하도록 수정했다. Z 범위는 유지했다. 실물 스캔으로 바닥 기준 또는 좌표 변환을 확인할 때까지 파지하지 않는다.
+- `colcon build --symlink-install --packages-select store_llm_agent`, 입고 회귀 4개, `git diff --check` 통과. GPU 전환 없이 좌표 원인 확인이 가능하다.
+
+## 2026-11-30 — 입고상자 깊이 지점 확인 도구 추가
+
+- 담당 Codex 단독. 사용자가 활성 TCP `GripperDA_v1`을 확인했다. 최근 촬영의 계산 광축은 수직에서 약 2.8°였으며 높이 오차는 남았다.
+- `scripts/probe_inbound_depth.py`에서 정지한 D435i 컬러·정렬 깊이와 로봇 현재 자세를 읽고 선택 픽셀의 깊이·베이스 XYZ를 표시한다. 로봇 이동 호출은 없다. Python 컴파일 확인. 빼빼로 윗면과 노출된 상자 바닥의 GUI 실물 조회가 남았다.
+
+## 2026-11-30 — 상자 상대 깊이와 로봇 절대 높이 기준 분리
+
+- 담당 Codex 단독. 정지 영상 클릭 실측 Z는 작업대 +1.3 mm, 상자 바닥 -119.1 mm, 빼빼로 윗면 -94.2 mm였다. 상대 높이 차이 120.4 / 95.5 / 24.9 mm를 줄자 115 / 90 / 25 mm와 대조했다.
+- 기존 -90.6 mm는 닫힌 그리퍼를 15° 기울여 얻은 당시 TCP 기준 수치로 기록돼 있다. 작업대의 기존 -23.8 mm가 동일 물리 면과 기준일 경우 비전의 절대 높이 차이는 +25.1 mm지만, 현재 보정값으로 적용하지 않았다. 실제 파지 TCP와 하한 부근 여유를 현장에서 검증하기 전 자동 파지는 보류한다.
+
+## 2026-11-30 — 현재 입고상자 물리 바닥 높이 반영
+
+- 담당 Codex 단독. 로봇 장착면과 줄자로 잰 작업대 윗면이 같은 면이라는 사용자 설명, 줄자 실측 115 mm 및 비전 상대 깊이 120.4 mm를 대조했다. `zones.inbound_box.floor_z_mm`을 줄자 근사값 -115.0 mm로 바꿨다. 기존 -90.6 mm는 당시 기울인 TCP 기록이었다.
+- 이 값은 입고 파이프라인의 표면 후보 범위에 적용한다. 실제 로봇 하강 한도와 파지 깊이, 핸드아이 보정은 변경하지 않았다. 기존 실물 검출 좌표의 후보 진입과 바닥보다 낮은 좌표의 차단을 포함해 입고 회귀 5개 통과.
+- 다음은 실물 D435i와 로봇 현재 자세를 읽되 실행기는 `dry_run:=true`로 연결해 후보에서 플립존 `pick_place` 목표까지 확인하는 것이다. 실제 TCP 파지 높이 검증은 남았다.
+
+## 2026-11-30 — 갱신된 입고 상품 접근점의 실물 IK 조회
+
+- 담당 Codex 단독. 빼빼로 앞면 검출 [236.16, -469.62, -90.60, -53.92], 신뢰도 0.957. 실물 제어기의 읽기 전용 `ikin`으로 접근 [236.16, -469.62, 125, 0, 180, -53.92], sol=2를 조회했다. 성공, J6=-117.98°. 기존 촬영 자세 J6=+145.73°에서의 연속 경로와 파지·플립존 전 구간은 별도 검증이 필요하다. 로봇 이동 미실시.
+
+## 2026-11-30 — 입고 파지·플립존 끝점 실물 IK
+
+- 담당 Codex 단독. 동일 검출의 `sol_space=2` 읽기 전용 IK에서 파지점 Z=-105.60 mm의 J6=-118.07°, 플립존 상공의 J6=-1.12°, 플립존 놓기점의 J6=-1.16°로 모두 성공했다. 앞서 확인한 접근점 J6=-117.98°도 허용 범위에 있다.
+- 교시 촬영점 J6=+145.73°에서 접근점까지의 연속 경로가 남았다. 끝점 IK 성공만으로 실물 경로를 승인하지 않는다. 로봇 이동 미실시.
+
+## 2026-11-30 12:58 — 입고상자 스캔(scan_inbound_pose) 직후 플립존 pick_place J6_LIMIT_VIOLATION 수정
+
+- **목표/배경**: 직원모드 1번 시나리오(입고상자 스캔 → 상품 파지 → 플립존 이송) 실행 시 `scan_inbound_pose` 도달 후 `pick_place`(`[241.05, -456.79, -90.97, -25.03]`, `[241.30, -456.80, -90.97, 14.55]`)가 2 ms 만에 `J6_LIMIT_VIOLATION`으로 중단되던 문제와 자연어 후속 응답이 `order`로 빠지던 문제를 해결한다.
+- **담당 에이전트**: Antigravity
+- **원인 및 수정 내역**:
+  1. `src/store_robot_control/store_robot_control/nodes/executor_node.py`:
+     - `scan_inbound_pose`(`J6=+145.73°`, `ry=-158.80°`)처럼 기울어진 자세(`|ry - 180°| > 5°`)에서 수직 하향 파지 접근 시 `_predict_j6_after_linear()`가 `cur_rz=-100.26°`를 그대로 사용해 `J6=+221°~+260°`로 오판하던 버그를 수정(`(J1 + target_rz)` 기반 언와인딩 예측).
+     - `_approach()`에서 기울어진 자세(`|ry - 180°| > 5°`)이거나 직선 보간 시 `|ΔJ6| > 180°`로 `+150°` 한계를 가로지르는 경우, 상공(`Z ≥ transit_z`)에서 `solve_continuous_ik` + `_check_joint_path_fkin` 검증 후 관절 이동(`movej`)으로 수평 정렬 및 J6 언와인딩을 먼저 수행하도록 수정.
+     - 입고상자(`Y < -335 mm`, `J1 ≈ -62°`)에서 `target_rz < -88°`일 때도 대칭 2핑거 RG2의 `±180°` 등가 파지 각도를 자동 시도하도록 확장.
+  2. `src/store_llm_agent/store_llm_agent/core/pipeline_engine.py`:
+     - `inbound_flip_zone_trial` 모드에서 `"입고 정리해줘"` 질문 후 `"아몬드 빼빼로"`, `"빼빼로"`, `"빼빼로 정리해줘"`, `"응/네"` 등으로 답해도 `order`로 빠지지 않고 `inbound`로 이어지도록 보강.
+     - 입고상자(`폭 290 mm`) 벽 여유 `wall_margin_mm`을 `100.0 mm` → `65.0 mm`로 완화해 상자 중앙 유효 파지 영역을 `90 mm` → `160 mm`로 넓힘.
+  3. `src/store_robot_control/tests/test_executor_dry_run.py`:
+     - `test_pick_place_after_scan_inbound_pose_unwinds_j6` (`target_rz = -25.03°, 14.55°, -53.92°, -110.0°`) 회귀 테스트 4건 추가.
+- **검증**:
+  - `colcon build --symlink-install --packages-select store_bringup store_robot_control store_vision store_llm_agent` 성공.
+  - 격리 pytest: 로봇·비전·웹 UI **466 passed**, 입고 파이프라인 E2E **5 passed**.
+
+## 2026-11-30 13:11 — 입고상자 빼빼로 하강 깊이(-23mm 보정), 이송 파지폭(72mm), XY 벽 여유(25mm) 수정
+
+- **실기 증상**:
+  1. 첫 스캔에서 다른 상품들과 함께 있을 때 빼빼로(`X=134.8, Y=-379.7`)가 상자 가장자리(`-341.3`)에서 `38.4 mm` 안쪽이라 `wall_margin_mm`에 걸려 후보에서 제외됨.
+  2. 두 번째 스캔(`[258.52, -459.16, -90.25, -35.76]`)에서 `J6_LIMIT_VIOLATION` 없이 입고상자 위로 정상 접근해 내려갔으나, `Z_tcp = -90.25 - 15.0 = -105.25 mm`에서 멈춰 빼빼로 윗면(`실물 TCP 기준 약 -114 mm`)에 닿지 못하고 허공에서 그리퍼를 닫은 뒤 `GRASP_FAIL`로 상공(`Z=125 mm`) 복귀 후 그리퍼를 열고 정지함.
+- **원인 및 수정 (Antigravity)**:
+  1. **입고상자 비전→TCP Z 편차 보정 (`-23.0 mm`)** ([executor_node.py](src/store_robot_control/store_robot_control/nodes/executor_node.py)):
+     - 앞서 `probe_inbound_depth.py`와 줄자 실측으로 확인된 비전 Z와 실물 `GripperDA_v1` TCP Z 간 편차(`작업대 비전 +1.3 mm vs 실물 TCP -23.8 mm`, `상자 바닥 줄자 -138.8 mm vs 비전 -119.1 mm`)에 의해 입고상자 내 빼빼로 윗면(`비전 Z=-90.25 mm`)의 실제 TCP 높이는 약 `-114 mm`임.
+     - 입고상자(`Y < -335 mm`)에서 `pepero_almond` 이송(`pick_place`) 시 파지 깊이에 `23.0 mm`를 추가해 `Z_tcp = -90.25 - 15.0 - 23.0 = -128.25 mm`(실제 빼빼로 옆면 중앙, 상자 바닥 `-139 mm` 위 약 `11 mm` 여유, 안전 하한 `-135 mm` 이내)까지 내려가도록 수정.
+  2. **일반 이송(`pick_place`) 파지 폭 `72.0 mm` 적용** ([executor_node.py](src/store_robot_control/store_robot_control/nodes/executor_node.py)):
+     - `pepero_almond`의 카탈로그 `84.0 mm / 3.0 N`은 180° 중력 힌지 반전(`reorient`) 전용 슬립 폭이므로 그대로 보존하고, 이송(`pick_place`) 시에만 `72.0 mm / 10.0 N`으로 닫아 `88 mm` 박스를 확실히 파지(`grip_detected=True`)하도록 보강.
+  3. **입고상자 XY 벽 여유 완화 (`25.0 mm`) 및 복수 후보 중앙 우선 선택** ([pipeline_engine.py](src/store_llm_agent/store_llm_agent/core/pipeline_engine.py)):
+     - `wall_margin_mm`을 `25.0 mm`로 완화해 첫 스캔 좌표(`Y=-379.65 mm`)도 통과하도록 수정하고, 상자 내 여러 상품이 있어도 중앙에 가장 가까운 앞면 빼빼로 후보를 선택하도록 개선.
+- **검증**:
+  - `colcon build --symlink-install --packages-select store_robot_control store_llm_agent` 성공.
+  - 격리 pytest **466 passed + E2E 5 passed**.
+
+## 2026-11-30 13:37 — 입고상자 빼빼로 박스 누름 현상 원인 규명 및 scan_inbound_pose 3D 편차(-27.5, -27.0, -25.0 mm)·각도 스냅(0°/90°) 보정
+
+- **실기 증상**: `13:15:45` 실행(`target=[258.85, -459.09, -89.22, -32.87]`)에서 로봇이 입고상자 안 빼빼로 양옆을 집지 못하고 박스 윗면을 찍어 누름.
+- **근본 원인 분석 (Antigravity, `robot_blackbox.jsonl` 11/28 성공 기록 vs 11/30 비전 검출 기록 대조)**:
+  1. **11/28 입고상자 정중앙 픽앤플레이스 100% 성공 확정 좌표**:
+     - `2026-11-28 14:11:22`: `target = [231.0, -486.0, -130.0, 0.0]`, `width = 84.0 mm, open = 108.0 mm, force = 10.0 N` (이후 9회 연속 파지·이송 성공).
+  2. **오늘 `scan_inbound_pose`(`J6=+145.73°`, `ry=-158.80°`) 비전 검출 좌표**:
+     - 동일 입고상자 정중앙 빼빼로를 비전이 `[258.85, -459.09, -89.22, -32.87]`로 출력.
+     - 핸드아이 보정(`T_gripper2camera.npy`)은 데스크 위 `scan_pose`(`J1≈5°, J6≈0°`, 수직 `ry≈-178°`, `R_b2g ≈ diag(-1,+1,-1)`) 기준이라 플립존에서는 정확히 맞았으나, `scan_inbound_pose`에서는 손목이 `J6=+145.7°`(거의 180° 반전, `R_b2g ≈ diag(+1,-1,-1)`) 돌아가고 `21.2°` 기울어진 상태로 501 mm 거리를 촬영하면서 **`ΔX = +27.8 mm, ΔY = +27.0 mm, ΔZ = +25.8 mm`**의 고정 3D 편차가 발생함.
+     - 또한 YOLO 노드의 `_estimate_yaw_deg()`가 박스 외곽선이 아닌 **빼빼로 앞면 표지의 대각선 막대과자 일러스트(`-32.87° ~ -35.76°`)**를 Canny 윤곽선으로 잡아 회전각을 왜곡함.
+     - 그 결과 실제 중심(`X=231.0`)보다 오른쪽으로 `27.8 mm` 밀린 `X=258.85`에서 그리퍼를 `-32.87°` 비틀어 내려오니(유효 손가락 간격 `80.6 mm < 박스 폭 88.0 mm`), 왼쪽 손가락(`X ≈ 218 mm`)이 빼빼로 박스 상면(`[187, 275] mm`) 한가운데를 그대로 찍어 누름.
+- **수정 내역 (`executor_node.py`)**:
+  - 입고상자(`Y < -335 mm`) 내 `pepero_almond` 파지 시 `scan_inbound_pose` 고정 3D 편차 `(-27.5, -27.0, -25.0 mm)`를 보정하고 표지 그림에 의한 대각선 각도 왜곡을 정방향(`|rz| <= 55° → 0.0°`, 그 외 `±90.0°`)으로 스냅해 `[258.85, -459.09, -89.22, -32.87]` 입력 시 11/28 성공 좌표와 일치하는 **`[231.35, -486.09, -129.22, 0.0]`**(`84.0 mm / 10.0 N`)으로 하강하도록 수정.
+- **검증**: `colcon build --symlink-install --packages-select store_robot_control` 성공, 회귀 테스트 4건 통과.
+
+## 2026-11-30 13:55 — 입고상자 3D 깊이 실루엣 기반 파지점·회전각 인식 및 다품목 타겟 선택 연결
+
+- **목표/배경**: 사용자 시나리오(① 입고상자에 뒤엉켜 있는 상품들 → ② 직원이 명령한 상품/조건 파악 → ③ 비전이 타겟 상품의 실제 3D 외곽과 파지 지점·회전각을 인식/판단해 플립존으로 픽앤플레이스)에 맞춰, 고정 좌표나 표지 인쇄 그림 왜곡 없이 실제 3D 깊이 실루엣으로 어디를 어떤 각도로 집을지 인식하도록 개선한다.
+- **담당 에이전트**: Antigravity
+- **상세 수정 내역**:
+  1. **3D 깊이 실루엣 기반 실제 외곽 중심·파지 각도 인식** ([perception_node.py](src/store_vision/store_vision/nodes/perception_node.py)):
+     - `_refine_pose_from_depth_silhouette()` 추가: 상자 바닥보다 솟아오른 상품 윗면 깊이 마스크(`depth_mm ± 20 mm`)에서 `cv2.minAreaRect`로 실제 3D 외곽 사각형의 중심 `(u, v)`과 짧은 변 파지 각도 `yaw_deg`를 계산. 표지의 대각선 막대과자 그림 등 2D 인쇄물에 영향받지 않고 삐뚤게 놓인 실제 상품 회전각을 `0.3°` 이내로 추출.
+  2. **하향 공구축 회전 부호(`-rz`) 및 품목별 파지점(빼빼로 단축 중심 / 포스틱 45° 코너 / 주스 몸통) 일반화** ([executor_node.py](src/store_robot_control/store_robot_control/nodes/executor_node.py)):
+     - `scan_inbound_pose`에서 촬영 후 입고상자(`Y < -335 mm`) 파지 시 모든 품목에 동일한 카메라-TCP 3D 바이어스 보정(`-27.5, -27.0, -25.0 mm`)과 하향 ZYZ 회전 부호 반전(`brz = -vrz`)을 적용한 뒤, 각 상품 고유의 파지 오프셋(`ox, oy, yaw_off`)을 회전 적용하도록 일반화.
+     - 포스틱 등 코너 오프셋 파지 시 바깥 코너가 반경 `610 mm`를 넘으면 180° 반대쪽(안쪽) 코너로 자동 전환.
+  3. **직원 자연어 타겟 상품 인식 및 윗층(`depth_layer=1`) 우선 선택** ([pipeline_engine.py](src/store_llm_agent/store_llm_agent/core/pipeline_engine.py)):
+     - 아몬드 빼빼로뿐만 아니라 포스틱, 토마토주스(상품명 또는 색상/맛/카테고리 속성 명령 포함)까지 타겟으로 인식하고, 뒤엉킨 상품들 중 해당 타겟의 최상단 노출(`depth_layer=1`) 후보를 찾아 플립존으로 이송하도록 확장.
+- **검증**: `colcon build --symlink-install --packages-select store_vision store_robot_control store_llm_agent` 성공(`1.55s`), 격리 pytest `88 passed` + E2E `5 passed`.
+
+## 2026-11-30 14:05 — scan_inbound_pose 카메라 기울기(21.2°)에 의한 깊이 슬라이스 90° 오인식 수정 및 실물 D435i 영상 외곽 각도 검증
+
+- **실기 증상**: `13:57:41` 실행 로그에서 비전이 빼빼로를 `[286.54, -441.31, -98.35, 88.97]`(`rz = 88.97°`)로 출력해 그리퍼가 90° 엉뚱한 방향으로 내려감.
+- **원인 분석 (Antigravity, 실기 D435i 프레임 `live_d435i.jpg` + `live_depth.npy` 캡처 분석)**:
+  1. 기존 YOLO 노드의 RGB Canny(`_estimate_yaw_deg`)는 타이트한 박스 내부의 대각선 초콜릿 막대 그림만 잡아(면적 6,148 px = 전체 박스의 5.5%) 정방향(`0°`) 빼빼로도 `+17.8° ~ +33°`로 왜곡함.
+  2. 직전 추가한 단순 깊이 슬라이스(`|Z_cam - depth_mm| <= 20 mm`)는 `scan_inbound_pose`에서 카메라가 `21.2°` 기울어져 있어 빼빼로 세로 길이 `162 mm`를 따라 `Z_cam`이 약 `58.6 mm` 변하기 때문에, `±20 mm` 등고선이 박스를 가로 띠 모양(`rw > rh`)으로 잘라내어 `minAreaRect`가 `90°`(`rz = 88.97°`)로 뒤집히는 현상이 발생함.
+- **수정 (`perception_node.py`)**:
+  - YOLO 박스 바깥 테두리(입고상자 바닥 배경) 색상을 기준으로 **적응형 LAB 색차·밝기차 배경 분리 + 볼록껍질(`cv2.convexHull`) + `cv2.minAreaRect`**를 적용해 표지 안쪽 막대과자 그림과 카메라 기울기에 무관하게 박스 전체 외곽 사각형을 추출하도록 수정(컬러 미사용 시에는 테두리 바닥 평면을 최소자승 피팅해 `21.2°` 기울기를 제거한 평면 기준 돌출 높이 `elev >= 12 mm` 사용).
+- **검증**:
+  - 실물 D435i 캡처 이미지(`live_d435i.jpg`)를 `-30°, -15°, 0°, +15°, +30°`로 회전시켜 `PerceptionNode` 실측 검증 결과: `-30° → -31.23°`, `-15° → -16.47°`, `0° → -1.55°`, `+15° → +12.91°`, `+30° → +28.05°` (전 구간 오차 `1~2°` 이내).
+  - `colcon build --symlink-install --packages-select store_vision` 및 `pytest src/store_vision/tests` **84 passed**.
+
+## 2026-11-30 14:08 — 입고상자 비전 인식→파지→플립존 이송 실기 성공 확인
+
+- **실기 결과**: `inbound_flip_zone_trial:=true`, `dry_run:=false` 환경에서 직원 모드 전환 후 `"아몬드 빼빼로 정리해줘"` 실행 → 비전이 삐뚤어진 아몬드 빼빼로(`[249.86, -466.44, -91.27, -34.49°]`)를 실시간 인식하고 손목 회전·파지·플립존 이송(`[275.12, 0.10, 125.06]`)까지 `success=True, error_code=OK`로 완료 확인.

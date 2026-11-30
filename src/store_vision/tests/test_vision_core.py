@@ -492,10 +492,10 @@ def test_d435i_vest_estop_on_yolo(name, confidence, enabled, stopped):
 @pytest.mark.parametrize('zone, name, bbox, backside, expected, width', [
     ('all', 'product_back', [10, 10, 98, 172], True, 'pepero_almond', 84.0),
     ('all', 'unknown', [10, 10, 190, 245], True, 'postick', 0.0),
-    ('all', 'product_back', [10, 10, 73, 218], True, 'drink_lying', 45.0),
+    ('all', 'product_back', [10, 10, 73, 218], True, 'drink_lying', 0.0),
     ('all', 'product_back', [10, 10, 40, 110], True, 'product_back', 40.0),
     ('front', 'product_back', [10, 10, 73, 218], True, 'drink_standing', 45.0),
-    ('shelf_front', 'drink', [10, 10, 218, 73], False, 'drink_lying', 45.0),
+    ('shelf_front', 'drink', [10, 10, 218, 73], False, 'drink_lying', 0.0),
     ('all', 'drink_front', [10, 10, 73, 73], False, 'drink_standing', 45.0),
 ])
 def test_scan_detection_classification_and_reference(zone, name, bbox, backside, expected, width):

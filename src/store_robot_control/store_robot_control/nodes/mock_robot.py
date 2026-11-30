@@ -20,6 +20,7 @@ from ..core.blackbox_log import BlackboxLogger
 from ..core.grasp_planner import GraspPlanner
 from ..core.reorient_motion import (
     MotionWaypoint, ReorientPlanningError, plan_back_tilt_vertical_flip, plan_edge_pivot_flip,
+    camera_orbit_options, plan_camera_orbit_scan,
     plan_gentle_flip, plan_in_place_yaw_90, plan_long_axis_roll_90,
     plan_reorient, plan_two_stage_flip,
 )
@@ -167,7 +168,7 @@ class MockRobot(Node):
         return check.clamped_pose
 
     def _waypoints(self, action, target, destination, grasp_plan):
-        if action in {"home", "scan_pose", "scan_front_pose"}:
+        if action in {"home", "scan_pose", "scan_front_pose", "scan_inbound_pose"}:
             if any(self._guard.poses.get(f"{action}_{key}") is None for key in ("cartesian", "joint_deg")):
                 raise ReorientPlanningError("INVALID_ACTION", "고정 자세 설정이 없습니다.")
             pose, j6 = self._fixed_pose(action)
@@ -178,6 +179,11 @@ class MockRobot(Node):
 
         guard = self._guard
         target = self._checked_pose(target)
+        if action == "reorient" and grasp_plan.reorient_mode == "camera_orbit_scan":
+            points = plan_camera_orbit_scan(target, guard, **camera_orbit_options(self._reorient))
+            for point in points:
+                point.j6_deg = self._j6
+            return points
         source_z = target[2]
         if self._apply_depth and grasp_plan is not None:
             target[2] = max(
@@ -288,9 +294,11 @@ class MockRobot(Node):
                     return plan_in_place_yaw_90(target, approach_j6, guard)
                 waypoints = plan_long_axis_roll_90(
                     target, guard,
-                    roll_deg=float(self._reorient.get("long_axis_roll_deg", 90.0)),
-                    lift_delta_mm=float(self._reorient.get("long_axis_lift_delta_mm", 110.0)),
-                    release_z_offset_mm=float(self._reorient.get("long_axis_release_z_offset_mm", 25.0)),
+                    roll_deg=float(self._reorient.get("long_axis_roll_deg", 75.0)),
+                    pre_tilt_deg=float(self._reorient.get("long_axis_pre_tilt_deg", 40.0)),
+                    lift_delta_mm=float(self._reorient.get("long_axis_lift_delta_mm", 60.0)),
+                    release_z_offset_mm=float(self._reorient.get("long_axis_release_z_offset_mm", 10.0)),
+                    retract_mm=float(self._reorient.get("long_axis_retract_mm", 55.0)),
                 )
                 for waypoint in waypoints:
                     waypoint.j6_deg = approach_j6
@@ -375,7 +383,7 @@ class MockRobot(Node):
                 else:
                     error_code, stopped_for_safety = self._interruption(goal_handle)
                 action = request.action_type
-                if not error_code and action not in TRANSFER_ACTIONS | {"reorient", "scan_pose", "scan_front_pose", "home"}:
+                if not error_code and action not in TRANSFER_ACTIONS | {"reorient", "scan_pose", "scan_front_pose", "scan_inbound_pose", "home"}:
                     error_code = "INVALID_ACTION"
                 if not error_code:
                     if action in TRANSFER_ACTIONS or action == "reorient":
@@ -385,7 +393,7 @@ class MockRobot(Node):
                     if action == "reorient" and grasp_plan.reorient_mode not in {
                         "edge_pivot_flip", "gentle_flip", "two_stage_flip", "in_place_yaw_180",
                         "flip_180_in_place", "back_tilt_vertical_flip",
-                        "in_place_yaw_90", "long_axis_roll_90",
+                        "in_place_yaw_90", "long_axis_roll_90", "camera_orbit_scan",
                     }:
                         error_code = "INVALID_ACTION"
                         waypoints = []

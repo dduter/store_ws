@@ -12,9 +12,19 @@ motion:
   apply_grasp_depth_offset: true
 
 reorient:
-  long_axis_roll_deg: 90.0
-  long_axis_lift_delta_mm: 110.0
-  long_axis_release_z_offset_mm: 25.0
+  camera_orbit_radius_mm: 310.0
+  camera_orbit_z_mm: 270.0
+  camera_orbit_aim_z_mm: 95.0
+  camera_orbit_start_deg: 45.0
+  camera_orbit_end_deg: 90.0
+  camera_orbit_steps: 3
+  camera_orbit_approach_z_mm: 210.0
+  camera_orbit_pause_sec: 0.8
+  long_axis_roll_deg: 75.0
+  long_axis_pre_tilt_deg: 40.0
+  long_axis_lift_delta_mm: 60.0
+  long_axis_release_z_offset_mm: 10.0
+  long_axis_retract_mm: 55.0
   gentle_tilt_deg: 40.0
   flip_lift_delta_mm: 90.0
   release_clearance_mm: 55.0

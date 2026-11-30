@@ -69,19 +69,19 @@ categories:
     grasp_depth_offset_mm: 15.0
     reorient_mode: "none"
   drink_standing:
-    display_name: "토마토주스 (세워짐)"
-    reorient_mode: "in_place_yaw_90"
-    open_width_mm: 95.0
+    display_name: "토마토주스 (세워짐 · 측면 스캔)"
+    reorient_mode: "camera_orbit_scan"
+    open_width_mm: 80.0
     grasp_width_mm: 45.0
     grasp_force_n: 35.0
     grasp_depth_offset_mm: 45.0
   drink_lying:
-    display_name: "토마토주스 (누워짐)"
+    display_name: "토마토주스 (누워짐 · 뚜껑 파지)"
     reorient_mode: "long_axis_roll_90"
-    open_width_mm: 95.0
-    grasp_width_mm: 45.0
-    grasp_force_n: 35.0
-    grasp_depth_offset_mm: 30.0
+    open_width_mm: 50.0
+    grasp_width_mm: 0.0
+    grasp_force_n: 40.0
+    grasp_depth_offset_mm: 15.0
   # 뒷면 품목 미상 시 여러 품목을 RG2 최소 힘(3.0 N)으로 안전 파지합니다.
   product_back:
     display_name: "뒷면 미상 안전 폴백"
@@ -175,8 +175,8 @@ products:
     height_mm: 208.0
     sweetness_rank: 2
     requires_remote_auth: false
-    reorient_mode: "in_place_yaw_90"
-    open_width_mm: 95.0
+    reorient_mode: "camera_orbit_scan"
+    open_width_mm: 80.0
     grasp_width_mm: 45.0
     grasp_force_n: 35.0
     grasp_depth_offset_mm: 45.0

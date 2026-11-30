@@ -4,18 +4,24 @@ robot:
   tool_name: Tool_Weight
   tcp_name: GripperDA_v1
 safety:
-  # 나무 데스크 바닥 실측(~-23.8mm) 대비 안전 여유 약 5.8mm (2차 실물 파지 테스트 반영: -16.5 -> -18.0)
   z_min_mm: -18.0
-  # 입고상자 파지 및 구매상품 쇼핑백 투하 전용 최소 높이 (나무 데스크 및 폐기통은 기본 -18.0mm 유지)
   z_min_zones:
-    - name: "inbound_box_pick"
-      x_range: [30.0, 430.0]
-      y_range: [-640.0, -335.0]
-      z_min_mm: -135.0
-    - name: "checkout_bag_drop"
-      x_range: [-160.0, 20.0]
-      y_range: [-620.0, -335.0]
-      z_min_mm: -55.0
+  - name: inbound_box_pick
+    x_range:
+    - 30.0
+    - 430.0
+    y_range:
+    - -640.0
+    - -335.0
+    z_min_mm: -135.0
+  - name: checkout_bag_drop
+    x_range:
+    - -160.0
+    - 20.0
+    y_range:
+    - -620.0
+    - -335.0
+    z_min_mm: -55.0
   safe_transit_z_mm: 125.0
   approach_offset_z_mm: 80.0
   j6_min_deg: -150.0
@@ -28,10 +34,21 @@ safety:
     z_max: 400.0
   max_radial_reach_mm: 760.0
 poses:
-  # 진열대 확보 후 teach_zones 8번으로 정면 촬영 자세 실측 교체 필요 (실측 전 실기 이동 차단)
   scan_front_pose_calibrated: false
-  scan_front_pose_joint_deg: [0.0, -10.0, 100.0, 0.0, 0.0, 0.0]
-  scan_front_pose_cartesian: [350.0, 0.0, 220.0, 0.0, 90.0, 0.0]
+  scan_front_pose_joint_deg:
+  - 0.0
+  - -10.0
+  - 100.0
+  - 0.0
+  - 0.0
+  - 0.0
+  scan_front_pose_cartesian:
+  - 350.0
+  - 0.0
+  - 220.0
+  - 0.0
+  - 90.0
+  - 0.0
   home_joint_deg:
   - 0.00029605263262055814
   - 0.005118857603520155
@@ -61,6 +78,20 @@ poses:
   - -177.7274627685547
   - 57.50727462768555
   reorient_lift_z_mm: 220.0
+  scan_inbound_pose_joint_deg:
+  - -36.984275817871094
+  - -7.4703826904296875
+  - 103.94083404541016
+  - -19.494476318359375
+  - 74.16445922851562
+  - 145.73158264160156
+  scan_inbound_pose_cartesian:
+  - 229.1719512939453
+  - -313.58740234375
+  - 162.23883056640625
+  - 80.47734832763672
+  - -158.79678344726562
+  - -100.25594329833984
 zones:
   display_area:
     x_range:
@@ -69,7 +100,6 @@ zones:
     y_range:
     - -200.0
     - 200.0
-  # LLM 파트 싱크 확정: 3단 진열대 각 3슬롯 (총 9슬롯, [x, y, z, rz] mm+deg — 현장 실측 후 좌표 교체)
   display_tiers:
     tier_1:
     - - 300.0
@@ -110,13 +140,11 @@ zones:
       - 150.0
       - 240.0
       - 0.0
-  # 실측 뒤집기 구역 (scan_pose 화각 내 나무 데스크 중앙 흰 테이프 기준)
   flip_zone:
   - 275.1
   - 0.1
   - 15.0
   - 0.0
-  # 실측 입고상자 (415x300x130 mm, 왼쪽 10cm 이동 확정, 안쪽 바닥 Z=-90.6 mm 닫힘 기준)
   inbound_box:
     x_range:
     - 36.1
@@ -124,10 +152,8 @@ zones:
     y_range:
     - -631.4
     - -341.3
-    floor_z_mm: -90.6
-  # 실측 참고 (위 작업대 진열대 배치 완료 후 LLM 파트와 최종 키 이름 합의 예정):
-  # - 구매상품(쇼핑백, 200x290x225 mm, 담기 전용): x_range=[-155.0, 15.4], y_range=[-616.0, -338.9], drop_center=[-69.8, -477.4, -40.0, 0.0]
-  # - 폐기통(180x225x130 mm, 버리기 전용): x_range=[459.1, 609.6], y_range=[-539.5, -347.2], drop_safe=[520.0, -430.0, -10.0, 0.0]
+    # 로봇 장착면과 같은 작업대 윗면에서 상자 바닥까지 수직 실측(약 115 mm).
+    floor_z_mm: -115.0
   buffer_slots:
   - - 300.0
     - -280.0

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from math import cos, hypot, isfinite, radians, sin
+from math import atan2, cos, degrees, hypot, isfinite, radians, sin
 from typing import Optional
 
 from .safety_guard import SafetyGuard
@@ -20,6 +20,88 @@ class ReorientPlanningError(ValueError):
     def __init__(self, error_code, message):
         super().__init__(message)
         self.error_code = error_code
+
+
+def camera_orbit_options(config):
+    """실행기와 모의 로봇이 같은 궤도 설정을 사용합니다."""
+    keys = {
+        "orbit_radius_mm": "radius_mm",
+        "orbit_z_mm": "z_mm",
+        "aim_z_mm": "aim_z_mm",
+        "start_angle_deg": "start_deg",
+        "end_angle_deg": "end_deg",
+        "num_steps": "steps",
+        "approach_z_mm": "approach_z_mm",
+    }
+    return {arg: config[key] for arg, suffix in keys.items()
+            if (key := f"camera_orbit_{suffix}") in config}
+
+
+def plan_camera_orbit_scan(
+    target_pose, safety_guard: SafetyGuard, *, orbit_radius_mm=310.0,
+    orbit_z_mm=270.0, aim_z_mm=95.0, start_angle_deg=45.0,
+    end_angle_deg=90.0, num_steps=3, approach_z_mm=210.0,
+    cam_offset_xyz_mm=(32.75, 78.03, -216.29),
+):
+    """세워진 병의 라벨을 향하는 비접촉 카메라 궤도를 계산합니다."""
+    check = safety_guard.validate_pose(target_pose)
+    if not check.ok:
+        raise ReorientPlanningError(check.error_code, check.message)
+    x, y, _, _ = check.clamped_pose
+    try:
+        ox, oy, oz = map(float, cam_offset_xyz_mm)
+        radius, height, aim, start, end, approach = map(float, (
+            orbit_radius_mm, orbit_z_mm, aim_z_mm,
+            start_angle_deg, end_angle_deg, approach_z_mm,
+        ))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ReorientPlanningError("INVALID_POSE", "카메라 궤도 설정에 숫자가 필요합니다.") from exc
+    if (not all(map(isfinite, (ox, oy, oz, radius, height, aim, start, end, approach)))
+            or radius < 180.0 or not 0.0 < start <= end <= 135.0
+            or not isinstance(num_steps, int) or isinstance(num_steps, bool) or num_steps < 2
+            or height <= aim or approach < 50.0):
+        raise ReorientPlanningError("INVALID_POSE", "카메라 궤도 설정이 허용 범위를 벗어났습니다.")
+
+    def waypoint(stage, xyz, orientation):
+        check = safety_guard.validate_pose([*xyz, orientation[2]])
+        if not check.ok:
+            raise ReorientPlanningError(check.error_code, check.message)
+        if xyz[2] < 50.0 or hypot(xyz[0] - x, xyz[1] - y) < 120.0:
+            raise ReorientPlanningError("OUT_OF_REACH", "카메라 궤도의 TCP 여유가 부족합니다.")
+        return MotionWaypoint(stage, check.clamped_pose, 0.0, orientation, action="move_joint_6d")
+
+    def orbit(side):
+        distance = hypot(radius, height - aim)
+        horizontal, down = radius / distance, (height - aim) / distance
+        points = []
+        for index in range(num_steps):
+            angle = start + (end - start) * (index / (num_steps - 1))
+            phi = radians(side * (180.0 - angle))
+            hx, hy = -cos(phi), -sin(phi)
+            # 카메라 +Y는 tool -Y입니다. tool +Y를 위로 향하게 합니다.
+            tx = (-hy, hx, 0.0)
+            ty = (hx * down, hy * down, horizontal)
+            tz = (hx * horizontal, hy * horizontal, -down)
+            camera = (x - radius * hx, y - radius * hy, height)
+            tcp = [p - (ox * a + oy * b + oz * c)
+                   for p, a, b, c in zip(camera, tx, ty, tz)]
+            # toolZ 방향에서 ZYZ의 처음 두 각을 얻습니다. toolX가 수평이므로 마지막 각은 90도입니다.
+            orientation = [degrees(atan2(hy, hx)), degrees(atan2(horizontal, -down)), 90.0]
+            points.append(waypoint(f"orbit_{angle:g}", tcp, orientation))
+        first = points[0]
+        approach_z = min(safety_guard.bounds["z_max"], max(approach, first.pose[2] + 120.0))
+        if approach_z < approach or approach_z <= first.pose[2]:
+            raise ReorientPlanningError("OUT_OF_REACH", "카메라 접근 높이의 여유가 부족합니다.")
+        return [waypoint("approach_orbit", [*first.pose[:2], approach_z], first.orientation_zyz), *points]
+
+    side = 1.0 if y >= -100.0 else -1.0
+    try:
+        return orbit(side)
+    except ReorientPlanningError as preferred_error:
+        try:
+            return orbit(-side)
+        except ReorientPlanningError:
+            raise preferred_error from None
 
 
 def plan_reorient(target_pose, current_j6_deg: float, safety_guard: SafetyGuard):
@@ -73,56 +155,107 @@ def plan_in_place_yaw(target_pose, current_j6_deg: float, safety_guard: SafetyGu
     return waypoints
 
 
-def plan_long_axis_roll_90(target_pose, safety_guard: SafetyGuard, lift_delta_mm=110.0,
-                           release_z_offset_mm=25.0, roll_deg=90.0):
+def _wrap180(angle: float) -> float:
+    wrapped = (angle + 180.0) % 360.0 - 180.0
+    return 180.0 if abs(wrapped + 180.0) < 1e-9 else wrapped
+
+
+def _xz_tilt_zyz(rz_deg: float, alpha_deg: float) -> list[float]:
+    """R_y(180°) @ R_z(rz) @ R_y(-alpha) 의 동등한 ZYZ 표현.
+
+    rz=0일 때 toolY=[0, 1, 0](병 길이축), toolZ=[+sin(alpha), 0, -cos(alpha)]로
+    X-Z 평면에서 J5 각도를 조향해 뚜껑을 잡은 병을 길이축 중심으로 회전시킵니다.
+    """
+    if abs(alpha_deg) < 1e-9:
+        return [0.0, 180.0, rz_deg]
+    if alpha_deg > 0.0:
+        return [_wrap180(-rz_deg), 180.0 - alpha_deg, 0.0]
+    return [_wrap180(180.0 - rz_deg), 180.0 + alpha_deg, 180.0]
+
+
+def plan_long_axis_roll_90(target_pose, safety_guard: SafetyGuard, lift_delta_mm=60.0,
+                           release_z_offset_mm=10.0, roll_deg=75.0, pre_tilt_deg=40.0,
+                           retract_mm=55.0):
     guard = safety_guard
     check = guard.validate_pose(target_pose)
     if not check.ok:
         raise ReorientPlanningError(check.error_code, check.message)
     x, y, target_z, rz = check.clamped_pose
     try:
-        lift_delta_mm, release_z_offset_mm, roll_deg = map(
-            float, (lift_delta_mm, release_z_offset_mm, roll_deg),
+        lift_delta_mm, release_z_offset_mm, roll_deg, pre_tilt_deg, retract_mm = map(
+            float, (lift_delta_mm, release_z_offset_mm, roll_deg, pre_tilt_deg, retract_mm),
         )
     except (TypeError, ValueError, OverflowError) as exc:
         raise ReorientPlanningError("INVALID_POSE", "회전 각도와 높이 오프셋은 숫자여야 합니다.") from exc
-    if (not all(map(isfinite, (lift_delta_mm, release_z_offset_mm, roll_deg))) or not 0.0 < roll_deg <= 100.0
-            or lift_delta_mm <= 0.0 or release_z_offset_mm < 0.0 or abs(rz) > 90.0):
+    if (not all(map(isfinite, (lift_delta_mm, release_z_offset_mm, roll_deg, pre_tilt_deg, retract_mm)))
+            or not 0.0 < roll_deg <= 100.0 or not 0.0 <= pre_tilt_deg < roll_deg
+            or lift_delta_mm <= 0.0 or release_z_offset_mm < 0.0
+            or retract_mm < 0.0 or abs(rz) > 90.0):
         raise ReorientPlanningError("INVALID_POSE", "길이축 회전에 필요한 각도와 높이 오프셋이 잘못되었습니다.")
 
     z_min = guard.z_min_at(x, y)
     z_grasp = max(z_min, target_z)
     transit_z = guard.safe_transit_z(z_grasp)
-    lift_z = max(z_grasp + lift_delta_mm, guard.safe_transit_z_mm)
+    lift_z = z_grasp + lift_delta_mm
     z_release = max(z_min + release_z_offset_mm, z_grasp + release_z_offset_mm)
     if max(lift_z, transit_z) > guard.bounds["z_max"] or lift_z <= z_release:
         raise ReorientPlanningError("OUT_OF_REACH", "길이축 회전에 필요한 상승 여유를 확보할 수 없습니다.")
 
-    top_down = [0.0, 180.0, rz]
-    side = 1.0 if y >= 0.0 else -1.0
-    # R_y(180°) @ R_z(rz) @ R_y(side * roll_deg)의 동등한 ZYZ 표현입니다.
-    rolled = [180.0 - rz, 180.0 - roll_deg, 180.0] if side > 0.0 else [
-        -rz, 180.0 - roll_deg, 0.0,
-    ]
+    # 세로(rz=0°)로 놓인 병을 먼저 +X 방향 크게(-pre_tilt_deg, 예: -50°) 기울여 잡은 뒤,
+    # 들어 올린 직후부터 J1 조향으로 가로(end_rz=rz±90°)로 돌리며 반대쪽 작게(+20°) 놓아 굴려 뒤집습니다.
+    start_alpha = -pre_tilt_deg
+    end_alpha = start_alpha + roll_deg
+    if max(abs(start_alpha), abs(end_alpha)) > 70.0:
+        raise ReorientPlanningError(
+            "INVALID_POSE", "길이축 회전 시작·종료 기울기는 수직 기준 ±70도 이내여야 합니다.",
+        )
+    mid_alpha = (start_alpha + end_alpha) / 2.0
 
-    def waypoint(stage, z, orientation, action="move_linear", *, check_grip=False):
-        pose = [x, y, z, orientation[2]]
+    start_rz = rz
+    end_rz = rz - 90.0 if rz >= 0.0 else rz + 90.0
+    mid_rz = (start_rz + end_rz) / 2.0
+
+    top_down_start = [0.0, 180.0, start_rz]
+    top_down_end = [0.0, 180.0, end_rz]
+    start_zyz = _xz_tilt_zyz(start_rz, start_alpha)
+    mid_zyz = _xz_tilt_zyz(mid_rz, mid_alpha)
+    end_zyz = _xz_tilt_zyz(end_rz, end_alpha)
+
+    # 해제 후 -toolZ 방향(대각선 상방)으로 부드럽게 빼내어 병과 간섭을 방지합니다.
+    end_rz_rad = radians(end_rz)
+    ux_end, uy_end = cos(end_rz_rad), -sin(end_rz_rad)
+    end_rad = radians(end_alpha)
+    cos_end = cos(end_rad)
+    max_retract = (transit_z - z_release) / cos_end if cos_end > 1e-6 else retract_mm
+    eff_retract = min(retract_mm, max(0.0, max_retract))
+    x_ret = x - eff_retract * sin(end_rad) * ux_end
+    y_ret = y - eff_retract * sin(end_rad) * uy_end
+    z_ret = z_release + eff_retract * cos_end
+    if not guard.validate_pose([x_ret, y_ret, z_ret, end_zyz[2]]).ok:
+        x_ret, y_ret, z_ret = x, y, max(lift_z, z_release)
+
+    def waypoint(stage, px, py, z, orientation, action="move_linear", *, check_grip=False):
+        pose = [px, py, z, orientation[2]]
         check = guard.validate_pose(pose)
         if not check.ok:
             raise ReorientPlanningError(check.error_code, check.message)
-        return MotionWaypoint(stage, pose, rz, orientation, action, check_grip)
+        return MotionWaypoint(stage, pose, start_rz, orientation.copy(), action, check_grip)
 
-    return [
-        waypoint("approach", transit_z, top_down),
-        waypoint("descend", z_grasp, top_down),
-        waypoint("grasp", z_grasp, top_down, "grasp", check_grip=True),
-        waypoint("lift", lift_z, top_down),
-        waypoint("roll_90", lift_z, rolled, "move_joint_6d"),
-        waypoint("place_rolled", z_release, rolled, "move_joint_6d"),
-        waypoint("release", z_release, rolled, "release"),
-        waypoint("lift_after_roll", lift_z, rolled, "move_joint_6d"),
-        waypoint("retreat", transit_z, top_down, "move_joint_6d"),
-    ]
+    waypoints = [waypoint("approach", x, y, transit_z, top_down_start)]
+    if abs(start_alpha) > 1e-9:
+        waypoints.append(waypoint("tilt_approach", x, y, transit_z, start_zyz, "move_joint_6d"))
+    waypoints.extend([
+        waypoint("descend", x, y, z_grasp, start_zyz),
+        waypoint("grasp", x, y, z_grasp, start_zyz, "grasp", check_grip=True),
+        waypoint("lift", x, y, lift_z, start_zyz),
+        waypoint("roll_mid", x, y, lift_z, mid_zyz, "move_joint_6d"),
+        waypoint("roll_90", x, y, lift_z, end_zyz, "move_joint_6d"),
+        waypoint("place_rolled", x, y, z_release, end_zyz),
+        waypoint("release", x, y, z_release, end_zyz, "release"),
+        waypoint("retract_off_cap", x_ret, y_ret, z_ret, end_zyz),
+        waypoint("retreat", x, y, transit_z, top_down_end, "move_joint_6d"),
+    ])
+    return waypoints
 
 
 def plan_two_stage_flip(target_pose, safety_guard: SafetyGuard, flip_lift_delta_mm=90.0,

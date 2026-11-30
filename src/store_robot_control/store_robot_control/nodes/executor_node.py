@@ -16,6 +16,7 @@ from ..core.blackbox_log import BlackboxLogger
 from ..core.grasp_planner import GraspPlanner
 from ..core.reorient_motion import (
     ReorientPlanningError, plan_back_tilt_vertical_flip, plan_edge_pivot_flip,
+    camera_orbit_options, plan_camera_orbit_scan,
     plan_gentle_flip, plan_in_place_yaw_90, plan_long_axis_roll_90,
     plan_reorient, plan_two_stage_flip,
 )
@@ -62,10 +63,16 @@ class ExecutorNode(Node):
         self._slow_velocity = float(motion.get("slow_velocity", 30.0))
         self._slow_acceleration = float(motion.get("slow_acceleration", 30.0))
         reorient = settings.get("reorient", {})
+        self._camera_orbit = camera_orbit_options(reorient)
+        self._camera_orbit_pause_sec = float(reorient.get("camera_orbit_pause_sec", 0.8))
+        if not isfinite(self._camera_orbit_pause_sec) or self._camera_orbit_pause_sec < 0.0:
+            raise ValueError("카메라 스캔 정지 시간은 유한한 음이 아닌 값이어야 합니다.")
         self._long_axis_roll = {
-            "roll_deg": float(reorient.get("long_axis_roll_deg", 90.0)),
-            "lift_delta_mm": float(reorient.get("long_axis_lift_delta_mm", 110.0)),
-            "release_z_offset_mm": float(reorient.get("long_axis_release_z_offset_mm", 25.0)),
+            "roll_deg": float(reorient.get("long_axis_roll_deg", 75.0)),
+            "pre_tilt_deg": float(reorient.get("long_axis_pre_tilt_deg", 40.0)),
+            "lift_delta_mm": float(reorient.get("long_axis_lift_delta_mm", 60.0)),
+            "release_z_offset_mm": float(reorient.get("long_axis_release_z_offset_mm", 10.0)),
+            "retract_mm": float(reorient.get("long_axis_retract_mm", 55.0)),
         }
         self._gentle_tilt_deg = float(reorient.get("gentle_tilt_deg", 40.0))
         self._flip_lift_delta_mm = float(reorient.get("flip_lift_delta_mm", 90.0))
@@ -317,10 +324,16 @@ class ExecutorNode(Node):
         return check.clamped_pose
 
     def _predict_j6_after_linear(self, target_rz):
-        current_j6 = self._robot.get_current_joints()[5]
+        joints = self._robot.get_current_joints()
+        current_j6 = joints[5]
         _, _, _, cur_rx, cur_ry, cur_rz = self._robot.get_current_pose_6d()
+        if abs(abs(cur_ry) - 180.0) > 5.0:
+            # 기울어진 스캔 자세(예: scan_inbound_pose)에서 수직 하향 자세로 접근할 때는
+            # 상공 관절 이동(movej)으로 수평 정렬 및 J6 언와인딩을 수행합니다.
+            predicted_j6 = (joints[0] + target_rz + 180.0) % 360.0 - 180.0
+            return current_j6, predicted_j6
         # ZYZ 오일러에서 |ry|≈180°일 때 실제 Z축 회전은 (rz - rx)로 결정됩니다.
-        current_eff_rz = (cur_rz - cur_rx) if abs(abs(cur_ry) - 180.0) < 5.0 else cur_rz
+        current_eff_rz = cur_rz - cur_rx
         delta_rz = (target_rz - current_eff_rz + 180.0) % 360.0 - 180.0
         return current_j6, current_j6 + delta_rz
 
@@ -351,6 +364,37 @@ class ExecutorNode(Node):
     def _approach(self, handle, pose):
         self._raise_for_approach(handle, pose)
         self._check_interruption(handle)
+        current = self._robot.get_current_pose_6d()
+        pose_6d = [*pose[:3], 0.0, 180.0, pose[3]]
+        if not self._dry_run:
+            cur_j6, pred_j6 = self._robot.predict_linear_j6(pose_6d)
+            needs_joint_unwind = abs(abs(current[4]) - 180.0) > 5.0 or abs(pred_j6 - cur_j6) > 180.0
+        else:
+            cur_j6, pred_j6 = self._predict_j6_after_linear(pose[3])
+            needs_joint_unwind = abs(abs(current[4]) - 180.0) > 5.0
+        if needs_joint_unwind:
+            if not (self._guard.check_j6_limit(cur_j6) and self._guard.check_j6_limit(pred_j6)):
+                raise TaskFailure("J6_LIMIT_VIOLATION", True)
+            ref = list(self._robot.get_current_joints())
+            if self._dry_run:
+                joints = ref.copy()
+                joints[5] = pred_j6
+            else:
+                joints = self._robot.solve_continuous_ik(
+                    pose_6d, ref,
+                    max_joint_deltas=(160.0, 120.0, 120.0, 120.0, 140.0, 300.0),
+                    max_j3_abs=134.0,
+                    j6_limits=(self._guard.j6_min_deg, self._guard.j6_max_deg),
+                    max_j2_abs=92.0,
+                    preserve_wrist_direction=True,
+                )
+                if joints is None:
+                    raise ReorientPlanningError("OUT_OF_REACH", "상공 접근 자세의 연속 관절 해가 없습니다.")
+                self._check_joint_path_fkin(ref, joints)
+            self._move_joint(joints, pose_6d)
+            if not self._dry_run:
+                self._robot.verify_cartesian_arrival(pose_6d)
+            return
         self._move_linear(pose)
 
     def _move_joint(self, joints, simulated_pose=None):
@@ -392,23 +436,46 @@ class ExecutorNode(Node):
 
         joint_targets = None
 
-        def plan_joint_moves():
+        def plan_joint_moves(start_index):
             reference = self._robot.get_current_joints()
+            prev_pose = (
+                [*waypoints[start_index - 1].pose[:3], *waypoints[start_index - 1].orientation_zyz]
+                if start_index > 0 else None
+            )
             targets = []
-            for waypoint in waypoints:
-                if waypoint.action != "move_joint_6d":
+            for waypoint in waypoints[start_index:]:
+                if waypoint.action not in {"move_joint_6d", "move_linear"}:
                     continue
                 pose = [*waypoint.pose[:3], *waypoint.orientation_zyz]
                 self._check_interruption(handle)
+                if waypoint.action == "move_linear" and prev_pose is not None:
+                    mid_pose = [
+                        (start + end) / 2.0 for start, end in zip(prev_pose[:3], pose[:3])
+                    ] + pose[3:]
+                    mid_joints = self._robot.solve_continuous_ik(
+                        mid_pose, reference,
+                        j6_limits=(self._guard.j6_min_deg, self._guard.j6_max_deg),
+                        max_joint_deltas=(65.0, 90.0, 95.0, 110.0, 185.0, 185.0),
+                        max_j3_abs=134.0,
+                    )
+                    if mid_joints is None:
+                        raise ReorientPlanningError(
+                            "OUT_OF_REACH", "길이축 회전 직선 구간의 중간 연속 관절 해가 없습니다.",
+                        )
+                    self._check_joint_path_fkin(reference, mid_joints)
+                    reference = mid_joints
                 joints = self._robot.solve_continuous_ik(
                     pose, reference, j6_limits=(self._guard.j6_min_deg, self._guard.j6_max_deg),
-                    max_joint_deltas=(35.0, 90.0, 95.0, 110.0, 185.0, 110.0),
+                    max_joint_deltas=(65.0, 90.0, 95.0, 110.0, 185.0, 185.0),
+                    max_j3_abs=134.0,
                 )
                 if joints is None:
                     raise ReorientPlanningError("OUT_OF_REACH", "길이축 회전의 연속 관절 해가 없습니다.")
                 self._check_joint_path_fkin(reference, joints)
-                targets.append(joints)
+                if waypoint.action == "move_joint_6d":
+                    targets.append(joints)
                 reference = joints
+                prev_pose = pose
             return iter(targets)
 
         def move_oriented_joint(joints, pose):
@@ -432,10 +499,12 @@ class ExecutorNode(Node):
                 pose = [*waypoint.pose[:3], *waypoint.orientation_zyz]
                 if waypoint.action == "move_joint_6d":
                     if joint_targets is None:
-                        # 들어 올린 자세에서 배치와 복귀 경로까지 먼저 확인합니다.
-                        joint_targets = plan_joint_moves()
+                        # 접근 상공에서 파지·회전·배치·복귀 경로까지 먼저 확인합니다.
+                        joint_targets = plan_joint_moves(index - 2)
                     self._step(handle, waypoint.stage, index, total, move_oriented_joint,
                                next(joint_targets), pose)
+                    if waypoint.stage == "tilt_approach":
+                        retreat_pose = pose
                     continue
                 command = approach if waypoint.stage == "approach" else move
                 self._step(handle, waypoint.stage, index, total, command, pose)
@@ -593,7 +662,8 @@ class ExecutorNode(Node):
         self._step(handle, restore.stage, 10, total, self._robot.move_joint, restored_joints, *speeds)
         self._step(handle, retreat.stage, 11, total, self._move_linear, retreat.pose)
 
-    def _check_joint_path_fkin(self, start_joints, end_joints, fractions=(0.25, 0.5, 0.75, 1.0)):
+    def _check_joint_path_fkin(self, start_joints, end_joints, fractions=(0.25, 0.5, 0.75, 1.0),
+                               *, check_clearance=None):
         for fraction in fractions:
             joints = [
                 start + fraction * (end - start) for start, end in zip(start_joints, end_joints)
@@ -601,6 +671,8 @@ class ExecutorNode(Node):
             predicted = self._robot.predict_forward_pose(joints)
             if predicted is not None:
                 self._checked_pose([*predicted[:3], predicted[5]])
+                if check_clearance is not None:
+                    check_clearance(predicted)
             elif not self._dry_run:
                 raise ReorientPlanningError("OUT_OF_REACH", "관절 이동 경로의 정기구학을 확인할 수 없습니다.")
 
@@ -778,13 +850,100 @@ class ExecutorNode(Node):
         self._step(handle, reverse.stage, 9, total, move_joint, j_mid, mid_6d)
         self._step(handle, retreat.stage, 10, total, move_joint, j_retreat, retreat_6d)
 
+    def _execute_camera_orbit_scan(self, handle, target):
+        points = plan_camera_orbit_scan(target, self._guard, **self._camera_orbit)
+        robot = self._robot
+        reference = list(robot.get_current_joints())
+        j6_limits = (self._guard.j6_min_deg, self._guard.j6_max_deg)
+        # 첫 접근에서만 큰 J6 변화량을 허용합니다. J6 절대 한계와 FK 경로 검사는 그대로 적용합니다.
+        init_deltas = (160.0, 120.0, 120.0, 120.0, 140.0, 300.0)
+        orbit_deltas = (65.0, 60.0, 65.0, 65.0, 65.0, 90.0)
+
+        def check_path(start, end, clearance_mm, stage):
+            def check_clearance(pose):
+                x, y, z = pose[:3]
+                if z <= 184.0 and hypot(x - target[0], y - target[1]) < clearance_mm:
+                    raise ReorientPlanningError("OUT_OF_REACH", "관절 경로가 세워진 병에 너무 가깝습니다.")
+
+            try:
+                self._check_joint_path_fkin(
+                    start, end, fractions=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0),
+                    check_clearance=check_clearance,
+                )
+            except ReorientPlanningError as exc:
+                raise ReorientPlanningError(exc.error_code, f"{stage} 경로 검사 실패 ({exc})") from exc
+
+        def solve(pose, reference, limits, stage, clearance_mm=120.0):
+            self._check_interruption(handle)
+            joints = robot.solve_continuous_ik(
+                pose, reference, max_joint_deltas=limits,
+                max_j3_abs=134.0, j6_limits=j6_limits,
+                max_j2_abs=92.0, preserve_wrist_direction=True,
+            )
+            if joints is None or abs(joints[1]) > 92.0:
+                raise ReorientPlanningError("OUT_OF_REACH", f"{stage}의 연속 관절 해가 없습니다.")
+            if not self._dry_run and joints[4] * reference[4] <= 0.0:
+                raise ReorientPlanningError("OUT_OF_REACH", f"{stage}에서 손목 방향이 바뀝니다.")
+            check_path(reference, joints, clearance_mm, stage)
+            return joints
+
+        # 관절 보간 중 TCP가 낮아지므로 낮은 시작점에서는 같은 XY에서 먼저 상승합니다.
+        current = robot.get_current_pose_6d()
+        lift_z = min(self._guard.bounds["z_max"], max(280.0, points[0].pose[2]))
+        lift = None
+        if current[2] < lift_z:
+            lift_pose = [*current[:2], lift_z, *current[3:]]
+            self._checked_pose([*lift_pose[:3], lift_pose[5]])
+            # 같은 XY 수직 상승은 병에서 멀어지는 방향이므로, 시작 위치보다 병 쪽으로
+            # 10mm 이상 다가가지 않는지만 확인합니다 (예: 직전 작업 후 플립존 바로 위 대기 자세).
+            start_dist = hypot(current[0] - target[0], current[1] - target[1])
+            lift_clearance = max(0.0, min(120.0, start_dist - 10.0))
+            reference = solve(lift_pose, reference, orbit_deltas, "lift_before_orbit",
+                              clearance_mm=lift_clearance)
+            lift = (reference, lift_pose, lift_clearance)
+
+        moves = []
+        for index, point in enumerate(points):
+            pose = [*point.pose[:3], *point.orientation_zyz]
+            joints = solve(pose, reference, orbit_deltas if index else init_deltas, point.stage)
+            moves.append((point.stage, joints, pose))
+            reference = joints
+
+        speeds = (min(self._velocity, self._slow_velocity),
+                  min(self._acceleration, self._slow_acceleration))
+        pause = self._camera_orbit_pause_sec
+        if self._dry_run:
+            pause = min(pause, self._step_delay)
+
+        def move_checked(stage, joints, pose, clearance_mm=120.0):
+            check_path(robot.get_current_joints(), joints, clearance_mm, stage)
+            self._check_interruption(handle)
+            robot.move_joint(joints, *speeds, simulated_pose=pose)
+            robot.verify_cartesian_arrival(pose)
+
+        def move(stage, joints, pose):
+            if stage == "approach_orbit" and lift is not None:
+                move_checked("lift_before_orbit", *lift)
+            move_checked(stage, joints, pose)
+            if stage.startswith("orbit_"):
+                deadline = monotonic() + pause
+                while (remaining := deadline - monotonic()) > 0.0:
+                    self._check_interruption(handle)
+                    sleep(min(remaining, 0.05))
+
+        for index, (stage, joints, pose) in enumerate(moves, 1):
+            self._step(handle, stage, index, len(moves), move, stage, joints, pose)
+
     def _execute_grasp_task(self, handle, action, goal, grasp):
         if action == "reorient" and grasp.reorient_mode not in {
             "edge_pivot_flip", "gentle_flip", "two_stage_flip", "in_place_yaw_180", "flip_180_in_place",
-            "back_tilt_vertical_flip", "in_place_yaw_90", "long_axis_roll_90",
+            "back_tilt_vertical_flip", "in_place_yaw_90", "long_axis_roll_90", "camera_orbit_scan",
         }:
             raise TaskFailure("INVALID_ACTION", False)
         target = self._checked_pose(goal["target_pose"])
+        if action == "reorient" and grasp.reorient_mode == "camera_orbit_scan":
+            self._execute_camera_orbit_scan(handle, target)
+            return
         source_z = target[2]
         if self._apply_depth:
             target[2] = max(
@@ -836,18 +995,47 @@ class ExecutorNode(Node):
             self._step(handle, "retreat", 8, total, self._move_linear, waypoints[7].pose)
             return
 
+        from_tilted_scan = abs(abs(self._robot.get_current_pose_6d()[4]) - 180.0) > 5.0
+
         def apply_pick_offset(pose, *, apply_depth=False):
             ox, oy, yaw_off = grasp.pick_offset_x_mm, grasp.pick_offset_y_mm, grasp.pick_yaw_offset_deg
-            if ox == 0.0 and oy == 0.0 and yaw_off == 0.0:
-                px, py, prz = pose[0], pose[1], pose[3]
-            else:
-                rz_rad = radians(pose[3])
-                px = pose[0] + ox * cos(rz_rad) + oy * sin(rz_rad)
-                py = pose[1] - ox * sin(rz_rad) + oy * cos(rz_rad)
-                prz = (pose[3] + yaw_off + 180.0) % 360.0 - 180.0
+            bx, by, bz, brz = pose[0], pose[1], source_z if apply_depth else pose[2], pose[3]
+            if apply_depth and self._apply_depth and by < -335.0 and (
+                from_tilted_scan or grasp.category == "pepero_almond"
+            ):
+                # 입고상자(Y < -335mm) 스캔(scan_inbound_pose: J6=+145.7°, ry=-158.8°) 시
+                # 3D 핸드아이 편차(-27.5, -27.0, -25.0mm)를 보정하고,
+                # 하향 ZYZ([0, 180, rz])에서 공구 Z축이 -Z(하방)를 향해 발생하는 rz 부호 반전을 바로잡습니다.
+                bx -= 27.5
+                by -= 27.0
+                bz -= 25.0
+                brz = -90.0 if abs(brz - 90.0) < 1e-6 else (-brz)
+
+            def compute_offset_xy_rz(yaw_deg):
+                if ox == 0.0 and oy == 0.0 and yaw_off == 0.0:
+                    return bx, by, yaw_deg
+                rz_rad = radians(yaw_deg)
+                return (
+                    bx + ox * cos(rz_rad) + oy * sin(rz_rad),
+                    by - ox * sin(rz_rad) + oy * cos(rz_rad),
+                    (yaw_deg + yaw_off + 180.0) % 360.0 - 180.0,
+                )
+
+            px, py, prz = compute_offset_xy_rz(brz)
+            # 포스틱 등 코너 오프셋 파지 시 바깥쪽 코너가 고공 이동 반경(610mm) 또는 상자 벽을 벗어나면
+            # 180° 반대쪽(로봇 몸체 쪽) 코너를 자동 선택합니다.
+            if apply_depth and (ox != 0.0 or oy != 0.0) and by < -335.0 and hypot(px, py) > 610.0:
+                alt_brz = (brz + 180.0) % 360.0 - 180.0
+                alt_px, alt_py, alt_prz = compute_offset_xy_rz(alt_brz)
+                if hypot(alt_px, alt_py) < hypot(px, py):
+                    px, py, prz = alt_px, alt_py, alt_prz
+
             pz = pose[2]
             if apply_depth and self._apply_depth:
-                pz = max(self._guard.z_min_at(px, py), source_z - grasp.grasp_depth_offset_mm)
+                pz = max(
+                    self._guard.z_min_at(px, py),
+                    bz - grasp.grasp_depth_offset_mm,
+                )
             return self._checked_pose([px, py, pz, prz])
 
         target = apply_pick_offset(target, apply_depth=True)
@@ -908,14 +1096,17 @@ class ExecutorNode(Node):
 
         j6_values = predict_transfer_j6(target, destination)
         if not all(self._guard.check_j6_limit(j6) for j6 in j6_values):
-            # 대칭 2핑거 그리퍼가 180° 반대 꼭짓점(|rz|>90°)으로 잡을 때 J6 한계 초과 시 ±180° 등가 각도를 시도합니다.
-            if grasp.pick_yaw_offset_deg != 0.0 and abs(target[3]) > 90.0:
+            # 대칭 2핑거 그리퍼가 180° 반대 꼭짓점(|rz|>90°) 또는 입고상자(Y<-335mm) 편향 위치에서
+            # J6 한계를 넘을 때 ±180° 등가 파지 각도를 시도합니다.
+            if (grasp.pick_yaw_offset_deg != 0.0 and abs(target[3]) > 90.0) or target[1] < -335.0:
                 for shift in (-180.0, 180.0):
                     alt_t = [*target[:3], wrap_rz(target[3] + shift)]
-                    alt_d = [*destination[:3], wrap_rz(destination[3] + shift)]
-                    alt_j6 = predict_transfer_j6(alt_t, alt_d)
-                    if all(self._guard.check_j6_limit(j6) for j6 in alt_j6):
-                        target, destination, j6_values = alt_t, alt_d, alt_j6
+                    for alt_d in (destination, [*destination[:3], wrap_rz(destination[3] + shift)]):
+                        alt_j6 = predict_transfer_j6(alt_t, alt_d)
+                        if all(self._guard.check_j6_limit(j6) for j6 in alt_j6):
+                            target, destination, j6_values = alt_t, alt_d, alt_j6
+                            break
+                    if all(self._guard.check_j6_limit(j6) for j6 in j6_values):
                         break
         if not all(self._guard.check_j6_limit(j6) for j6 in j6_values):
             raise TaskFailure("J6_LIMIT_VIOLATION", True)
@@ -1002,7 +1193,7 @@ class ExecutorNode(Node):
             if not owns_robot:
                 raise TaskFailure("BUSY", False)
             self._check_interruption(handle)
-            if action in {"home", "scan_pose", "scan_front_pose"}:
+            if action in {"home", "scan_pose", "scan_front_pose", "scan_inbound_pose"}:
                 if (action == "scan_front_pose" and not self._dry_run
                         and not self._guard.poses.get("scan_front_pose_calibrated", False)):
                     self.get_logger().warning(
@@ -1028,6 +1219,7 @@ class ExecutorNode(Node):
             code, stopped = exc.code, exc.stopped_for_safety
         except ReorientPlanningError as exc:
             code, stopped = exc.error_code, True
+            self.get_logger().warning(f"로봇 작업 계획 거부 ({code}): {exc}")
         except Exception as exc:
             try:
                 self._check_interruption(handle)
