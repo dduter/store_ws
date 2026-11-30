@@ -320,6 +320,15 @@ class ActionDomain:
             occupied_slots=frozenset(occupied),
         )
 
+    @staticmethod
+    def is_standing_drink(prod: ProductState) -> bool:
+        """세워진 음료(drink_standing)는 진열 위치에서 제자리 yaw 90° 보정만 하므로 Flip Zone/버퍼 하강 없이 처리한다."""
+        return prod.robot_product_key == "drink_standing"
+
+    def reorient_limit(self, prod: ProductState) -> int:
+        """상품별 reorient 허용 횟수. 세워진 주스의 제자리 yaw 보정은 1회 추가 허용해 즉시 폐기 규칙에서 제외한다."""
+        return self.max_reorient + 1 if self.is_standing_drink(prod) else self.max_reorient
+
     def check_precondition(self, state: WorldState, action: SymbolicAction) -> tuple[bool, str]:
         """주어진 WorldState에서 SymbolicAction 실행 가능 여부(Precondition)를 검사한다."""
         prod = state.get_product(action.track_id)
@@ -343,7 +352,7 @@ class ActionDomain:
                 else:
                     can_dispose = (
                         prod.status in DISPOSAL_STATUSES
-                        or (prod.is_backside and prod.reorient_count >= self.max_reorient)
+                        or (prod.is_backside and prod.reorient_count >= self.reorient_limit(prod))
                     )
                     if not can_dispose:
                         return False, f"상품 '{prod.track_id}'은(는) 폐기 대상 상태가 아닙니다."
@@ -363,8 +372,9 @@ class ActionDomain:
             if dest in self.tier_slot_poses:
                 if dest in state.occupied_slots:
                     return False, f"진열 슬롯 '{dest}'이(가) 이미 점유되어 있습니다."
-                if prod.is_backside or prod.status != "Normal":
-                    return False, f"상품 '{prod.track_id}'은(는) Normal 앞면 상태가 아니므로 진열대에 배치할 수 없습니다."
+                # 선(先) 전체 진열 → 후(後) 일괄 검수: 앞면이면 오염·유통기한 불량 여부와 무관하게 진열 가능
+                if prod.is_backside or prod.status == "NeedsReorientation":
+                    return False, f"상품 '{prod.track_id}'은(는) 뒷면 상태이므로 진열대에 배치할 수 없습니다."
                 return True, "OK"
 
             return False, f"알 수 없는 목적지 '{dest}'입니다."
@@ -394,8 +404,10 @@ class ActionDomain:
         if action.action_type == "reorient":
             if not (prod.is_backside or prod.status == "NeedsReorientation"):
                 return False, f"상품 '{prod.track_id}'은(는) 뒷면 상태가 아닙니다."
-            if prod.reorient_count >= self.max_reorient:
-                return False, f"상품 '{prod.track_id}'의 최대 reorient 횟수({self.max_reorient})를 초과했습니다."
+            if prod.reorient_count >= self.reorient_limit(prod):
+                return False, f"상품 '{prod.track_id}'의 최대 reorient 횟수({self.reorient_limit(prod)})를 초과했습니다."
+            if self.is_standing_drink(prod):
+                return True, "OK"
             if self.flip_zone_pose is not None and prod.location != "flip_zone":
                 return False, f"상품 '{prod.track_id}'은(는) 고정 Flip Zone('flip_zone')으로 이동한 뒤 뒤집어야 합니다."
             if prod.pose[2] > self.max_reorient_z_mm:

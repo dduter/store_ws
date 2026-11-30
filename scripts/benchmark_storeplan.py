@@ -103,7 +103,7 @@ def _run_interactive(initial_preset: str, employee_mode: bool) -> int:
 
                 def _on_rec_done(rec_sec: float) -> None:
                     rec_info["done_at"] = time.perf_counter()
-                    print(f"⏳ 녹음 완료 ({rec_sec:.2f}초) → Whisper 음성 인식(API) 변환 중...")
+                    print(f"⏳ 녹음 완료 ({rec_sec:.2f}초) → 음성 인식 변환 중 ({stt.backend_label})...")
 
                 text = stt.speech2text(on_record_done=_on_rec_done)
                 api_sec = time.perf_counter() - rec_info["done_at"]
@@ -155,7 +155,7 @@ def main() -> int:
 
         def _on_rec_done(rec_sec: float) -> None:
             rec_info["done_at"] = time.perf_counter()
-            print(f"⏳ 녹음 완료 ({rec_sec:.2f}초) → Whisper 음성 인식(API) 변환 중...")
+            print(f"⏳ 녹음 완료 ({rec_sec:.2f}초) → 음성 인식 변환 중 ({stt.backend_label})...")
 
         text = stt.speech2text(on_record_done=_on_rec_done)
         api_sec = time.perf_counter() - rec_info["done_at"]

@@ -5,3 +5,4 @@ pymodbus
 pytest
 rdflib>=7.0
 owlrl>=7.0
+faster-whisper>=1.1

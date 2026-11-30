@@ -16,6 +16,10 @@ from store_llm_agent.core.paths import find_workspace_root
 SAMPLE_RATE = 16000
 FRAME_SIZE = 1280
 DEFAULT_MODEL_PATH = find_workspace_root(__file__) / "config" / "voice" / "hello_rokey_8332_32.tflite"
+DEFAULT_STT_PROMPT = (
+    "포스틱, 아몬드 빼빼로, 병음료, 모형 담배, 농심, 롯데, "
+    "3단 진열대, 단맛 낮은 순, 단맛 높은 순, 매대 검수, 유통기한, 폐기통, 결제통"
+)
 
 
 def resolve_input_device() -> int | str | None:
@@ -88,7 +92,7 @@ class WakeWordDetector:
 
 
 class WhisperSTT:
-    """마이크 녹음 후 OpenAI whisper-1 API로 음성을 텍스트로 변환한다."""
+    """마이크 녹음 후 로컬 faster-whisper(무료·VAD) 또는 OpenAI whisper-1으로 음성을 텍스트로 변환한다."""
 
     def __init__(
         self,
@@ -97,7 +101,10 @@ class WhisperSTT:
         samplerate: int = SAMPLE_RATE,
         env_path: str | Path | None = None,
         language: str = "ko",
-        prompt: str | None = None,
+        prompt: str | None = DEFAULT_STT_PROMPT,
+        backend: str | None = None,
+        model_size: str | None = None,
+        vad_filter: bool = True,
     ) -> None:
         if env_path is not None:
             load_dotenv(dotenv_path=str(env_path))
@@ -113,6 +120,14 @@ class WhisperSTT:
         self.samplerate = samplerate
         self.language = language
         self.prompt = prompt
+        self.vad_filter = vad_filter
+        self._fw_model: Any = None
+        self._resolved_device: str = ""
+        self._resolved_compute: str = ""
+
+        env_backend = (backend or os.environ.get("STT_BACKEND") or "auto").strip().lower()
+        self.backend = "openai" if client is not None else env_backend
+        self.model_size = (model_size or os.environ.get("STT_MODEL") or "").strip()
 
     @property
     def client(self) -> Any:
@@ -120,8 +135,71 @@ class WhisperSTT:
             self._client = OpenAI()
         return self._client
 
-    def transcribe_file(self, wav_path: str | Path) -> str:
-        """WAV 파일을 OpenAI whisper-1으로 변환한다."""
+    def _resolve_local_spec(self) -> tuple[str, str, str]:
+        """GPU 유무에 따라 faster-whisper 모델(GPU: large-v3-turbo, CPU: small)을 자동 선택한다."""
+        has_cuda = False
+        try:
+            import ctranslate2
+
+            has_cuda = ctranslate2.get_cuda_device_count() > 0
+        except Exception:
+            has_cuda = False
+
+        device = "cuda" if has_cuda else "cpu"
+        compute_type = "float16" if has_cuda else "int8"
+        model = self.model_size or ("large-v3-turbo" if has_cuda else "small")
+        return model, device, compute_type
+
+    @property
+    def backend_label(self) -> str:
+        if self.backend == "openai":
+            return "openai: whisper-1"
+        model, device, compute = self._resolve_local_spec()
+        vad_tag = ", VAD" if self.vad_filter else ""
+        return f"faster-whisper: {model} ({device}/{compute}{vad_tag})"
+
+    def _ensure_local_model(self) -> Any:
+        if self._fw_model is None:
+            from faster_whisper import WhisperModel
+
+            model, device, compute = self._resolve_local_spec()
+            self._resolved_device = device
+            self._resolved_compute = compute
+            self._fw_model = WhisperModel(model, device=device, compute_type=compute)
+        return self._fw_model
+
+    def _transcribe_local(self, wav_path: str | Path) -> str:
+        import numpy as np
+        import scipy.io.wavfile as wav
+
+        model = self._ensure_local_model()
+        sr, data = wav.read(str(wav_path))
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+        if np.issubdtype(data.dtype, np.integer):
+            audio_f32 = data.astype(np.float32) / float(np.iinfo(data.dtype).max)
+        else:
+            audio_f32 = data.astype(np.float32)
+        if sr != SAMPLE_RATE and len(audio_f32) > 0:
+            # 16kHz가 아닌 파일이 들어온 경우 선형 보간 리샘플링
+            target_len = int(round(len(audio_f32) * SAMPLE_RATE / float(sr)))
+            audio_f32 = np.interp(
+                np.linspace(0.0, len(audio_f32) - 1, target_len, dtype=np.float32),
+                np.arange(len(audio_f32), dtype=np.float32),
+                audio_f32,
+            ).astype(np.float32)
+
+        kwargs: dict[str, Any] = {
+            "language": self.language,
+            "vad_filter": self.vad_filter,
+            "beam_size": 5,
+        }
+        if self.prompt:
+            kwargs["initial_prompt"] = self.prompt
+        segments, _info = model.transcribe(audio_f32, **kwargs)
+        return " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()).strip()
+
+    def _transcribe_openai(self, wav_path: str | Path) -> str:
         kwargs: dict[str, Any] = {
             "model": "whisper-1",
             "language": self.language,
@@ -131,6 +209,17 @@ class WhisperSTT:
         with open(wav_path, "rb") as f:
             transcript = self.client.audio.transcriptions.create(file=f, **kwargs)
         return str(transcript.text).strip()
+
+    def transcribe_file(self, wav_path: str | Path) -> str:
+        """WAV 파일을 로컬 faster-whisper 또는 OpenAI whisper-1으로 변환한다."""
+        if self.backend == "openai":
+            return self._transcribe_openai(wav_path)
+        if self.backend == "local":
+            return self._transcribe_local(wav_path)
+        try:
+            return self._transcribe_local(wav_path)
+        except Exception:
+            return self._transcribe_openai(wav_path)
 
     def speech2text(self, on_record_done: Callable[[float], None] | None = None) -> str:
         """마이크에서 duration_sec 동안 녹음 후 whisper-1으로 텍스트 변환한다."""

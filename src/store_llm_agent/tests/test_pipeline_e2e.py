@@ -253,9 +253,12 @@ def test_e2e_5_inbound_2layer_move_and_lifo_restore() -> None:
     trace = engine.handle_command("입고 상자에서 빼빼로 꺼내서 1단에 놓아줘")
 
     assert trace.success is True
-    assert [a.action_type for a in trace.executed_actions] == [
-        "scan_pose", "move_to_buffer", "scan_pose", "pick_place", "restore_from_buffer", "home"
-    ]
+    # 입고 진열 단계 이후 진열대 일괄 검수 단계(scan_pose ... home)가 이어서 수행된다
+    inbound_actions = ["scan_pose", "move_to_buffer", "scan_pose", "pick_place", "restore_from_buffer", "home"]
+    actual = [a.action_type for a in trace.executed_actions]
+    assert actual[: len(inbound_actions)] == inbound_actions
+    assert actual[len(inbound_actions)] == "scan_pose" and actual[-1] == "home"
+    assert any("[INBOUND→INSPECT]" in line for line in trace.logs)
 
 
 def test_e2e_6_safety_stop_on_invalid_container() -> None:
@@ -492,9 +495,11 @@ def test_e2e_12_inbound_3tier_sorting_with_backside_rescan() -> None:
     trace = engine.handle_command("카테고리별로 3단 진열대 정리해줘")
 
     assert trace.success is True
-    assert [a.action_type for a in trace.executed_actions] == [
-        "scan_pose", "pick_place", "pick_place", "reorient", "scan_pose", "pick_place", "home"
-    ]
+    inbound_actions = ["scan_pose", "pick_place", "pick_place", "reorient", "scan_pose", "pick_place", "home"]
+    actual = [a.action_type for a in trace.executed_actions]
+    assert actual[: len(inbound_actions)] == inbound_actions
+    assert actual[len(inbound_actions)] == "scan_pose" and actual[-1] == "home"
+    assert any("[INBOUND→INSPECT]" in line for line in trace.logs)
     assert trace.executed_actions[5].dest_pose == [520.0, -150.0, 240.0, 0.0]  # tier_3_0
 
 

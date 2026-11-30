@@ -295,7 +295,7 @@ class SimWorld:
 
     def validate_robot_safety(self, step: RobotActionStep) -> tuple[bool, str]:
         """로봇 파트의 실제 SafetyGuard + GraspPlanner 규격으로 스텝의 물리 안전을 검증한다."""
-        if step.action_type in ("home", "scan_pose"):
+        if step.action_type in ("home", "scan_pose", "scan_front_pose"):
             return True, "OK"
 
         if self._safety_guard is not None:
@@ -329,7 +329,7 @@ class SimWorld:
         if not ok:
             return False, err, None
 
-        if step.action_type in ("home", "scan_pose"):
+        if step.action_type in ("home", "scan_pose", "scan_front_pose"):
             return True, "OK", None
 
         prod = self.products.get(step.track_id) if step.track_id else None

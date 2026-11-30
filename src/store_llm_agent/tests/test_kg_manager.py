@@ -377,16 +377,16 @@ def test_owlrl_reasoning_and_sparql_relations() -> None:
     tier3_items = kg.query_by_relation("on_tier", tier="tier_3")
     assert [i["track_id"] for i in tier3_items] == ["t_back"]
 
-    # 2-c) propertyChainAxiom (instanceOf o ofBrand/ofTaste/ofColor -> hasEffective*) 및 '미정' 제외 확인
+    # 2-c) propertyChainAxiom (instanceOf o ofBrand/ofTaste/ofColor -> hasEffective*) (토마토주스 확정 속성 반영)
     attrs_top = kg.query_by_relation("instance_attributes", track_id="t_top")
     assert attrs_top[0]["brands"] == ["농심"]
     assert set(attrs_top[0]["tastes"]) == {"짠맛", "감자"}
     assert attrs_top[0]["colors"] == ["파랑"]
 
     attrs_low = kg.query_by_relation("instance_attributes", track_id="t_low")
-    assert attrs_low[0]["brands"] == []
-    assert attrs_low[0]["tastes"] == []
-    assert attrs_low[0]["colors"] == []
+    assert attrs_low[0]["brands"] == ["웅진식품"]
+    assert "토마토" in attrs_low[0]["tastes"]
+    assert attrs_low[0]["colors"] == ["빨강"]
 
     # 2-d) inverseOf (blocks <-> blockedBy)
     blocks = kg.query_by_relation("blocking_pairs")
@@ -400,3 +400,15 @@ def test_owlrl_reasoning_and_sparql_relations() -> None:
     disp_meta = next(p for p in snap["observed_products"] if p["track_id"] == "t_disp")
     assert "DisposalCandidate" in disp_meta["entailed_types"]
     assert kg.to_networkx_json()["stats"]["owlrl_triples"] > 100
+
+
+def test_robot_product_key_posture_and_backside_fallback(kg: KGManager) -> None:
+    # 비전이 product_name에 자세를 채워 보내면 해당 자세 키를 로봇에 그대로 전달
+    assert kg.get_robot_product_key("drink_front", "drink_standing") == "drink_standing"
+    assert kg.get_robot_product_key("drink_front", "drink_lying") == "drink_lying"
+    # 앞면 일반 품목은 기존대로 구체 품목 키
+    assert kg.get_robot_product_key("pepero_almond_front", "아몬드 빼빼로") == "pepero_almond"
+    # 크기 역추정 성공 시 품목 키 유지 / 실패(미상) 시 product_back 폴백 키
+    assert kg.get_robot_product_key("product_back", "postick") == "postick"
+    assert kg.get_robot_product_key("product_back", "product_back") == "product_back"
+    assert kg.get_robot_product_key("product_back", "") == "product_back"

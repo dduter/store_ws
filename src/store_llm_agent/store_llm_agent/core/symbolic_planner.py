@@ -108,6 +108,9 @@ class SymbolicPlanner:
                     reason=subgoal.reason or f"뒷면 감지({prod.track_id}) → 180도 뒤집기",
                 )
             ]
+            # 세워진 주스는 진열 위치에서 제자리 yaw 90° 보정만 수행 (Flip Zone·버퍼 하강 불필요)
+            if domain.is_standing_drink(prod):
+                return candidates
             # 고정 Flip Zone이 설정된 경우 pick_place(-> flip_zone, rz=0°) 선행 후보 추가
             if domain.flip_zone_pose is not None and prod.location != "flip_zone":
                 candidates.append(

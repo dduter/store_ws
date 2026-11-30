@@ -27,6 +27,11 @@ _ONTOLOGY_CLASSES = {
     "Tobacco": STORE.Tobacco,
 }
 
+# 비전이 product_name에 담아 보내는 음료 자세 키 = 로봇 grasp_planner categories 키 (in_place_yaw_90 / long_axis_roll_90)
+POSTURE_ROBOT_KEYS = frozenset({"drink_standing", "drink_lying"})
+# 뒷면 품목을 특정하지 못했을 때 로봇 안전 폴백(3.0N / 84mm)으로 연결되는 키
+BACKSIDE_FALLBACK_KEY = "product_back"
+
 _CHOSEONG = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
 _JUNGSEONG = "ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ"
 _JONGSEONG = (
@@ -274,6 +279,9 @@ class KGManager:
         self._catalog_by_name: dict[str, URIRef] = {}
         self._catalog_robot_key: dict[URIRef, str] = {}
         self._last_known_product_by_track: dict[str, tuple[str, str]] = {}
+        self._posture_by_track: dict[str, str] = {}
+        self._observed_memory: dict[str, dict[str, Any]] = {}
+        self._observed_containers: list[Any] = []
         self._disposal_history: list[dict[str, str]] = []
         self._display_tiers: dict[str, list[list[float]]] = {}
         self._buffer_slots: list[list[float]] = []
@@ -325,6 +333,9 @@ class KGManager:
         self._catalog_by_name.clear()
         self._catalog_robot_key.clear()
         self._last_known_product_by_track.clear()
+        self._posture_by_track.clear()
+        self._observed_memory.clear()
+        self._observed_containers.clear()
         self._disposal_history.clear()
         self._display_tiers.clear()
         self._buffer_slots.clear()
@@ -502,6 +513,11 @@ class KGManager:
                 return str(val)
         return default
 
+    def graph_catalog_name(self, cat_uri: URIRef) -> str:
+        """카탈로그 정적 그래프에서 상품 정식 한글명을 조회한다."""
+        val = self._static_asserted.value(cat_uri, STORE.hasName)
+        return str(val) if val is not None else ""
+
     def get_robot_product_key(
         self,
         yolo_class: str = "",
@@ -511,8 +527,15 @@ class KGManager:
     ) -> str:
         """ExecuteRobotTask.product_category에 전달할 구체 품목 키(pepero_almond, postick, drink, ciga)를 조회한다.
 
-        product_back 감지 시에도 product_name(VLM 판별) 또는 직전 스캔(track_id) 이력이 있으면 해당 품목 키를 유지한다.
+        product_back 감지 시에도 product_name(비전 크기 역추정/VLM 판별) 또는 직전 스캔(track_id) 이력이 있으면 해당 품목 키를 유지한다.
+        품목을 끝내 특정하지 못한 뒷면은 로봇 안전 폴백 키 "product_back"(3.0N / 84mm)을 반환한다.
+        음료는 비전이 product_name에 자세(drink_standing / drink_lying)를 채워 보내면 해당 자세 키를 그대로 전달한다.
         """
+        name_key = (product_name or "").strip().lower()
+        if name_key in POSTURE_ROBOT_KEYS:
+            return name_key
+        if track_id and track_id in self._posture_by_track:
+            return self._posture_by_track[track_id]
         uri = (
             self._catalog_by_yolo.get((yolo_class or "").strip().lower())
             or self._catalog_by_name.get((product_name or "").strip().lower())
@@ -525,6 +548,8 @@ class KGManager:
             )
         if uri is not None:
             return self._catalog_robot_key.get(uri, default)
+        if (yolo_class or "").strip().lower() == BACKSIDE_FALLBACK_KEY or name_key == BACKSIDE_FALLBACK_KEY:
+            return BACKSIDE_FALLBACK_KEY
         return default
 
     def query_catalog_by_slots(self, slots: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -988,16 +1013,108 @@ class KGManager:
 
         return None, "unknown"
 
+    def _classify_observed_zone(self, pose_mm: list[float]) -> str:
+        """부분관측 병합용 구역 분류('inbound_box' | 'display_area' | 'buffer' | 'unknown')."""
+        _, anchor = self._infer_spatial_anchor(pose_mm)
+        if anchor == "inbound_box":
+            return "inbound_box"
+        if anchor == "display_area" or anchor.startswith("tier_"):
+            return "display_area"
+        if anchor.startswith("buffer_"):
+            return "buffer"
+        return "unknown"
+
+    def _find_matching_memory_key(
+        self,
+        track_id: str,
+        pose_mm: list[float],
+        candidate_keys: set[str],
+        allow_front_offset: bool = False,
+    ) -> str | None:
+        """스캔 간 변동되는 track_id 또는 Base 3D 좌표 근접도로 동일 상품 메모리 키를 찾는다.
+
+        정면 스캔(shelf_front)은 상단 윗면 중심이 아닌 앞면 중심 표면 좌표를 반환하므로
+        반경·높이 오프셋을 감안해 더 넓은 허용 오차(dxy<=85mm, dz<=125mm)로 매칭한다.
+        """
+        max_xy = 85.0 if allow_front_offset else 55.0
+        max_z = 125.0 if allow_front_offset else 45.0
+        has_pose = len(pose_mm) >= 3 and all(math.isfinite(float(v)) for v in pose_mm[:3])
+        if track_id in candidate_keys:
+            prev_pose = self._observed_memory[track_id].get("pose_3d_base") or []
+            if not has_pose or len(prev_pose) < 3:
+                return track_id
+            if (
+                math.hypot(float(pose_mm[0]) - float(prev_pose[0]), float(pose_mm[1]) - float(prev_pose[1])) <= max(95.0, max_xy)
+                and abs(float(pose_mm[2]) - float(prev_pose[2])) <= max(65.0, max_z)
+            ):
+                return track_id
+
+        if not has_pose:
+            return None
+        best_key: str | None = None
+        best_dist = float("inf")
+        x, y, z = float(pose_mm[0]), float(pose_mm[1]), float(pose_mm[2])
+        for key in candidate_keys:
+            prev_pose = self._observed_memory[key].get("pose_3d_base") or []
+            if len(prev_pose) < 3:
+                continue
+            dxy = math.hypot(x - float(prev_pose[0]), y - float(prev_pose[1]))
+            dz = abs(z - float(prev_pose[2]))
+            if dxy <= max_xy and dz <= max_z:
+                dist = dxy + dz
+                if dist < best_dist:
+                    best_dist = dist
+                    best_key = key
+        return best_key
+
+    def apply_robot_move(
+        self,
+        track_id: str,
+        dest_id: str,
+        dest_pose: list[float] | tuple[float, ...] | None = None,
+    ) -> None:
+        """부분관측 중 로봇 이동이 완료된 상품의 메모리 위치/제거 상태를 즉시 동기화한다."""
+        if not track_id or track_id not in self._observed_memory:
+            return
+        if dest_id in ("checkout", "disposal"):
+            self._observed_memory.pop(track_id, None)
+            return
+        if dest_pose is not None and len(dest_pose) >= 3:
+            pose4 = [float(dest_pose[0]), float(dest_pose[1]), float(dest_pose[2]), float(dest_pose[3]) if len(dest_pose) >= 4 else 0.0]
+            self._observed_memory[track_id]["pose_3d_base"] = pose4
+            self._observed_memory[track_id]["depth_layer"] = 1
+
     def sync_from_scan(
         self,
         products: list[Any],
         containers: list[Any] | None = None,
+        observed_zone: str = "all",
     ) -> None:
-        """최신 ScanWorkspace 결과로 동적 그래프를 재구성하고 OWL 2 RL 추론을 실행한다."""
-        g = self._clone_graph(self._static_asserted)
+        """ScanWorkspace 결과를 지식 그래프에 동기화하고 OWL 2 RL 추론을 실행한다.
 
-        layer1_items: list[tuple[URIRef, list[float]]] = []
-        layer2_items: list[tuple[URIRef, list[float]]] = []
+        - observed_zone=='all': 전체 장면 재구성 (기존과 동일)
+        - observed_zone in ('inbound', 'inspect', 'display_area', 'shelf_front', 'front'):
+          부분 관측 병합 — 이번 시야 구역만 갱신(또는 정면 보강)하고 시야 밖 구역 상태는 보존한다.
+        """
+        zone_key = (observed_zone or "all").strip().lower()
+        is_enrichment = zone_key in ("shelf_front", "front")
+        if zone_key in ("inbound", "inbound_box"):
+            scope_zones = {"inbound_box"}
+        elif zone_key in ("inspect", "display_area", "shelf_front", "front"):
+            scope_zones = {"display_area"}
+        else:
+            scope_zones = set()
+
+        is_full = (not scope_zones) or (not self._observed_memory)
+        if is_full:
+            self._observed_memory.clear()
+            self._posture_by_track.clear()
+
+        if containers is not None and (len(containers) > 0 or is_full):
+            self._observed_containers = list(containers)
+
+        candidate_keys = set(self._observed_memory.keys())
+        matched_or_added_keys: set[str] = set()
 
         for idx, prod in enumerate(products):
             yolo_class = str(_get_field(prod, "yolo_class", ""))
@@ -1006,34 +1123,100 @@ class KGManager:
                 continue
 
             track_id = str(_get_field(prod, "track_id", f"unk_{idx}"))
+            product_name = str(_get_field(prod, "product_name", yolo_class))
+            pose_raw = [float(v) for v in _get_field(prod, "pose_3d_base", [0.0, 0.0, 0.0, 0.0])]
+            depth_layer = int(_get_field(prod, "depth_layer", 1))
+            is_backside = bool(_get_field(prod, "is_backside", False)) or (yolo_class.lower() == "product_back")
+
+            if not is_full:
+                matched_key = self._find_matching_memory_key(
+                    track_id, pose_raw, candidate_keys, allow_front_offset=is_enrichment
+                )
+                if matched_key is not None:
+                    prev_rec = self._observed_memory.get(matched_key, {})
+                    if matched_key != track_id:
+                        # 스캔 간 ID가 바뀌었으면 기존 이력/자세 캐시를 새 track_id로 인계
+                        if matched_key in self._last_known_product_by_track and track_id not in self._last_known_product_by_track:
+                            self._last_known_product_by_track[track_id] = self._last_known_product_by_track[matched_key]
+                        if matched_key in self._posture_by_track and track_id not in self._posture_by_track:
+                            self._posture_by_track[track_id] = self._posture_by_track[matched_key]
+                        self._observed_memory.pop(matched_key, None)
+                    candidate_keys.discard(matched_key)
+                    if is_enrichment and (not product_name or product_name.lower() == BACKSIDE_FALLBACK_KEY):
+                        prev_name = str(prev_rec.get("product_name", ""))
+                        if prev_name and prev_name.lower() != BACKSIDE_FALLBACK_KEY:
+                            self._last_known_product_by_track.setdefault(
+                                track_id, (str(prev_rec.get("yolo_class", "")), prev_name)
+                            )
+                    # 정면 스캔은 앞면 표면 좌표를 주므로, 파지·슬롯 매칭용 기존 상단 좌표가 있으면 보존
+                    if is_enrichment and len(prev_rec.get("pose_3d_base") or []) >= 3:
+                        pose_raw = list(prev_rec["pose_3d_base"])
+
+            self._observed_memory[track_id] = {
+                "track_id": track_id,
+                "product_name": product_name,
+                "yolo_class": yolo_class,
+                "pose_3d_base": pose_raw,
+                "depth_layer": depth_layer,
+                "is_backside": is_backside,
+                "status": str(_get_field(prod, "status", "Unjudgeable")),
+                "disposal_reason": str(_get_field(prod, "disposal_reason", "")),
+                "expiration_raw": str(_get_field(prod, "expiration_raw", "")),
+                "confidence": float(_get_field(prod, "confidence", 0.0)),
+                "grasp_width_mm": float(_get_field(prod, "grasp_width_mm", 0.0)),
+                "front_inspected": is_enrichment,
+            }
+            matched_or_added_keys.add(track_id)
+
+        if not is_full and not is_enrichment and scope_zones:
+            # 이번 관측 구역에 속했는데 스캔에서 사라진 항목만 제거하고, 시야 밖 구역은 유지
+            for key in list(self._observed_memory.keys()):
+                if key in matched_or_added_keys:
+                    continue
+                rec_zone = self._classify_observed_zone(self._observed_memory[key].get("pose_3d_base") or [])
+                if rec_zone in scope_zones:
+                    self._observed_memory.pop(key, None)
+
+        g = self._clone_graph(self._static_asserted)
+        layer1_items: list[tuple[URIRef, list[float]]] = []
+        layer2_items: list[tuple[URIRef, list[float]]] = []
+
+        for track_id, rec in self._observed_memory.items():
+            yolo_class = str(rec["yolo_class"])
+            product_name = str(rec["product_name"])
             inst_uri = STORE[f"inst_{track_id}"]
             g.add((inst_uri, RDF.type, STORE.ProductInstance))
 
-            product_name = str(_get_field(prod, "product_name", yolo_class))
             cat_uri = (
                 self._catalog_by_yolo.get(yolo_class.lower())
                 or self._catalog_by_name.get(product_name.lower())
             )
+            if product_name.strip().lower() in POSTURE_ROBOT_KEYS:
+                self._posture_by_track[track_id] = product_name.strip().lower()
             if cat_uri is not None:
                 g.add((inst_uri, STORE.instanceOf, cat_uri))
                 self._last_known_product_by_track[track_id] = (yolo_class, product_name)
+                # 자세 키(drink_standing 등)·별칭이 아닌 카탈로그 정식 상품명으로 정규화해 LLM에 전달
+                cat_name = self.graph_catalog_name(cat_uri)
+                if cat_name and product_name.strip().lower() in POSTURE_ROBOT_KEYS:
+                    product_name = cat_name
 
-            pose_raw = [float(v) for v in _get_field(prod, "pose_3d_base", [0.0, 0.0, 0.0, 0.0])]
+            pose_raw = list(rec["pose_3d_base"])
             pose_json = json.dumps(pose_raw)
-            depth_layer = int(_get_field(prod, "depth_layer", 1))
-            is_backside = bool(_get_field(prod, "is_backside", False)) or (yolo_class.lower() == "product_back")
+            depth_layer = int(rec["depth_layer"])
+            is_backside = bool(rec["is_backside"])
 
             g.add((inst_uri, STORE.hasTrackId, Literal(track_id, datatype=XSD.string)))
             g.add((inst_uri, STORE.hasName, Literal(product_name, datatype=XSD.string)))
             g.add((inst_uri, STORE.hasYoloClass, Literal(yolo_class, datatype=XSD.string)))
-            g.add((inst_uri, STORE.hasStatus, Literal(str(_get_field(prod, "status", "Unjudgeable")), datatype=XSD.string)))
-            g.add((inst_uri, STORE.hasDisposalReason, Literal(str(_get_field(prod, "disposal_reason", "")), datatype=XSD.string)))
-            g.add((inst_uri, STORE.hasExpirationRaw, Literal(str(_get_field(prod, "expiration_raw", "")), datatype=XSD.string)))
+            g.add((inst_uri, STORE.hasStatus, Literal(rec["status"], datatype=XSD.string)))
+            g.add((inst_uri, STORE.hasDisposalReason, Literal(rec["disposal_reason"], datatype=XSD.string)))
+            g.add((inst_uri, STORE.hasExpirationRaw, Literal(rec["expiration_raw"], datatype=XSD.string)))
             g.add((inst_uri, STORE.hasPose3D, Literal(pose_json, datatype=XSD.string)))
             g.add((inst_uri, STORE.depthLayer, Literal(depth_layer, datatype=XSD.integer)))
             g.add((inst_uri, STORE.isBackside, Literal(is_backside, datatype=XSD.boolean)))
-            g.add((inst_uri, STORE.hasConfidence, Literal(float(_get_field(prod, "confidence", 0.0)), datatype=XSD.float)))
-            g.add((inst_uri, STORE.hasGraspWidthMm, Literal(float(_get_field(prod, "grasp_width_mm", 0.0)), datatype=XSD.float)))
+            g.add((inst_uri, STORE.hasConfidence, Literal(rec["confidence"], datatype=XSD.float)))
+            g.add((inst_uri, STORE.hasGraspWidthMm, Literal(rec["grasp_width_mm"], datatype=XSD.float)))
 
             anchor_uri, _ = self._infer_spatial_anchor(pose_raw)
             if anchor_uri is not None:
@@ -1050,7 +1233,7 @@ class KGManager:
                 if math.hypot(u_pose[0] - l_pose[0], u_pose[1] - l_pose[1]) <= 65.0:
                     g.add((upper_uri, STORE.blocks, lower_uri))
 
-        for cont in containers or []:
+        for cont in self._observed_containers:
             c_type = str(_get_field(cont, "container_type", "unknown")).lower()
             cont_uri = STORE[f"container_{c_type}"]
             g.add((cont_uri, RDF.type, STORE.Container))

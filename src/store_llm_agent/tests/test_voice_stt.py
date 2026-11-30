@@ -23,6 +23,30 @@ def test_whisper_stt_transcribe_file(tmp_path: Path) -> None:
     assert stt.transcribe_file(dummy_wav) == "포스틱 하나 줘"
 
 
+def test_whisper_stt_transcribe_file_local_faster_whisper(tmp_path: Path) -> None:
+    import numpy as np
+    import scipy.io.wavfile as wav
+
+    dummy_wav = tmp_path / "local.wav"
+    wav.write(str(dummy_wav), 16000, np.zeros(1600, dtype=np.int16))
+
+    captured: dict = {}
+
+    class _FakeLocalModel:
+        def transcribe(self, audio, **kwargs):
+            captured["audio"] = audio
+            captured["kwargs"] = kwargs
+            return [SimpleNamespace(text=" 포스틱 "), SimpleNamespace(text=" 하나 줘 ")], SimpleNamespace()
+
+    stt = WhisperSTT(backend="local")
+    stt._fw_model = _FakeLocalModel()
+    assert stt.transcribe_file(dummy_wav) == "포스틱 하나 줘"
+    assert isinstance(captured["audio"], np.ndarray)
+    assert captured["kwargs"]["language"] == "ko"
+    assert captured["kwargs"]["vad_filter"] is True
+    assert "포스틱" in captured["kwargs"]["initial_prompt"]
+
+
 def test_wakeword_detector_requires_open() -> None:
     detector = WakeWordDetector(model_path="/nonexistent/model.tflite")
     with pytest.raises(RuntimeError):

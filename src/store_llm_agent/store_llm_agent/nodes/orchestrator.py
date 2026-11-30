@@ -57,8 +57,9 @@ def parse_vest_payload(raw: str) -> tuple[bool, float]:
         try:
             data = json.loads(stripped)
             if isinstance(data, dict):
-                raw_conf = data.get("confidence", data.get("conf", 0.0))
-                return bool(data.get("detected", False)), float(0.0 if raw_conf is None else raw_conf)
+                raw_det = data.get("detected", data.get("vest_detected", False))
+                raw_conf = data.get("confidence", data.get("conf", data.get("max_conf", 0.0)))
+                return bool(raw_det), float(0.0 if raw_conf is None else raw_conf)
         except (json.JSONDecodeError, ValueError, TypeError):
             return False, 0.0
     lowered = stripped.lower()
@@ -78,7 +79,8 @@ class OrchestratorNode(Node):
         self.declare_parameter("catalog_path", str(WS_ROOT / "config" / "products_catalog.yaml"))
         self.declare_parameter("zones_path", str(WS_ROOT / "config" / "workspace_zones.yaml"))
         self.declare_parameter("scan_timeout_sec", 15.0)
-        self.declare_parameter("action_timeout_sec", 30.0)
+        self.declare_parameter("action_timeout_sec", 90.0)
+        self.declare_parameter("enable_front_scan", True)
 
         ont_path = self.get_parameter("ontology_path").get_parameter_value().string_value
         cat_path = self.get_parameter("catalog_path").get_parameter_value().string_value
@@ -112,6 +114,7 @@ class OrchestratorNode(Node):
             execute_action_fn=self._call_execute_robot_task,
             display_tiers=display_tiers,
             scene_explorer=self._scene_explorer,
+            enable_front_scan=self.get_parameter("enable_front_scan").get_parameter_value().bool_value,
         )
 
         self._cmd_lock = threading.Lock()

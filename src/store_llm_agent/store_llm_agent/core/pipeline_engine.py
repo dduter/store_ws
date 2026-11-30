@@ -133,6 +133,7 @@ class StorePipelineEngine:
         display_tiers: dict[str, list[list[float]]] | None = None,
         max_rescan_loops: int = 16,
         scene_explorer: SceneExplorer | None = None,
+        enable_front_scan: bool = False,
     ) -> None:
         self.kg = kg_manager
         self.fsm = mode_fsm
@@ -145,6 +146,7 @@ class StorePipelineEngine:
         self._display_tiers = dict(display_tiers or {})
         self.max_rescan_loops = max_rescan_loops
         self.scene_explorer = scene_explorer
+        self.enable_front_scan = enable_front_scan
         self._last_products: list[Any] = []
         self._agent_logs: list[str] = []
         self._pending_clarification: dict[str, Any] | None = None
@@ -217,24 +219,32 @@ class StorePipelineEngine:
         trace: PipelineTrace,
         zone: str,
         run_vlm: bool,
+        allow_pose_fail: bool = False,
     ) -> tuple[bool, list[Any], dict[str, dict[str, Any]]]:
+        pose_action = "scan_front_pose" if zone in ("shelf_front", "front") else "scan_pose"
         ok, err = self._run_step(
             trace,
-            RobotActionStep(action_type="scan_pose", reason=f"스캔 위치 이동 (zone={zone})"),
+            RobotActionStep(action_type=pose_action, reason=f"스캔 위치 이동 (zone={zone})"),
         )
         if not ok:
-            trace.message = f"scan_pose 이동 실패: {err}"
+            if allow_pose_fail:
+                self._log(trace, f"[FRONT_SCAN_SKIP] {pose_action} 생략 ({err})")
+                return False, [], {}
+            trace.message = f"{pose_action} 이동 실패: {err}"
             return False, [], {}
 
         scan_ok, scan_err, products, containers = self._scan_fn(zone, run_vlm)
         if not scan_ok:
+            if allow_pose_fail:
+                self._log(trace, f"[FRONT_SCAN_SKIP] ScanWorkspace(zone={zone}) 생략 ({scan_err})")
+                return False, [], {}
             trace.message = f"ScanWorkspace 실패: {scan_err}"
             self._log(trace, f"[SCAN_FAIL] {scan_err}")
             return False, [], {}
 
-        self.kg.sync_from_scan(products, containers)
+        self.kg.sync_from_scan(products, containers, observed_zone=zone)
         self._last_products = list(products)
-        self._log(trace, f"[SCAN] 상품 {len(products)}개, 컨테이너 {len(containers)}개 동기화 완료")
+        self._log(trace, f"[SCAN:{zone}] 상품 {len(products)}개, 컨테이너 {len(containers)}개 부분관측 동기화 완료")
         return True, products, self.kg.get_containers()
 
     def handle_command(self, text: str, source: str = "text") -> PipelineTrace:
@@ -418,7 +428,17 @@ class StorePipelineEngine:
 
             if intent == "inbound":
                 self._pending_clarification = None
-                return self._run_storeplan_loop(trace, parsed, zone="inbound")
+                trace = self._run_storeplan_loop(trace, parsed, zone="inbound")
+                if not trace.success or trace.safety_stop:
+                    return trace
+                # 선(先) 전체 진열 완료 → 후(後) display_area 일괄 검수(VLM 불량 판별) → 불량품만 폐기
+                self._log(trace, "[INBOUND→INSPECT] 전체 진열 완료, 진열대 일괄 검수를 이어서 수행합니다.")
+                inbound_msg = trace.message
+                inspect_parsed = parsed.model_copy(update={"intent": "inspect"})
+                trace = self._run_storeplan_loop(trace, inspect_parsed, zone="inspect")
+                if trace.success:
+                    trace.message = f"{inbound_msg} → 진열대 일괄 검수 완료"
+                return trace
 
             trace.message = f"지원하지 않는 intent입니다: {intent}"
             return trace
@@ -443,7 +463,8 @@ class StorePipelineEngine:
         exceeded_loops = True
 
         for cycle_idx in range(1, self.max_rescan_loops + 1):
-            ok, _, _ = self._scan_and_sync(trace, zone=zone, run_vlm=True)
+            # 입고(inbound) 단계에서는 VLM 없이 좌표/앞뒤만 즉시 스캔하고, 후속 inspect 단계에서 VLM 일괄 검수
+            ok, _, _ = self._scan_and_sync(trace, zone=zone, run_vlm=(zone != "inbound"))
             moved = True
             if not ok:
                 return trace
@@ -454,6 +475,26 @@ class StorePipelineEngine:
                 reorient_counts=reorient_counts,
                 buffer_stack=buffer_stack,
             )
+            if zone == "inspect" and self.enable_front_scan:
+                has_shelf_drink = any(
+                    p.location.startswith("tier_")
+                    and (
+                        p.robot_product_key in ("drink", "drink_standing", "drink_lying")
+                        or p.yolo_class == "drink_front"
+                    )
+                    for p in world_state.products
+                )
+                if has_shelf_drink:
+                    front_ok, _, _ = self._scan_and_sync(
+                        trace, zone="shelf_front", run_vlm=True, allow_pose_fail=True
+                    )
+                    if front_ok:
+                        snap = self.kg.get_world_state_snapshot(display_tiers=self._display_tiers)
+                        world_state = self.domain.build_world_state(
+                            snap,
+                            reorient_counts=reorient_counts,
+                            buffer_stack=buffer_stack,
+                        )
             cycle_info: dict[str, Any] = {
                 "cycle": cycle_idx,
                 "observed": [
@@ -587,6 +628,13 @@ class StorePipelineEngine:
                     reorient_counts[sym_act.track_id] = reorient_counts.get(sym_act.track_id, 0) + 1
 
                 cur_state = self.domain.apply(cur_state, sym_act)
+                moved_prod = cur_state.get_product(sym_act.track_id)
+                if sym_act.action_type in ("pick_place", "move_to_buffer", "restore_from_buffer"):
+                    self.kg.apply_robot_move(
+                        sym_act.track_id,
+                        sym_act.dest_id,
+                        moved_prod.pose if moved_prod is not None else None,
+                    )
                 buffer_stack = list(cur_state.buffer_stack)
 
             if rescan_for_retry or plan.needs_rescan:
