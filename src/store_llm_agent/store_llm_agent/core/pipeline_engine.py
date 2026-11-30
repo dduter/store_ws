@@ -1,0 +1,883 @@
+"""STOREPLAN 기반 음성/텍스트 입력 → 2차 LLM 형식화 → BFS 계획 → 순차 실행 파이프라인 엔진."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+from store_llm_agent.core.action_domain import (
+    ActionDomain,
+    BufferEntry,
+    RobotActionStep,
+)
+from store_llm_agent.core.kg_manager import KGManager, _get_field
+from store_llm_agent.core.llm_parser import LLMParser, OrderConditions
+from store_llm_agent.core.mode_fsm import ModeFSM
+from store_llm_agent.core.scene_explorer import SceneExplorer
+from store_llm_agent.core.symbolic_planner import SymbolicPlanner
+from store_llm_agent.core.task_formalizer import TaskFormalizer
+
+ScanCallback = Callable[[str, bool], tuple[bool, str, list[Any], list[Any]]]
+ExecuteCallback = Callable[[RobotActionStep], tuple[bool, str]]
+
+SAFETY_ERROR_CODES: frozenset[str] = frozenset({
+    "Z_MIN_VIOLATION",
+    "J6_LIMIT_VIOLATION",
+    "CANCELED",
+    "SAFETY_STOP",
+})
+
+
+def load_buffer_slots(zones_yaml_path: str | Path) -> list[list[float]] | None:
+    """workspace_zones.yaml에서 입고 임시 버퍼 슬롯 좌표(zones.buffer_slots)를 로드한다."""
+    path = Path(zones_yaml_path)
+    if not path.exists():
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    slots = (data.get("zones") or {}).get("buffer_slots") or data.get("inbound_buffer_slots")
+    if isinstance(slots, list) and slots:
+        return [[float(v) for v in s] for s in slots]
+    return None
+
+
+def load_display_tiers(zones_yaml_path: str | Path) -> dict[str, list[list[float]]]:
+    """workspace_zones.yaml에서 3단 계단형 진열대 슬롯 좌표(zones.display_tiers)를 로드한다."""
+    path = Path(zones_yaml_path)
+    if not path.exists():
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    raw_tiers = (data.get("zones") or {}).get("display_tiers") or {}
+    tiers: dict[str, list[list[float]]] = {}
+    if isinstance(raw_tiers, dict):
+        for tier_name, slots in raw_tiers.items():
+            if isinstance(slots, list):
+                tiers[str(tier_name)] = [[float(v) for v in s] for s in slots]
+    return tiers
+
+
+def load_zone_bounds(zones_yaml_path: str | Path) -> dict[str, dict[str, list[float]]]:
+    """workspace_zones.yaml에서 구역 경계(display_area, inbound_box)의 x_range/y_range를 로드한다."""
+    path = Path(zones_yaml_path)
+    if not path.exists():
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    zones = data.get("zones") or {}
+    bounds: dict[str, dict[str, list[float]]] = {}
+    for zone_name in ("display_area", "inbound_box"):
+        raw = zones.get(zone_name)
+        if isinstance(raw, dict) and "x_range" in raw and "y_range" in raw:
+            bounds[zone_name] = {
+                "x_range": [float(v) for v in raw["x_range"][:2]],
+                "y_range": [float(v) for v in raw["y_range"][:2]],
+            }
+    return bounds
+
+
+def load_flip_zone(zones_yaml_path: str | Path) -> list[float] | None:
+    """workspace_zones.yaml에서 고정 Flip Zone 좌표(zones.flip_zone)를 로드한다."""
+    path = Path(zones_yaml_path)
+    if not path.exists():
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    raw = (data.get("zones") or {}).get("flip_zone")
+    if isinstance(raw, list) and len(raw) >= 3:
+        vals = [float(v) for v in raw[:4]]
+        while len(vals) < 4:
+            vals.append(0.0)
+        return vals
+    return None
+
+
+@dataclass
+class PipelineTrace:
+    """단일 명령 처리의 전체 추적 결과 (테스트 · 트레이서 · UI 로그 공용)."""
+
+    input_text: str
+    source: str
+    mode: str
+    parsed: OrderConditions | None = None
+    allowed: bool = True
+    success: bool = False
+    safety_stop: bool = False
+    needs_clarification: bool = False
+    clarification_question: str = ""
+    clarification_reason: str = ""
+    inferred_candidates: list[str] = field(default_factory=list)
+    message: str = ""
+    catalog_candidates: list[dict[str, Any]] = field(default_factory=list)
+    executed_actions: list[RobotActionStep] = field(default_factory=list)
+    logs: list[str] = field(default_factory=list)
+    cycles: list[dict[str, Any]] = field(default_factory=list)
+
+
+class StorePipelineEngine:
+    """STOREPLAN(TaskFormalizer + ActionDomain + SymbolicPlanner) 기반 통합 실행 엔진."""
+
+    def __init__(
+        self,
+        kg_manager: KGManager,
+        mode_fsm: ModeFSM,
+        llm_parser: LLMParser,
+        task_formalizer: TaskFormalizer,
+        action_domain: ActionDomain,
+        symbolic_planner: SymbolicPlanner,
+        scan_fn: ScanCallback,
+        execute_action_fn: ExecuteCallback,
+        display_tiers: dict[str, list[list[float]]] | None = None,
+        max_rescan_loops: int = 16,
+        scene_explorer: SceneExplorer | None = None,
+        enable_front_scan: bool = False,
+    ) -> None:
+        self.kg = kg_manager
+        self.fsm = mode_fsm
+        self.parser = llm_parser
+        self.formalizer = task_formalizer
+        self.domain = action_domain
+        self.planner = symbolic_planner
+        self._scan_fn = scan_fn
+        self._execute_fn = execute_action_fn
+        self._display_tiers = dict(display_tiers or {})
+        self.max_rescan_loops = max_rescan_loops
+        self.scene_explorer = scene_explorer
+        self.enable_front_scan = enable_front_scan
+        self._last_products: list[Any] = []
+        self._agent_logs: list[str] = []
+        self._pending_clarification: dict[str, Any] | None = None
+
+    @staticmethod
+    def _describe_requested_items(parsed: OrderConditions) -> str:
+        """요청 상품명 또는 조건 슬롯을 한국어 라벨로 요약한다."""
+        labels: list[str] = []
+        for item in parsed.items:
+            if item.name:
+                labels.append(item.name)
+            else:
+                parts = [v for v in (item.color, item.taste, item.brand, item.category) if v]
+                if parts:
+                    labels.append(" ".join(parts))
+        return ", ".join(dict.fromkeys(labels)) if labels else "요청 상품"
+
+    def _format_stock_notice(
+        self,
+        parsed: OrderConditions,
+        fulfilled: int,
+        total: int,
+        detail: str | None = None,
+    ) -> str:
+        """재고 부족·품절 시 고객 안내문을 생성하고, 매대에 남은 대체 가능 상품을 함께 알린다."""
+        target = self._describe_requested_items(parsed)
+        avail = sorted({
+            str(s["name"]) for s in self.kg.query_sellable_by_slots({})
+            if s.get("name") and str(s["name"]) not in target
+        })
+        alt_hint = f" 대신 구매 가능한 상품: {', '.join(avail)}." if avail else ""
+        detail_hint = f" (사유: {detail})" if detail else ""
+
+        if fulfilled > 0:
+            return (
+                f"죄송합니다. '{target}' {total}개 중 {fulfilled}개만 준비되었으며, "
+                f"나머지 {total - fulfilled}개는 재고 부족으로 품절입니다.{detail_hint}{alt_hint}"
+            )
+        return (
+            f"죄송합니다. 현재 매대에 '{target}'의 판매 가능한 재고가 없어 품절입니다."
+            f"{detail_hint}{alt_hint}"
+        )
+
+    def clear_clarification(self) -> None:
+        """대기 중인 확인질문 대화 맥락을 초기화한다."""
+        self._pending_clarification = None
+
+    def _finish_with_clarification(
+        self,
+        trace: PipelineTrace,
+        question: str,
+        reason: str,
+        candidates: list[str],
+        raw_text: str,
+        kind: str = "clarify",
+        original_parsed: OrderConditions | None = None,
+    ) -> PipelineTrace:
+        """로봇 행동 없이 온톨로지 기반 확인질문(역질문)을 반환하고 다음 턴 맥락을 저장한다."""
+        clean_q = question.strip() or (
+            "말씀하신 내용을 정확히 이해하지 못했습니다. 찾으시는 상품명이나 원하시는 작업을 다시 말씀해 주세요."
+        )
+        trace.needs_clarification = True
+        trace.clarification_question = clean_q
+        trace.clarification_reason = reason
+        trace.inferred_candidates = list(dict.fromkeys(c for c in candidates if c))
+        trace.success = False
+        trace.message = clean_q
+        self._pending_clarification = {
+            "kind": kind,
+            "raw_text": raw_text,
+            "question": clean_q,
+            "candidates": trace.inferred_candidates,
+            "reason": reason,
+            "original_parsed": original_parsed,
+        }
+        self._log(trace, f"[CLARIFY:{kind}] {reason} -> {clean_q}")
+        return trace
+
+    def _log(self, trace: PipelineTrace, msg: str) -> None:
+        trace.logs.append(msg)
+        self._agent_logs.append(msg)
+        if len(self._agent_logs) > 50:
+            self._agent_logs = self._agent_logs[-50:]
+
+    def _run_step(self, trace: PipelineTrace, step: RobotActionStep) -> tuple[bool, str]:
+        self._log(trace, f"[ACTION] {step.action_type} (track={step.track_id or '-'}) : {step.reason}")
+        ok, err = self._execute_fn(step)
+        trace.executed_actions.append(step)
+        if not ok:
+            self._log(trace, f"[ACTION_FAIL] {step.action_type}: {err}")
+            if err in SAFETY_ERROR_CODES:
+                trace.safety_stop = True
+        return ok, err
+
+    def _can_retry_grasp_fail(
+        self,
+        trace: PipelineTrace,
+        step: RobotActionStep,
+        step_err: str,
+        grasp_retry_counts: dict[str, int],
+    ) -> bool:
+        """GRASP_FAIL 시 ScanWorkspace 재촬영 후 동일 track_id당 최대 1회만 재시도를 허용한다."""
+        if step_err != "GRASP_FAIL" or not step.track_id or step.action_type == "scan_pose":
+            return False
+        if grasp_retry_counts.get(step.track_id, 0) >= 1:
+            return False
+        grasp_retry_counts[step.track_id] = 1
+        self._log(trace, f"[GRASP_FAIL_RETRY] '{step.track_id}' 좌표 재스캔 후 1회 재시도")
+        return True
+
+    def _scan_and_sync(
+        self,
+        trace: PipelineTrace,
+        zone: str,
+        run_vlm: bool,
+        allow_pose_fail: bool = False,
+        skip_pose_move: bool = False,
+    ) -> tuple[bool, list[Any], dict[str, dict[str, Any]]]:
+        if not skip_pose_move:
+            pose_action = "scan_front_pose" if zone in ("shelf_front", "front") else "scan_pose"
+            ok, err = self._run_step(
+                trace,
+                RobotActionStep(action_type=pose_action, reason=f"스캔 위치 이동 (zone={zone})"),
+            )
+            if not ok:
+                if allow_pose_fail:
+                    self._log(trace, f"[FRONT_SCAN_SKIP] {pose_action} 생략 ({err})")
+                    return False, [], {}
+                trace.message = f"{pose_action} 이동 실패: {err}"
+                return False, [], {}
+
+        scan_ok, scan_err, products, containers = self._scan_fn(zone, run_vlm)
+        if not scan_ok:
+            if allow_pose_fail:
+                self._log(trace, f"[FRONT_SCAN_SKIP] ScanWorkspace(zone={zone}) 생략 ({scan_err})")
+                return False, [], {}
+            trace.message = f"ScanWorkspace 실패: {scan_err}"
+            self._log(trace, f"[SCAN_FAIL] {scan_err}")
+            return False, [], {}
+
+        self.kg.sync_from_scan(products, containers, observed_zone=zone)
+        self._last_products = list(products)
+        self._log(trace, f"[SCAN:{zone}] 상품 {len(products)}개, 컨테이너 {len(containers)}개 부분관측 동기화 완료")
+        return True, products, self.kg.get_containers()
+
+    def handle_command(self, text: str, source: str = "text") -> PipelineTrace:
+        """자연어 명령을 받아 권한 확인 → 1차 파싱 → STOREPLAN 폐루프 실행을 수행한다."""
+        trace = PipelineTrace(input_text=text, source=source, mode=self.fsm.mode)
+        self._log(trace, f"[INPUT:{source}] '{text}' (mode={self.fsm.mode})")
+
+        # 직전 턴이 부분 품절 확인질문(partial_stock)이었던 경우, 순수 긍정/부정 응답만 즉시 처리
+        # ("농심꺼라도 줘", "포스틱만 줘" 등 품목/브랜드/속성이 포함된 발화는 새 주문으로 재파싱)
+        if self._pending_clarification and self._pending_clarification.get("kind") == "partial_stock":
+            prev_partial = self._pending_clarification
+            low_clean = (text or "").strip().lower().rstrip(".!?")
+            neg_tokens = ("아니", "취소", "안살", "안 살", "괜찮", "됐어", "안받", "안 받", "말아", "싫")
+            pos_tokens = ("응", "네", "예", "그래", "좋아", "오케이", "ok", "남은", "그거라도", "준비된", "줘", "주세요", "받을", "받아갈")
+            new_spec_hints = (
+                "포스틱", "빼빼로", "토마토", "주스", "병음료", "음료", "과자", "담배",
+                "농심", "롯데", "웅진", "파란", "초록", "빨간", "단", "짠", "만",
+            )
+            has_new_spec = any(h in low_clean for h in new_spec_hints)
+            if any(tok in low_clean for tok in neg_tokens) and not has_new_spec:
+                self._pending_clarification = None
+                trace.success = True
+                trace.allowed = True
+                trace.message = "알겠습니다. 주문을 취소했습니다."
+                self._log(trace, "[PARTIAL_CANCELLED] 고객 요청으로 부분 주문 취소")
+                return trace
+            if any(tok in low_clean for tok in pos_tokens) and not has_new_spec and prev_partial.get("original_parsed") is not None:
+                self._pending_clarification = None
+                orig_parsed = prev_partial["original_parsed"]
+                trace.parsed = orig_parsed
+                allowed, reason = self.fsm.check_permission(orig_parsed.intent)
+                trace.allowed = allowed
+                if not allowed:
+                    trace.message = reason
+                    return trace
+                self.fsm.set_task_active(True)
+                try:
+                    return self._run_storeplan_loop(trace, orig_parsed, zone="all", confirm_partial=True)
+                finally:
+                    self.fsm.set_task_active(False)
+            self._pending_clarification = None
+
+        # 1) 1차 LLM 의도 및 슬롯 추출 (대기 중인 확인질문이 있으면 대화 맥락 전달)
+        all_catalog = self.kg.query_catalog_by_slots({"include_remote_auth": True})
+        conv_ctx = ""
+        if self._pending_clarification:
+            prev = self._pending_clarification
+            conv_ctx = (
+                f"직전 사용자 발화='{prev['raw_text']}', "
+                f"로봇 확인질문='{prev['question']}', 후보={prev['candidates']}"
+            )
+        try:
+            if conv_ctx:
+                parsed = self.parser.parse_intent(
+                    text, catalog_candidates=all_catalog, conversation_context=conv_ctx
+                )
+            else:
+                parsed = self.parser.parse_intent(text, catalog_candidates=all_catalog)
+        except Exception as exc:
+            trace.message = f"의도 파싱 실패: {exc}"
+            self._log(trace, f"[PARSE_ERR] {exc}")
+            return trace
+
+        trace.parsed = parsed
+        self._log(trace, f"[PARSE] intent={parsed.intent}, items={len(parsed.items)}")
+
+        # 2) 모드 권한 체크
+        allowed, reason = self.fsm.check_permission(parsed.intent)
+        trace.allowed = allowed
+        if not allowed:
+            trace.message = reason
+            self._log(trace, f"[BLOCKED] {reason}")
+            return trace
+
+        # 3) 명확성·역질문 분기 (1차 LLM 판정 + 온톨로지 관계 추론)
+        if parsed.intent == "clarify":
+            cands = list(parsed.candidate_names)
+            clar_reason = parsed.clarification_reason or "모호하거나 매장 카탈로그와 즉시 일치하지 않는 발화"
+            clar_question = parsed.clarification_question
+            if not cands:
+                slots = parsed.items[0].to_slot_dict() if parsed.items else {}
+                rel = self.kg.infer_ontology_relations(slots, raw_text=text)
+                if rel["match_type"] == "exact":
+                    cands = [c["name"] for c in rel["all_candidates"] if c.get("name")]
+                elif rel["match_type"] == "related":
+                    cands = [c["name"] for c in rel["related_candidates"] if c.get("name")]
+                    clar_reason = f"온톨로지 관계 추론: {', '.join(rel['relation_reasons'][:3])}"
+                if cands:
+                    clar_question = (
+                        f"온톨로지 추론 결과 관련 상품으로 {', '.join(cands)}이(가) 있습니다. "
+                        "이 중 원하시는 상품이 있나요?"
+                    )
+            return self._finish_with_clarification(
+                trace,
+                question=clar_question,
+                reason=clar_reason,
+                candidates=cands,
+                raw_text=text,
+            )
+
+        # 4) 1차 정적 카탈로그 후보 조회
+        if parsed.items:
+            trace.catalog_candidates = self.kg.query_catalog_by_slots(parsed.items[0].to_slot_dict())
+            self._log(
+                trace,
+                f"[KG_STATIC] 1차 후보 {len(trace.catalog_candidates)}건: "
+                f"{[c['name'] for c in trace.catalog_candidates]}",
+            )
+
+        # 5) 작업 실행 시작
+        self.fsm.set_task_active(True)
+        try:
+            intent = parsed.intent
+
+            if intent == "query_stock":
+                self._pending_clarification = None
+                ok, _, _ = self._scan_and_sync(trace, zone="all", run_vlm=False)
+                if not ok:
+                    return trace
+                slots = parsed.items[0].to_slot_dict() if parsed.items else {}
+                sellable = self.kg.query_sellable_by_slots(slots)
+                trace.success = True
+                if not sellable:
+                    trace.message = self._format_stock_notice(parsed, fulfilled=0, total=1)
+                else:
+                    trace.message = f"판매 가능 재고 {len(sellable)}건: {[s['name'] for s in sellable]}"
+                self._log(trace, f"[STOCK] {trace.message}")
+                return trace
+
+            if intent == "remote":
+                self._pending_clarification = None
+                trace.allowed = False
+                trace.message = "원격 모드는 관리자 키 인증(/store/verify_remote_key)을 통해서만 전환할 수 있습니다."
+                self._log(trace, f"[BLOCKED] {trace.message}")
+                return trace
+
+            if intent == "order":
+                if not parsed.items:
+                    return self._finish_with_clarification(
+                        trace,
+                        question="어떤 상품을 찾으시나요? 상품명이나 맛, 색상을 말씀해 주세요.",
+                        reason="주문 상품 조건 누락",
+                        candidates=[],
+                        raw_text=text,
+                    )
+                for item in parsed.items:
+                    slots = item.to_slot_dict()
+                    rel = self.kg.infer_ontology_relations(slots, raw_text=text)
+                    normal_cands = rel["normal_candidates"]
+                    all_cands = rel["all_candidates"]
+
+                    if not normal_cands and any(c.get("requires_remote_auth") for c in all_cands):
+                        self._pending_clarification = None
+                        names = ", ".join(
+                            c["name"] for c in all_cands if c.get("requires_remote_auth") and c.get("name")
+                        )
+                        trace.allowed = False
+                        trace.message = (
+                            f"원격 관리자 인증이 필요한 상품입니다 ({names or '원격 전용'}). "
+                            "원격 제어 전환을 대기합니다."
+                        )
+                        self._log(trace, f"[REMOTE_AUTH_REQUIRED] {trace.message}")
+                        return trace
+
+                    if rel["match_type"] == "related":
+                        rel_names = [c["name"] for c in rel["related_candidates"] if c.get("name")]
+                        if len(rel_names) == 1:
+                            q_msg = f"말씀하신 상품이 '{rel_names[0]}'이(가) 맞나요?"
+                        else:
+                            q_msg = f"말씀하신 내용과 관련된 매장의 상품은 {', '.join(rel_names)}입니다. 어느 상품을 원하시나요?"
+                        return self._finish_with_clarification(
+                            trace,
+                            question=q_msg,
+                            reason=f"온톨로지 관계 추론: {', '.join(rel['relation_reasons'][:3])}",
+                            candidates=rel_names,
+                            raw_text=text,
+                        )
+
+                    if rel["match_type"] == "none":
+                        sellable_names = ", ".join(
+                            str(c["name"])
+                            for c in self.kg.query_catalog_by_slots({})
+                            if c.get("name")
+                        )
+                        return self._finish_with_clarification(
+                            trace,
+                            question=(
+                                f"말씀하신 상품은 매장 카탈로그에서 찾지 못했습니다. "
+                                f"취급 상품({sellable_names or '등록 상품'}) 중 찾으시는 상품을 다시 말씀해 주세요."
+                            ),
+                            reason="온톨로지 카탈로그 미매칭",
+                            candidates=[],
+                            raw_text=text,
+                        )
+
+                    # 단일 상품(quantity=1)에 상품명 미지정 & 제외조건/아무거나 명시가 없는데 2종 이상 매칭되면 확인질문
+                    is_explicit_open = bool(item.exclude) or item.quantity > 1 or any(
+                        kw in text for kw in ("아무", "상관없", "랜덤", "전부", "모두")
+                    )
+                    if len(normal_cands) > 1 and not item.name and not is_explicit_open:
+                        cand_names = [c["name"] for c in normal_cands if c.get("name")]
+                        cond_desc = ", ".join(
+                            f"{k}={v}" for k, v in slots.items() if v and k != "exclude"
+                        )
+                        return self._finish_with_clarification(
+                            trace,
+                            question=f"조건({cond_desc})에 해당하는 상품이 {', '.join(cand_names)} 여러 종 있습니다. 어느 상품을 드릴까요?",
+                            reason=f"온톨로지 다중 후보({cond_desc})",
+                            candidates=cand_names,
+                            raw_text=text,
+                        )
+
+                self._pending_clarification = None
+                return self._run_storeplan_loop(trace, parsed, zone="all")
+
+            if intent in ("inspect", "dispose"):
+                self._pending_clarification = None
+                return self._run_storeplan_loop(trace, parsed, zone="inspect")
+
+            if intent == "inbound":
+                self._pending_clarification = None
+                trace = self._run_storeplan_loop(trace, parsed, zone="inbound")
+                if not trace.success or trace.safety_stop:
+                    return trace
+                # 선(先) 전체 진열 완료 → 후(後) display_area 일괄 검수(VLM 불량 판별) → 불량품만 폐기
+                self._log(trace, "[INBOUND→INSPECT] 전체 진열 완료, 진열대 일괄 검수를 이어서 수행합니다.")
+                inbound_msg = trace.message
+                inspect_parsed = parsed.model_copy(update={"intent": "inspect"})
+                trace = self._run_storeplan_loop(trace, inspect_parsed, zone="inspect")
+                if trace.success:
+                    trace.message = f"{inbound_msg} → 진열대 일괄 검수 완료"
+                return trace
+
+            trace.message = f"지원하지 않는 intent입니다: {intent}"
+            return trace
+        finally:
+            self.fsm.set_task_active(False)
+
+    def _run_storeplan_loop(
+        self,
+        trace: PipelineTrace,
+        parsed: OrderConditions,
+        zone: str,
+        confirm_partial: bool = False,
+    ) -> PipelineTrace:
+        """STOREPLAN 통합 폐루프: 스캔 → 2차 LLM TaskSpec → Subgoal별 BFS → 1스텝 실행 → 재스캔."""
+        reorient_counts: dict[str, int] = {}
+        grasp_retry_counts: dict[str, int] = {}
+        buffer_stack: list[BufferEntry] = []
+
+        total_requested = sum(item.quantity for item in parsed.items) if parsed.intent == "order" else 0
+        checkout_fulfilled = 0
+        last_unfulfillable: str | None = None
+        moved = False
+        exceeded_loops = True
+        skip_next_scan_pose = False
+
+        for cycle_idx in range(1, self.max_rescan_loops + 1):
+            # 입고(inbound) 단계에서는 VLM 없이 좌표/앞뒤만 즉시 스캔하고, 후속 inspect 단계에서 VLM 일괄 검수
+            # camera_orbit_scan(drink_standing reorient) 직후에는 로봇이 90° 측면 촬영 자세이므로 scan_pose 이동 생략
+            ok, _, _ = self._scan_and_sync(
+                trace,
+                zone=zone,
+                run_vlm=(zone != "inbound"),
+                skip_pose_move=skip_next_scan_pose,
+            )
+            skip_next_scan_pose = False
+            moved = True
+            if not ok:
+                return trace
+
+            snap = self.kg.get_world_state_snapshot(display_tiers=self._display_tiers)
+            world_state = self.domain.build_world_state(
+                snap,
+                reorient_counts=reorient_counts,
+                buffer_stack=buffer_stack,
+            )
+            if zone == "inspect" and self.enable_front_scan:
+                has_shelf_drink = any(
+                    p.location.startswith("tier_")
+                    and (
+                        p.robot_product_key in ("drink", "drink_standing", "drink_lying")
+                        or p.yolo_class == "drink_front"
+                    )
+                    for p in world_state.products
+                )
+                if has_shelf_drink:
+                    front_ok, _, _ = self._scan_and_sync(
+                        trace, zone="shelf_front", run_vlm=True, allow_pose_fail=True
+                    )
+                    if front_ok:
+                        snap = self.kg.get_world_state_snapshot(display_tiers=self._display_tiers)
+                        world_state = self.domain.build_world_state(
+                            snap,
+                            reorient_counts=reorient_counts,
+                            buffer_stack=buffer_stack,
+                        )
+            cycle_info: dict[str, Any] = {
+                "cycle": cycle_idx,
+                "observed": [
+                    {
+                        "track_id": p.track_id,
+                        "name": p.name,
+                        "status": p.status,
+                        "is_backside": p.is_backside,
+                        "depth_layer": p.depth_layer,
+                        "location": p.location,
+                        "z_mm": round(p.pose[2], 1) if p.pose_valid else None,
+                    }
+                    for p in world_state.products
+                ],
+            }
+
+            explorer_ctx: dict[str, Any] | None = None
+            if self.scene_explorer is not None:
+                try:
+                    exp_res = self.scene_explorer.explore(parsed, self.kg)
+                    explorer_ctx = exp_res.to_prompt_dict()
+                    cycle_info["explorer_queries"] = exp_res.tool_calls
+                    cycle_info["explorer_summary"] = exp_res.summary
+                    self._log(
+                        trace,
+                        f"[SCENE_EXPLORER] Ask {len(exp_res.tool_calls)}건 ({exp_res.elapsed_ms:.0f}ms): {exp_res.summary}",
+                    )
+                except Exception as exc:
+                    self._log(trace, f"[SCENE_EXPLORER_WARN] {exc}")
+
+            try:
+                if explorer_ctx is not None:
+                    task_spec, sanitize_warnings = self.formalizer.formalize(
+                        parsed, world_state, snap["catalog"], self.domain, explorer_context=explorer_ctx
+                    )
+                else:
+                    task_spec, sanitize_warnings = self.formalizer.formalize(
+                        parsed, world_state, snap["catalog"], self.domain
+                    )
+            except Exception as exc:
+                trace.message = f"TaskFormalizer 오류: {exc}"
+                self._log(trace, f"[FORMALIZE_ERR] {exc}")
+                trace.cycles.append(cycle_info)
+                return trace
+
+            cycle_info["reasoning"] = task_spec.reasoning
+            cycle_info["subgoals"] = [
+                {
+                    "goal_type": sg.goal_type,
+                    "track_id": sg.track_id,
+                    "target": sg.target,
+                    "reason": sg.reason,
+                }
+                for sg in task_spec.subgoals
+            ]
+            cycle_info["unfulfillable_reason"] = task_spec.unfulfillable_reason
+            cycle_info["sanitize_warnings"] = list(sanitize_warnings)
+
+            self._log(
+                trace,
+                f"[STOREPLAN_SPEC] subgoals={len(task_spec.subgoals)} | {task_spec.reasoning or '-'}",
+            )
+            for warn in sanitize_warnings:
+                self._log(trace, f"[SANITIZE_WARN] {warn}")
+
+            last_unfulfillable = task_spec.unfulfillable_reason
+            if not task_spec.subgoals:
+                trace.cycles.append(cycle_info)
+                exceeded_loops = False
+                break
+
+            if parsed.intent == "order" and cycle_idx == 1 and not confirm_partial:
+                checkout_goals = [
+                    sg for sg in task_spec.subgoals
+                    if sg.goal_type == "in_container" and sg.target == "checkout"
+                ]
+                has_discovery = any(
+                    sg.goal_type in ("front_facing", "unblock_layer") for sg in task_spec.subgoals
+                )
+                # 매대에 미확인 뒷면(reorient_count < 1)이나 2층 적재(depth_layer >= 2) 상품이 남아 있으면
+                # 정체를 먼저 확인해야 하므로 성급히 품절 확인질문을 띄우지 않는다.
+                has_unverified_in_world = any(
+                    p.location not in ("checkout", "disposal")
+                    and ((p.is_backside and p.reorient_count < 1) or p.depth_layer >= 2)
+                    for p in world_state.products
+                )
+                if (
+                    0 < len(checkout_goals) < total_requested
+                    and not has_unverified_in_world
+                    and (bool(task_spec.unfulfillable_reason) or not has_discovery)
+                ):
+                    avail_names = [
+                        p.name for sg in checkout_goals
+                        if (p := world_state.get_product(sg.track_id)) is not None and p.name
+                    ]
+                    avail_summary = ", ".join(dict.fromkeys(avail_names)) or "준비 가능한 상품"
+                    reason_note = task_spec.unfulfillable_reason or "일부 상품 재고 부족"
+                    question = (
+                        f"요청하신 상품 중 일부가 품절입니다 ({reason_note}). "
+                        f"준비 가능한 '{avail_summary}' {len(checkout_goals)}개라도 먼저 받으시겠어요?"
+                    )
+                    trace.cycles.append(cycle_info)
+                    if moved:
+                        self._run_step(
+                            trace,
+                            RobotActionStep(action_type="home", reason="부분 품절 고객 확인 대기 홈 복귀"),
+                        )
+                    return self._finish_with_clarification(
+                        trace,
+                        question=question,
+                        reason=reason_note,
+                        candidates=avail_names,
+                        raw_text=parsed.raw_text,
+                        kind="partial_stock",
+                        original_parsed=parsed,
+                    )
+
+            plan = self.planner.plan(world_state, task_spec, self.domain)
+            cycle_info["planned_actions"] = [
+                {
+                    "action_type": s.action_type,
+                    "track_id": s.track_id,
+                    "dest_id": s.dest_id,
+                    "purpose": s.purpose,
+                    "needs_rescan": s.needs_rescan,
+                    "reason": s.reason,
+                }
+                for s in plan.symbolic_actions
+            ]
+            cycle_info["needs_rescan"] = plan.needs_rescan
+            cycle_info["safety_stop_reason"] = plan.stop_reason if plan.safety_stop else ""
+            trace.cycles.append(cycle_info)
+
+            self._log(
+                trace,
+                f"[STOREPLAN_BFS] steps={len(plan.actions)}, rescan={plan.needs_rescan}, "
+                f"solved={plan.solved_subgoals}/{plan.total_subgoals} ({plan.search_ms:.2f}ms)",
+            )
+            if plan.safety_stop:
+                trace.safety_stop = True
+                trace.message = plan.stop_reason
+                self._log(trace, f"[SAFETY_STOP] {plan.stop_reason}")
+                return trace
+
+            if not plan.actions:
+                exceeded_loops = False
+                break
+
+            cur_state = world_state
+            rescan_for_retry = False
+            for step, sym_act in zip(plan.actions, plan.symbolic_actions):
+                step_ok, step_err = self._run_step(trace, step)
+                if not step_ok:
+                    if self._can_retry_grasp_fail(trace, step, step_err, grasp_retry_counts):
+                        rescan_for_retry = True
+                        break
+                    if buffer_stack:
+                        warn = f"버퍼 슬롯에 미복원 상품 {len(buffer_stack)}개가 남아 있습니다."
+                        self._log(trace, f"[BUFFER_REMAINING] {warn}")
+                        trace.message = f"{step_err} ({warn})"
+                    else:
+                        trace.message = step_err
+                    return trace
+
+                # 실제 실행 성공 후에만 상태·카운트·폐기 이력 갱신
+                if sym_act.action_type == "pick_place" and sym_act.dest_id == "disposal":
+                    prod = cur_state.get_product(sym_act.track_id)
+                    reason = (
+                        (prod.disposal_reason if prod and prod.disposal_reason else "")
+                        or (prod.status if prod else "")
+                        or "Unjudgeable"
+                    )
+                    self.kg.record_disposal(sym_act.track_id, reason)
+                elif sym_act.action_type == "pick_place" and sym_act.dest_id == "checkout":
+                    checkout_fulfilled += 1
+                elif sym_act.action_type == "reorient":
+                    reorient_counts[sym_act.track_id] = reorient_counts.get(sym_act.track_id, 0) + 1
+                    if step.product_category == "drink_standing":
+                        skip_next_scan_pose = True
+
+                cur_state = self.domain.apply(cur_state, sym_act)
+                moved_prod = cur_state.get_product(sym_act.track_id)
+                if sym_act.action_type in ("pick_place", "move_to_buffer", "restore_from_buffer"):
+                    self.kg.apply_robot_move(
+                        sym_act.track_id,
+                        sym_act.dest_id,
+                        moved_prod.pose if moved_prod is not None else None,
+                    )
+                buffer_stack = list(cur_state.buffer_stack)
+
+            if rescan_for_retry or plan.needs_rescan:
+                continue
+
+            exceeded_loops = False
+            break
+
+        if exceeded_loops:
+            trace.message = "최대 재스캔 횟수를 초과했습니다."
+            return trace
+
+        if moved:
+            self._run_step(
+                trace,
+                RobotActionStep(action_type="home", reason=f"{parsed.intent} 처리 완료 홈 복귀"),
+            )
+
+        if parsed.intent == "order":
+            if checkout_fulfilled >= total_requested and total_requested > 0:
+                trace.success = True
+                trace.message = self._summarize_completion(
+                    "주문하신 상품 전달을 완료했습니다.", trace.executed_actions
+                )
+            elif checkout_fulfilled > 0 and confirm_partial:
+                trace.success = True
+                trace.message = self._summarize_completion(
+                    f"요청하신 상품 중 준비 가능한 {checkout_fulfilled}개를 전달했습니다.",
+                    trace.executed_actions,
+                )
+            elif checkout_fulfilled > 0:
+                trace.success = False
+                trace.message = self._format_stock_notice(
+                    parsed,
+                    fulfilled=checkout_fulfilled,
+                    total=total_requested,
+                    detail=last_unfulfillable,
+                )
+            else:
+                trace.success = False
+                trace.message = self._format_stock_notice(
+                    parsed,
+                    fulfilled=0,
+                    total=total_requested,
+                    detail=last_unfulfillable,
+                )
+            return trace
+
+        if last_unfulfillable and len(trace.executed_actions) <= 2:
+            trace.success = False
+            trace.message = last_unfulfillable
+            return trace
+
+        trace.success = True
+        if parsed.intent == "inbound":
+            trace.message = self._summarize_completion(
+                "입고 3단 진열대 정리를 완료했습니다.", trace.executed_actions
+            )
+        else:
+            work_actions = [
+                a for a in trace.executed_actions
+                if a.action_type not in ("scan_pose", "home")
+            ]
+            if not work_actions:
+                trace.message = "매대 검수를 완료했습니다. (폐기·뒤집기 대상 없음)"
+            else:
+                trace.message = self._summarize_completion(
+                    "매대 검수 및 폐기 처리를 완료했습니다.", trace.executed_actions
+                )
+        return trace
+
+    @staticmethod
+    def _summarize_completion(prefix: str, actions: list[RobotActionStep]) -> str:
+        """실행된 핵심 로봇 행동들의 reason을 요약해 완료 상황 설명 대사를 생성한다."""
+        details = [
+            a.reason.strip()
+            for a in actions
+            if a.action_type not in ("scan_pose", "home") and a.reason.strip()
+        ]
+        if not details:
+            return prefix
+        return f"{prefix} ({', '.join(details)})"
+
+    def build_ui_snapshot(self) -> dict[str, Any]:
+        """관제 UI(`/store/ui_snapshot`)에 발행할 5개 표준 키 JSON 딕셔너리를 생성한다."""
+        kg_json = self.kg.to_networkx_json()
+        inventory = [
+            {
+                "track_id": str(_get_field(p, "track_id", "")),
+                "name": str(_get_field(p, "product_name", "")),
+                "status": str(_get_field(p, "status", "")),
+                "depth_layer": int(_get_field(p, "depth_layer", 1)),
+            }
+            for p in self._last_products
+        ]
+        return {
+            "mode": self.fsm.mode,
+            "inventory": inventory,
+            "disposal_history": kg_json.get("disposal_history", []),
+            "kg_graph": {
+                "nodes": kg_json.get("nodes", []),
+                "links": kg_json.get("links", []),
+                "stats": kg_json.get("stats", {}),
+            },
+            "agent_log": list(self._agent_logs[-20:]),
+        }

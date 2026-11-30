@@ -105,6 +105,7 @@ products:
     brand: "롯데"
     color: "초록"
     taste: "단맛(초콜릿, 아몬드)"
+    # 비전 확정 정면+두께 치수 2026-11-30: 88 x 162 x 23 mm
     size_mm: 88.0
     width_mm: 88.0
     height_mm: 162.0
@@ -129,6 +130,7 @@ products:
     brand: "농심"
     color: "파랑"
     taste: "짠맛(감자)"
+    # 비전 확정 정면+두께 치수 2026-11-30: 180 x 235 x 57 mm
     size_mm: 180.0
     width_mm: 180.0
     height_mm: 235.0
@@ -163,13 +165,14 @@ products:
   drink:
     yolo_class: "drink_front"
     name: "토마토주스"
-    aliases: ["bottle", "bottle_front", "drink_front", "drink_standing", "토마토주스", "토마토 주스", "음료", "음료수"]
+    aliases: ["bottle", "bottle_front", "drink_front", "drink_standing", "drink_lying", "토마토주스", "토마토 주스", "병음료", "음료", "음료수"]
     category: "bottle"
     display_category: "병음료"
     ontology_class: "Beverage"
     brand: "웅진식품"
     color: "빨강"
     taste: "새콤달콤(토마토)"
+    # 비전 확정 정면 치수 2026-11-30: 63 x 208 mm (원통형, 두께=지름 63)
     size_mm: 63.0
     width_mm: 63.0
     height_mm: 208.0
