@@ -1003,12 +1003,15 @@ class ExecutorNode(Node):
             if apply_depth and self._apply_depth and by < -335.0 and (
                 from_tilted_scan or grasp.category == "pepero_almond"
             ):
-                # 입고상자(Y < -335mm) 스캔(scan_inbound_pose: J6=+145.7°, ry=-158.8°) 시
-                # 3D 핸드아이 편차(-27.5, -27.0, -25.0mm)를 보정하고,
-                # 하향 ZYZ([0, 180, rz])에서 공구 Z축이 -Z(하방)를 향해 발생하는 rz 부호 반전을 바로잡습니다.
-                bx -= 27.5
-                by -= 27.0
-                bz -= 25.0
+                if standing_drink_pick:
+                    # 세운 주스의 앞·뒤 빗나감이 관찰된 Y 보정값(0, -27mm)의 중간값을 적용합니다.
+                    bx -= 5.0
+                    by -= 14.0
+                else:
+                    # 입고상자 바닥 높이 상품은 3D 핸드아이 편차(-27.5, -27.0, -25.0mm)를 보정합니다.
+                    bx -= 27.5
+                    by -= 27.0
+                    bz -= 25.0
                 brz = -90.0 if abs(brz - 90.0) < 1e-6 else (-brz)
 
             def compute_offset_xy_rz(yaw_deg):
@@ -1025,30 +1028,52 @@ class ExecutorNode(Node):
             # 포스틱 등 코너 오프셋 파지 시 바깥쪽 코너가 고공 이동 반경(610mm) 또는 상자 벽을 벗어나면
             # 180° 반대쪽(로봇 몸체 쪽) 코너를 자동 선택합니다.
             if apply_depth and (ox != 0.0 or oy != 0.0) and by < -335.0 and hypot(px, py) > 610.0:
-                alt_brz = (brz + 180.0) % 360.0 - 180.0
+                alt_brz = brz - 180.0 if brz >= 0.0 else brz + 180.0
                 alt_px, alt_py, alt_prz = compute_offset_xy_rz(alt_brz)
                 if hypot(alt_px, alt_py) < hypot(px, py):
                     px, py, prz = alt_px, alt_py, alt_prz
 
             pz = pose[2]
             if apply_depth and self._apply_depth:
-                pz = max(
-                    self._guard.z_min_at(px, py),
-                    bz - grasp.grasp_depth_offset_mm,
-                )
+                # drink_lying의 카탈로그 깊이(15mm)·열림폭(50mm)은 플립존 뚜껑 파지(reorient) 전용이며,
+                # 입고상자에서 누운 주스(bz < -10mm)가 drink_standing(45mm)으로 분류되더라도
+                # 너무 깊이 내려가 바닥을 치지 않도록 Ø63mm 몸통 정중앙 깊이(28mm)를 적용합니다.
+                if standing_drink_pick and by < -335.0:
+                    # 병뚜껑이 RG2 안전 버튼에 닿지 않도록 파지 높이를 올립니다.
+                    pz = max(self._guard.z_min_at(px, py), 55.0, bz - 5.0)
+                else:
+                    if grasp.category in ("drink_lying", "drink_standing") and by < -335.0 and bz < -10.0:
+                        depth_off = 28.0
+                    elif grasp.category == "drink_lying":
+                        depth_off = 28.0
+                    else:
+                        depth_off = grasp.grasp_depth_offset_mm
+                    pz = max(
+                        self._guard.z_min_at(px, py),
+                        bz - depth_off,
+                    )
             return self._checked_pose([px, py, pz, prz])
 
+        standing_drink_pick = (
+            grasp.category in ("drink_lying", "drink_standing", "drink")
+            and source_z >= (15.0 if not (from_tilted_scan and goal["target_pose"][1] < -335.0) else 0.0)
+        )
         target = apply_pick_offset(target, apply_depth=True)
         destination = apply_pick_offset(self._checked_pose(goal["dest_pose"]))
         dest_base_z = destination[2]
-        if grasp.place_z_offset_mm > 0.0:
-            place_z = dest_base_z + grasp.place_z_offset_mm
+        effective_place_offset = (
+            160.0 if (standing_drink_pick and grasp.place_z_offset_mm == 0.0) else grasp.place_z_offset_mm
+        )
+        if effective_place_offset > 0.0:
+            place_z = dest_base_z + effective_place_offset
             if place_z > self._guard.bounds["z_max"]:
                 raise ReorientPlanningError("OUT_OF_REACH", "투하 높이가 작업 범위를 벗어났습니다.")
             destination = self._checked_pose([
                 destination[0], destination[1], place_z, destination[3],
             ])
         transit_z = self._guard.safe_transit_z(max(source_z, dest_base_z))
+        if standing_drink_pick:
+            transit_z = min(self._guard.bounds["z_max"], max(transit_z, 260.0))
         if grasp.pick_transit_z_mm is not None:
             transit_z = min(self._guard.bounds["z_max"], max(transit_z, grasp.pick_transit_z_mm))
         if destination[2] > transit_z:
@@ -1094,28 +1119,48 @@ class ExecutorNode(Node):
                 d_j6 = t_j6 + ((d_pose[3] - t_pose[3] + 180.0) % 360.0 - 180.0)
             return cur_j6, t_j6, d_j6
 
+        def j6_transition_ok(t_pose, d_pose, j6_vals):
+            if not all(self._guard.check_j6_limit(j6) for j6 in j6_vals):
+                return False
+            # 이송(abv_t -> abv_d) 직선 보간 중 최단 각도 회전(|Δrz|<=180°)으로 인한 J6 한계 초과도 사전 차단합니다.
+            t_j6 = j6_vals[-3] if len(j6_vals) >= 4 else j6_vals[1]
+            delta_rz = wrap_rz(d_pose[3] - t_pose[3])
+            return self._guard.check_j6_limit(t_j6 + delta_rz)
+
         j6_values = predict_transfer_j6(target, destination)
-        if not all(self._guard.check_j6_limit(j6) for j6 in j6_values):
+        if not j6_transition_ok(target, destination, j6_values):
             # 대칭 2핑거 그리퍼가 180° 반대 꼭짓점(|rz|>90°) 또는 입고상자(Y<-335mm) 편향 위치에서
-            # J6 한계를 넘을 때 ±180° 등가 파지 각도를 시도합니다.
-            if (grasp.pick_yaw_offset_deg != 0.0 and abs(target[3]) > 90.0) or target[1] < -335.0:
-                for shift in (-180.0, 180.0):
-                    alt_t = [*target[:3], wrap_rz(target[3] + shift)]
-                    for alt_d in (destination, [*destination[:3], wrap_rz(destination[3] + shift)]):
+            # J6 한계를 넘을 때 target/destination ±180° 등가 파지 각도 조합을 시도합니다.
+            if (grasp.pick_yaw_offset_deg != 0.0 and (abs(target[3]) > 90.0 or target[1] < -335.0)) or target[1] < -335.0:
+                t_cands = [target] + [[*target[:3], wrap_rz(target[3] + s)] for s in (-180.0, 180.0)]
+                d_cands = [destination] + [[*destination[:3], wrap_rz(destination[3] + s)] for s in (-180.0, 180.0)]
+                found = False
+                for alt_t in t_cands:
+                    for alt_d in d_cands:
                         alt_j6 = predict_transfer_j6(alt_t, alt_d)
-                        if all(self._guard.check_j6_limit(j6) for j6 in alt_j6):
+                        if j6_transition_ok(alt_t, alt_d, alt_j6):
                             target, destination, j6_values = alt_t, alt_d, alt_j6
+                            found = True
                             break
-                    if all(self._guard.check_j6_limit(j6) for j6 in j6_values):
+                    if found:
                         break
-        if not all(self._guard.check_j6_limit(j6) for j6 in j6_values):
+        if not j6_transition_ok(target, destination, j6_values):
             raise TaskFailure("J6_LIMIT_VIOLATION", True)
 
-        transfer_force = (
-            grasp.pick_grasp_force_n if grasp.pick_grasp_force_n is not None else grasp.grasp_force_n
-        )
-        open_args = (grasp.open_width_mm, transfer_force)
-        move_args = (grasp.grasp_width_mm, transfer_force)
+        # drink_lying의 50mm/0mm/40N은 플립존 뚜껑 굴리기(reorient) 전용이므로,
+        # 일반 이송(pick_place) 시에는 Ø63mm 몸통 파지 규격(85mm / 20mm / 40N)을 사용합니다.
+        if grasp.category == "drink_lying":
+            transfer_open = 85.0 if not goal.get("grasp_width_mm") else grasp.open_width_mm
+            transfer_width = 20.0 if not goal.get("grasp_width_mm") else grasp.grasp_width_mm
+            transfer_force = 40.0 if not goal.get("grasp_force_n") else grasp.grasp_force_n
+        else:
+            transfer_open = grasp.open_width_mm
+            transfer_width = grasp.grasp_width_mm
+            transfer_force = (
+                grasp.pick_grasp_force_n if grasp.pick_grasp_force_n is not None else grasp.grasp_force_n
+            )
+        open_args = (transfer_open, transfer_force)
+        move_args = (transfer_width, transfer_force)
         above_target = self._checked_pose([*target[:2], transit_z, target[3]])
         above_destination = self._checked_pose([*destination[:2], transit_z, destination[3]])
         if outer_dest_tilt:

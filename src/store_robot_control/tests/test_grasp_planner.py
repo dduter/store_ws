@@ -184,10 +184,10 @@ def test_product_back_safe_fallback(planner):
     assert plan.vertical_edge_offset_mm == 65.0
 
 @pytest.mark.parametrize("key, category, mode, open_w, grasp_w, force_n, depth", [
-    ("drink", "drink", "camera_orbit_scan", 80.0, 45.0, 35.0, 45.0),
-    ("drink_front", "drink", "camera_orbit_scan", 80.0, 45.0, 35.0, 45.0),
-    ("토마토주스", "drink", "camera_orbit_scan", 80.0, 45.0, 35.0, 45.0),
-    ("drink_standing", "drink_standing", "camera_orbit_scan", 80.0, 45.0, 35.0, 45.0),
+    ("drink", "drink", "camera_orbit_scan", 85.0, 20.0, 40.0, 45.0),
+    ("drink_front", "drink", "camera_orbit_scan", 85.0, 20.0, 40.0, 45.0),
+    ("토마토주스", "drink", "camera_orbit_scan", 85.0, 20.0, 40.0, 45.0),
+    ("drink_standing", "drink_standing", "camera_orbit_scan", 85.0, 20.0, 40.0, 45.0),
     ("drink_lying", "drink_lying", "long_axis_roll_90", 50.0, 0.0, 40.0, 15.0),
 ])
 def test_tomato_juice_profiles(planner, key, category, mode, open_w, grasp_w, force_n, depth):

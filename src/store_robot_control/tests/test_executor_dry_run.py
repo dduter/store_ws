@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 import rclpy
@@ -15,7 +16,7 @@ from store_interfaces.action import ExecuteRobotTask
 
 from store_robot_control.core.safety_guard import SafetyGuard
 from store_robot_control.hardware.dsr_interface import DoosanRobotInterface, MotionUnreachableError
-from store_robot_control.nodes.executor_node import ExecutorNode
+from store_robot_control.nodes.executor_node import ExecutorNode, TaskFailure
 from conftest import make_test_config_dir
 
 
@@ -1482,3 +1483,211 @@ def test_pick_place_after_scan_inbound_pose_unwinds_j6(node, target_rz, monkeypa
     assert abs(node._robot.get_current_joints()[5]) <= 150.0
     assert poses[0] == pytest.approx([231.35, -486.09, -129.22, -target_rz])
     assert grips == [(84.0, 10.0)]
+
+
+def test_postick_inbound_selects_inner_corner_and_equivalent_dest_rz(node, monkeypatch):
+    # 실기 로그 재현: scan_inbound_pose 직후 postick target=[238.45, -472.77, -51.93, -40.94] -> 안쪽 코너 + 등가 dest rz(+135°)
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    poses = []
+    orig_move = node._robot.move_linear_4d
+    monkeypatch.setattr(
+        node._robot, "move_linear_4d", lambda p, *a, **k: (poses.append(list(p)), orig_move(p, *a, **k))[1],
+    )
+    assert run_goal(node, GoalHandle("scan_inbound_pose")).success
+    pick_res = run_goal(node, GoalHandle(
+        "pick_place",
+        target=[238.45, -472.77, -51.93, -40.94],
+        destination=[275.1, 0.1, 15.0, 0.0],
+        category="postick",
+    ))
+    assert pick_res.success, pick_res.error_code
+    # poses[0]은 scan_inbound_pose에서 Z=260 수직 상승, poses[1]이 실제 파지 하강점(안쪽 코너 +175.94°)
+    assert hypot(poses[1][0], poses[1][1]) < 610.0
+    assert poses[1][3] == pytest.approx(175.94)
+    assert pick_res.final_pose[3] == pytest.approx(135.0)
+
+
+@pytest.mark.parametrize(("source_z", "expected_pick_z"), [(51.31, 55.0), (64.0, 59.0)])
+def test_standing_drink_pick_inbound_to_flip_zone(node, monkeypatch, source_z, expected_pick_z):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    assert run_goal(node, GoalHandle("scan_inbound_pose")).success
+
+    poses = {}
+    linear_move = Mock(wraps=node._move_linear)
+    monkeypatch.setattr(node, "_move_linear", linear_move)
+    soft_place = Mock()
+    monkeypatch.setattr(node._robot, "soft_place_linear_4d", soft_place)
+    original_step = node._step
+
+    def record_step(handle, stage, index, total, command, *args):
+        if stage in ("descend", "lift", "transit", "place"):
+            poses[stage] = list(args[-1])
+        return original_step(handle, stage, index, total, command, *args)
+
+    monkeypatch.setattr(node, "_step", record_step)
+    result = run_goal(node, GoalHandle(
+        "pick_place",
+        target=[237.13, -491.55, source_z, 0.0],
+        destination=[275.1, 0.1, 15.0, 0.0],
+        category="drink_standing",
+    ))
+
+    assert result.success, result.error_code
+    assert poses["descend"][:3] == pytest.approx([232.13, -505.55, expected_pick_z])
+    assert poses["lift"][2] == pytest.approx(260.0)
+    assert poses["transit"][2] == pytest.approx(260.0)
+    assert poses["place"][2] == pytest.approx(15.0 + 160.0)
+    assert linear_move.call_args_list[-2].args[0] == poses["place"]
+    assert linear_move.call_args_list[-1].args[0][2] == pytest.approx(260.0)
+    soft_place.assert_not_called()
+
+
+@pytest.mark.parametrize(("category", "target"), [
+    ("pepero_almond", [258.85, -459.09, -89.22, -32.87]),
+    ("postick", [238.45, -472.77, -51.93, -40.94]),
+    ("drink_lying", [249.57, -466.57, -57.02, -50.8]),
+    ("drink_standing", [249.57, -466.57, -57.02, -50.8]),
+])
+def test_nonstanding_pick_place_does_not_use_compliance(node, monkeypatch, category, target):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    assert run_goal(node, GoalHandle("scan_inbound_pose")).success
+    soft_place = Mock()
+    monkeypatch.setattr(node._robot, "soft_place_linear_4d", soft_place)
+    result = run_goal(node, GoalHandle(
+        "pick_place", target=target, destination=[275.1, 0.1, 15.0, 0.0], category=category,
+    ))
+    assert result.success, result.error_code
+    soft_place.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["contact", "transient", "canceled", "finished", "early_finished", "timeout"])
+def test_soft_place_linear_4d_mock_api(monkeypatch, capsys, outcome):
+    from store_robot_control.hardware import dsr_interface
+
+    robot = DoosanRobotInterface(
+        "dsr01", "m0609", "", "", [275.1, 0.1, 220.0, 0.0, 180.0, 0.0],
+        [0.0] * 6, dry_run=True,
+    )
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(dsr_interface, "sleep", advance)
+    monkeypatch.setattr(dsr_interface, "monotonic", lambda: now)
+    api = Mock(DR_BASE=0, DR_MV_MOD_ABS=0)
+    api.task_compliance_ctrl.return_value = 0
+    api.release_compliance_ctrl.return_value = 0
+    api.amovel.return_value = 0
+    api.move_stop.return_value = 0
+
+    def check_motion():
+        if (outcome == "finished" or (outcome == "transient" and now >= 0.5)
+                or (outcome == "early_finished" and now >= 0.1)):
+            return 0
+        return 2
+
+    api.check_motion.side_effect = check_motion
+    robot._dry_run = False
+    robot._api = api
+    robot._posx = tuple
+    forces = iter([5.0, 6.0, 7.0, 14.0, 6.0, 14.0, 14.0, 14.0]
+                  if outcome == "contact" else [5.0, 6.0, 7.0, 14.0])
+    sampled_after_settle = []
+
+    def read_force(*, ref):
+        assert api.amovel.called
+        fz = 30.0
+        if now >= 0.35:
+            fz = next(forces, 6.0)
+            sampled_after_settle.append((now, fz))
+        return [0.0, 0.0, fz, 0.0, 0.0, 0.0]
+
+    api.get_tool_force.side_effect = read_force
+
+    def stop_check():
+        if outcome == "canceled" and api.amovel.called:
+            raise TaskFailure("CANCELED", True)
+
+    pose = [275.1, 0.1, 165.0, 0.0]
+    log = Mock()
+    if outcome == "canceled":
+        with pytest.raises(TaskFailure) as exc:
+            robot.soft_place_linear_4d(pose, stop_check=stop_check)
+        assert exc.value.code == "CANCELED"
+        assert exc.value.stopped_for_safety
+    elif outcome == "timeout":
+        with pytest.raises(RuntimeError, match="15초"):
+            robot.soft_place_linear_4d(pose, stop_check=stop_check)
+    else:
+        robot.soft_place_linear_4d(pose, stop_check=stop_check, log_fn=log if outcome == "contact" else None)
+
+    assert api.mock_calls[:2] == [
+        call.task_compliance_ctrl(stx=[3000, 3000, 300.0, 200, 200, 200]),
+        call.amovel((275.1, 0.1, 165.0, 0.0, 180.0, 0.0), vel=10.0, acc=10.0, ref=0, mod=0),
+    ]
+    if outcome in ("transient", "finished", "early_finished"):
+        api.move_stop.assert_not_called()
+        diagnostic = capsys.readouterr().out
+        assert "stop_reason=motion_done" in diagnostic
+        assert "last_fz=" in diagnostic
+        assert "elapsed=" in diagnostic
+        if outcome == "transient":
+            assert "baseline_fz=6.0" in diagnostic
+            assert "delta_fz=0.0" in diagnostic
+        else:
+            assert "baseline_fz=None" in diagnostic
+        if outcome == "finished":
+            assert now >= 0.35
+        elif outcome == "early_finished":
+            assert now < 0.35
+    else:
+        api.move_stop.assert_called_once_with(stop_mode=1)
+        assert api.mock_calls[-2] == call.move_stop(stop_mode=1)
+    api.release_compliance_ctrl.assert_called_once_with()
+    assert api.mock_calls[-1] == call.release_compliance_ctrl()
+    if outcome == "contact":
+        times, values = zip(*sampled_after_settle)
+        assert times[0] >= 0.35
+        assert times == pytest.approx([times[0] + i * 0.02 for i in range(8)])
+        assert values == (5.0, 6.0, 7.0, 14.0, 6.0, 14.0, 14.0, 14.0)
+        assert now == pytest.approx(times[-1] + 0.1)
+        log.assert_called_once()
+        diagnostic = log.call_args.args[0]
+        assert "stop_reason=force" in diagnostic
+        assert "baseline_fz=6.0 trigger_fz=14.0 delta_fz=8.0" in diagnostic
+        assert f"elapsed={times[-1]:.3f}s" in diagnostic
+
+
+def test_soft_place_stop_uses_driver_service_without_api_wrapper(monkeypatch):
+    from rclpy.task import Future
+
+    robot = DoosanRobotInterface(
+        "dsr01", "m0609", "", "", [275.1, 0.1, 220.0, 0.0, 180.0, 0.0],
+        [0.0] * 6, dry_run=True,
+    )
+    monkeypatch.setitem(sys.modules, "dsr_msgs2.srv", SimpleNamespace(
+        MoveStop=SimpleNamespace(Request=SimpleNamespace),
+    ))
+    spin = Mock()
+    monkeypatch.setattr(rclpy, "spin_until_future_complete", spin)
+    dsr_node = Mock()
+    robot._api = SimpleNamespace(g_node=dsr_node, _srv_name_prefix="dsr_controller2/", DR_QSTOP=1)
+    client = dsr_node.create_client.return_value
+    client.wait_for_service.return_value = True
+    future = Future()
+    future.set_result(SimpleNamespace(success=True))
+    client.call_async.return_value = future
+
+    robot._soft_place_stop_command()()
+
+    assert dsr_node.create_client.call_args.args[1] == "dsr_controller2/motion/move_stop"
+    assert client.call_async.call_args.args[0].stop_mode == 1
+    spin.assert_called_once_with(dsr_node, future, timeout_sec=1.0)

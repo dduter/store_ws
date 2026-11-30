@@ -95,7 +95,7 @@ class RG2Gripper:
     def is_grip_detected(self) -> bool:
         return self.get_status_bits()["grip_detected"]
 
-    def wait_until_idle(self, timeout_sec=3.0) -> bool:
+    def wait_until_idle(self, timeout_sec=5.0) -> bool:
         deadline = monotonic() + timeout_sec
         while self.get_status_bits()["busy"]:
             remaining = deadline - monotonic()

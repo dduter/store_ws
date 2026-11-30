@@ -47,7 +47,7 @@ def generate_launch_description():
             package="store_llm_agent", executable="orchestrator", output="screen",
             parameters=[{
                 "inbound_flip_zone_trial": True,
-                "action_timeout_sec": 90.0,
+                "action_timeout_sec": 180.0,
                 "employee_timeout_sec": 120.0,
             }],
             condition=IfCondition(LaunchConfiguration("inbound_flip_zone_trial")),

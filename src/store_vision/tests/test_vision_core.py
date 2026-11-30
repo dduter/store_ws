@@ -337,7 +337,7 @@ def test_perception_node_scan_split_stages():
     ('pepero', 'pepero_almond_front', 'paper_box', 84.0),
     ('PEPERO', 'pepero_almond_front', 'paper_box', 84.0),
     ('postick_front', 'postick_front', 'snack_bag', 0.0),
-    ('drink_front', 'drink_front', 'bottle', 45.0),
+    ('drink_front', 'drink_front', 'bottle', 20.0),
     ('product_back', 'product_back', 'product_back', 40.0),
     ('ciga', 'ciga', 'ciga', 15.0),
     ('cigarette_mock', 'ciga', 'ciga', 15.0),
@@ -494,9 +494,9 @@ def test_d435i_vest_estop_on_yolo(name, confidence, enabled, stopped):
     ('all', 'unknown', [10, 10, 190, 245], True, 'postick', 0.0),
     ('all', 'product_back', [10, 10, 73, 218], True, 'drink_lying', 0.0),
     ('all', 'product_back', [10, 10, 40, 110], True, 'product_back', 40.0),
-    ('front', 'product_back', [10, 10, 73, 218], True, 'drink_standing', 45.0),
+    ('front', 'product_back', [10, 10, 73, 218], True, 'drink_standing', 20.0),
     ('shelf_front', 'drink', [10, 10, 218, 73], False, 'drink_lying', 0.0),
-    ('all', 'drink_front', [10, 10, 73, 73], False, 'drink_standing', 45.0),
+    ('all', 'drink_front', [10, 10, 73, 73], False, 'drink_standing', 20.0),
 ])
 def test_scan_detection_classification_and_reference(zone, name, bbox, backside, expected, width):
     from threading import Lock

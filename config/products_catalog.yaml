@@ -71,9 +71,9 @@ categories:
   drink_standing:
     display_name: "토마토주스 (세워짐 · 측면 스캔)"
     reorient_mode: "camera_orbit_scan"
-    open_width_mm: 80.0
-    grasp_width_mm: 45.0
-    grasp_force_n: 35.0
+    open_width_mm: 85.0
+    grasp_width_mm: 20.0
+    grasp_force_n: 40.0
     grasp_depth_offset_mm: 45.0
   drink_lying:
     display_name: "토마토주스 (누워짐 · 뚜껑 파지)"
@@ -176,9 +176,9 @@ products:
     sweetness_rank: 2
     requires_remote_auth: false
     reorient_mode: "camera_orbit_scan"
-    open_width_mm: 80.0
-    grasp_width_mm: 45.0
-    grasp_force_n: 35.0
+    open_width_mm: 85.0
+    grasp_width_mm: 20.0
+    grasp_force_n: 40.0
     grasp_depth_offset_mm: 45.0
   ciga:
     yolo_class: "ciga"

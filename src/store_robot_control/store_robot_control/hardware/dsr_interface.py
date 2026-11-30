@@ -1,5 +1,5 @@
 from math import acos, cos, degrees, dist, isfinite, radians, sin
-from time import monotonic
+from time import monotonic, sleep
 
 
 class MotionUnreachableError(RuntimeError):
@@ -123,6 +123,7 @@ class DoosanRobotInterface:
         self._pose = self._home_cartesian.copy()
         self._joints = list(map(float, home_joint_deg))
         self._dry_run = dry_run
+        self._soft_place_stop_client = None
         if not dry_run:
             self._api = load_dsr_api(robot_id, robot_model, dsr_node)
 
@@ -282,6 +283,119 @@ class DoosanRobotInterface:
             mod=self._api.DR_MV_MOD_ABS,
         ), "movel")
         self.verify_cartesian_arrival(pose)
+
+    def _soft_place_stop_command(self):
+        api = self._api
+        # 설치된 DSR_ROBOT2에 래퍼가 없으면 동일한 드라이버 서비스를 사용합니다.
+        if hasattr(api, "move_stop"):
+            return lambda: self._check_result(api.move_stop(stop_mode=1), "move_stop")
+
+        import rclpy
+        from dsr_msgs2.srv import MoveStop
+
+        node = api.g_node
+        if self._soft_place_stop_client is None:
+            self._soft_place_stop_client = node.create_client(
+                MoveStop, f"{api._srv_name_prefix}motion/move_stop",
+            )
+        client = self._soft_place_stop_client
+        if not client.wait_for_service(timeout_sec=1.0):
+            raise RuntimeError("Doosan move_stop 서비스를 사용할 수 없습니다.")
+
+        def stop():
+            request = MoveStop.Request()
+            request.stop_mode = api.DR_QSTOP
+            future = client.call_async(request)
+            rclpy.spin_until_future_complete(node, future, timeout_sec=1.0)
+            response = future.result() if future.done() else None
+            if response is None or not response.success:
+                raise RuntimeError("Doosan move_stop 서비스에서 정지 성공을 확인하지 못했습니다.")
+
+        return stop
+
+    def soft_place_linear_4d(self, pose_4d, vel=10.0, acc=10.0, *,
+                             force_threshold_n=8.0, stiffness_z=300.0, stop_check=None, log_fn=None):
+        pose = [*pose_4d[:3], 0.0, 180.0, pose_4d[3]]
+        if self._dry_run:
+            self.move_linear_6d(pose, vel, acc)
+            return
+
+        api = self._api
+        stop = self._soft_place_stop_command()
+
+        def read_fz():
+            force = self._six_values(api.get_tool_force(ref=api.DR_BASE), "get_tool_force")
+            return force[2]
+
+        samples = []
+        baseline_fz = None
+        hits = 0
+        motion_seen = False
+        motion_requested = False
+        failure = None
+        try:
+            self._check_result(api.task_compliance_ctrl(
+                stx=[3000, 3000, float(stiffness_z), 200, 200, 200],
+            ), "task_compliance_ctrl")
+            if stop_check is not None:
+                stop_check()
+            motion_requested = True
+            self._check_result(api.amovel(
+                self._posx(pose), vel=vel, acc=acc, ref=api.DR_BASE,
+                mod=api.DR_MV_MOD_ABS,
+            ), "amovel")
+            started = monotonic()
+            while True:
+                if stop_check is not None:
+                    stop_check()
+                elapsed = monotonic() - started
+                if elapsed >= 15.0:
+                    raise RuntimeError("Doosan 소프트 랜딩 동작 시간이 15초를 초과했습니다.")
+                fz = read_fz()
+                status = api.check_motion()
+                if status not in (0, 1, 2):
+                    raise RuntimeError(f"Doosan check_motion 상태 조회 실패 (반환값 {status})")
+                if status == 0 and (elapsed >= 0.35 or motion_seen):
+                    stop_reason = "motion_done"
+                    break
+                motion_seen |= status != 0
+                if elapsed >= 0.35:
+                    if baseline_fz is None:
+                        samples.append(fz)
+                        if len(samples) == 3:
+                            baseline_fz = sum(samples) / len(samples)
+                    else:
+                        hits = hits + 1 if abs(fz - baseline_fz) >= force_threshold_n else 0
+                        if hits >= 3:
+                            stop()
+                            sleep(0.1)
+                            stop_reason = "force"
+                            break
+                sleep(0.02)
+        except BaseException as exc:
+            failure = exc
+            if motion_requested:
+                try:
+                    stop()
+                    sleep(0.1)
+                except Exception as stop_error:
+                    exc.add_note(str(stop_error))
+            raise
+        finally:
+            try:
+                self._check_result(api.release_compliance_ctrl(), "release_compliance_ctrl")
+            except Exception as release_error:
+                if failure is None:
+                    raise
+                failure.add_note(str(release_error))
+
+        delta_fz = abs(fz - baseline_fz) if baseline_fz is not None else None
+        fz_label = "trigger_fz" if stop_reason == "force" else "last_fz"
+        log = print if log_fn is None else log_fn
+        log(
+            f"소프트 랜딩 stop_reason={stop_reason} elapsed={elapsed:.3f}s "
+            f"baseline_fz={baseline_fz} {fz_label}={fz} delta_fz={delta_fz}"
+        )
 
     def verify_cartesian_arrival(self, pose: list[float]):
         actual = self.get_current_pose_6d()

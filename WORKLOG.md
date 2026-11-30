@@ -1504,3 +1504,124 @@
 ## 2026-11-30 14:08 — 입고상자 비전 인식→파지→플립존 이송 실기 성공 확인
 
 - **실기 결과**: `inbound_flip_zone_trial:=true`, `dry_run:=false` 환경에서 직원 모드 전환 후 `"아몬드 빼빼로 정리해줘"` 실행 → 비전이 삐뚤어진 아몬드 빼빼로(`[249.86, -466.44, -91.27, -34.49°]`)를 실시간 인식하고 손목 회전·파지·플립존 이송(`[275.12, 0.10, 125.06]`)까지 `success=True, error_code=OK`로 완료 확인.
+
+## 2026-11-30 14:20 — 포스틱 입고상자 코너 180° 안쪽 전환 버그 및 직선 이송 J6 전환 검사 수정
+
+- **실기 증상**: `14:17:38` 포스틱 실행(`target=[238.45, -472.77, -51.93, -40.94]`)에서 `J6_LIMIT_VIOLATION` 발생.
+- **원인 (실기 `ikin` 조회)**:
+  1. `executor_node.py`의 안쪽 코너 반전식 `(brz + 180.0) % 360.0 - 180.0`이 수학적으로 `wrap180(brz + 180)`이 아니라 `wrap180(brz)` 그대로 반환해 바깥쪽 코너 `(192.9, -635.0)`(`r=663.7 mm`, `Z=260 mm`에서 `J6=+282.37°`)으로 계속 시도함.
+  2. 이송(`abv_t -> abv_d`) 시 `destination`만 단독 `±180°` 전환(`-45° -> +135°`)하는 조합 및 직선 보간 `Δrz` J6 한계 검사가 빠져 있었음.
+- **수정 (`executor_node.py`)**:
+  - `alt_brz = brz - 180.0 if brz >= 0.0 else brz + 180.0`로 수정해 안쪽 코너 `(229.0, -364.5)`(`J6=+117.22°`) 선택.
+  - `j6_transition_ok()`로 이송 중 `Δrz` J6 한계까지 사전 검증하고, `(target, destination)` 4가지 `±180°` 등가 조합 중 연속성이 맞는 조합(`dest rz=+135°`, `J6=+116.04°`) 자동 선택.
+- **검증**: `colcon build --symlink-install --packages-select store_robot_control` 성공, 격리 pytest **467 passed**.
+
+## 2026-11-30 14:38 — 포스틱 입고→플립존 실기 이송 확인 및 90s 액션 타임아웃(180s) 보완
+
+- **실기 결과**: `yolo-detection-noestop` 단독 실행 후 `"포스틱 정리해줘"` 실행 → 입고상자 내 포스틱 파지 및 플립존 상공(`[350.18, -113.89, 237.69]`)까지 정상 이동했으나, 저속(`vel=20.0`) 이동 중 `orchestrator`의 `action_timeout_sec: 90.0`이 먼저 만료되어 `CANCELED`로 종료됨.
+- **조치**: `src/store_bringup/launch/store_bot.launch.py`의 `action_timeout_sec`를 `90.0 → 180.0`으로 확대.
+
+## 2026-11-30 14:44 — 누운/세운 토마토주스 입고상자 이송(몸통 파지 80mm·높이 +240mm) 보강
+
+- **수정 내용**:
+  - `executor_node.py`: `drink_lying`의 카탈로그 값(`50mm / 0mm / 40N / depth 15mm`)은 플립존 뚜껑 굴리기(`reorient`) 전용으로 보존하고, `pick_place`(이송) 시에만 `Ø63 mm` 몸통 파지 규격(`open 80mm / grasp 45mm / 35N / depth 28mm`)을 사용하도록 분기.
+  - `pipeline_engine.py`: 세운 토마토주스(`208 mm`)까지 입고상자 후보로 허용하도록 `z_range` 상한을 `floor + 240.0 mm`(`+125 mm`)로 확장.
+- **검증**: `colcon build` 성공, 격리 pytest **467 passed + E2E 5 passed**.
+
+## 2026-11-30 14:48 — 누운 토마토주스 파지 깊이 28mm 고정 및 RG2 정지 타임아웃 5초 확대
+
+- **실기 증상**: 누운 주스(`[249.57, -466.57, -57.02, -50.8]`)가 `drink_standing`으로 분류되며 `grasp_depth_offset_mm=45.0`이 적용되어 `Z=-127.0 mm`까지 과하강함. 또한 플립존 해제 시 RG2 `wait_until_idle(3.0s)` 타임아웃 발생.
+- **수정**:
+  - `executor_node.py`: 입고상자 내 `drink_lying`/`drink_standing` 중 누운 주스(`bz < -10.0 mm`)는 항상 몸통 정중앙 깊이(`28.0 mm`, `Z≈-110 mm`)로 파지하도록 수정.
+  - `rg2_gripper.py`: `wait_until_idle(timeout_sec=5.0)`으로 확대.
+- **검증**: `colcon build --symlink-install --packages-select store_robot_control` 성공, `pytest src/store_robot_control/tests` **344 passed**.
+
+## 2026-11-30 14:53 — 토마토주스 몸통 이송 파지폭 20mm·최대 파지력 40N·열림폭 85mm 강화
+
+- **피드백**: 530~550g 토마토주스 PET가 45mm / 35N 설정에서 미끄러져 잡히지 않음.
+- **수정**:
+  - `config/products_catalog.yaml` (`drink_standing`, `products.drink`) 및 `executor_node.py` (`drink_lying` `pick_place` 분기): `open_width_mm: 85.0`, `grasp_width_mm: 20.0`, `grasp_force_n: 40.0`(RG2 최대 힘)으로 강화 (`drink_lying` `reorient` 뚜껑 50mm/0mm/40N 설정 유지).
+  - `test_grasp_planner.py`, `test_vision_core.py`: 기대값 동기화.
+- **검증**: `colcon build` 성공, 격리 pytest **467 passed**.
+
+## 2026-11-30 14:56 — 누운 토마토주스 입고→플립존 실기 성공 확인
+
+- **실기 결과**: `85mm / 20mm / 40N`, 깊이 `28mm` 적용 후 `"토마토주스 정리해줘"` 실행 → 입고상자 내 누운 토마토주스 파지 및 플립존 이송 완료 확인.
+
+## 2026-11-30 14:58 — 세운 토마토주스 이송 시 상자 턱/데스크 충돌 방지 안전 높이(transit 240mm · place +150mm) 적용
+
+- **수정 내용 (`executor_node.py`)**: 누운 주스가 `drink_standing`으로 분류되더라도 오작동하지 않도록, 카탈로그가 아닌 **실제 표면 높이(`source_z >= 0 mm`, 세워진 주스)**인 경우에만 `transit_z = 240.0 mm`와 `place_z = dest_base_z + 150.0 mm`를 자동 적용하도록 분기.
+- **검증**: `colcon build --symlink-install --packages-select store_robot_control` 성공, `pytest src/store_robot_control/tests` **344 passed**.
+
+## 2026-11-30 15:04 — 세운 토마토주스 입고 파지 XY(-15mm, 0mm) 및 뚜껑 충돌 방지 하한(Z>=28mm) 보정
+
+- **실기 증상**: 세운 주스(`[242.80, -485.33, +51.31]`)에 바닥 오프셋(`-27.5, -27.0, -25.0`)과 `depth=45mm`가 적용되며 뒤쪽(`Y=-513.1mm`)·과하강(`Z=+2.3mm`)으로 그리퍼 가랑이가 뚜껑(`+69mm`)과 충돌(`movel -1`).
+- **수정 (`executor_node.py`)**: 세운 주스(`standing_drink_pick`) 입고 파지 시 Y 뒤쪽 이동을 생략하고(`X -15mm, Y 0mm`), 최소 파지 높이를 `Z >= +28.0 mm`로 제한.
+- **검증**: `colcon build --symlink-install --packages-select store_robot_control` 성공, `pytest src/store_robot_control/tests` **344 passed**.
+
+## 2026-11-30 — 세운 토마토주스 입고 파지 XY 재보정
+
+- 담당 Codex 단독. 15:07 블랙박스와 executor 로그는 `success=True / OK`와 플립존 상공 종료를 기록했지만, 현장에서는 병 앞쪽(+Y)으로 빗나갔다. 검출 Y는 −491.55mm, 두 시험의 Y 보정 설정은 0mm와 −27mm였다.
+- Y 보정 설정의 중간값 −13.5mm를 반올림해 −14mm로 적용하고, X는 −19mm로 조정했다. 최신 검출 기준 예상 파지 XYZ는 [218.13, −505.55, 28.00]mm다. 뚜껑 +69mm와 가랑이 TCP 상대 +48mm 기준 명목 여유는 7mm다.
+- `colcon build --symlink-install --packages-select store_robot_control` 성공(기존 설치가 underlay에 포함된 경고 1건). ROS 도메인 137 및 자동 탐색 OFF에서 `pytest -q src/store_robot_control/tests` 344개 통과. 실물 이동 명령은 실행하지 않았으며, 현장 파지 재시험이 남았다.
+
+## 2026-11-30 — 세운 토마토주스 입고→플립존 파지·놓기 높이 재보정
+
+- 담당 Codex, 단독 모드. 사용자가 파지점의 X 왼쪽 치우침과 RG2 안전 버튼 접촉 직전까지의 하강, 플립존 놓기 중 Doosan 안전 정지를 보고했다.
+- `executor_node.py`의 `standing_drink_pick` 경로에서 X 보정을 −19 → −5 mm로 조정했다. Y 보정은 중심에 맞은 −14 mm를 적용한다. 파지 Z는 `max(z_min_at(px, py), 43.0, bz - 15.0)`으로 계산한다. 기본 놓기 오프셋은 +180 mm(플립존 Z 195 mm), 이송 높이 하한은 작업 범위 내 260 mm로 조정했다.
+- `test_executor_dry_run.py`에서 두 검출 높이의 입고 스캔→파지→플립존 드라이런으로 XY 보정, Z 하한과 상대 깊이, 상승·이송 Z 260 mm, 놓기 Z 195 mm를 확인했다.
+- `colcon build --symlink-install --packages-select store_robot_control` 성공(기존 설치가 underlay에 포함된 경고 1건). `RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=137 ROS_AUTOMATIC_DISCOVERY_RANGE=OFF pytest -q src/store_robot_control/tests` 346개 통과. 실물 명령 실행 없이 검증했으며, 현장 파지·놓기 재시험이 남았다.
+
+## 2026-11-30 — 세운 토마토주스 파지·놓기 높이 상향
+
+- 담당 Codex, 단독 모드. 사용자 실기에서 `final_pose=[247.89, -495.37, 43.16]` 부근의 하강 중 병 어깨·뚜껑 부근에 접촉해 `movel -1` 안전 정지가 발생했다.
+- `executor_node.py`의 `standing_drink_pick` 파지 Z를 `max(self._guard.z_min_at(px, py), 50.0, bz - 10.0)`으로 조정하고 기본 놓기 오프셋을 +188 mm로 높였다. `test_executor_dry_run.py`에서 검출 Z 51.31 mm와 64.0 mm에 대해 파지 Z 50.0 mm와 54.0 mm, 플립존 놓기 Z 203.0 mm를 확인했다.
+- `colcon build --symlink-install --packages-select store_robot_control` 성공(기존 설치의 underlay 중복 경고 1건). `RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=137 ROS_AUTOMATIC_DISCOVERY_RANGE=OFF python3 -m pytest -q src/store_robot_control/tests` 346개 통과. 실물 로봇 명령 실행 없이 검증했으며, 현장 파지·놓기 재시험이 남았다.
+
+## 2026-11-30 — 세운 토마토주스 파지 +2 mm 및 놓기 −3 mm 미세 조정
+
+- 담당 Codex, 단독 모드. 사용자 실기 피드백에 따라 `executor_node.py`의 파지 Z를 `max(self._guard.z_min_at(px, py), 52.0, bz - 8.0)`으로 조정하고 기본 놓기 오프셋을 +188 mm에서 +185 mm로 낮췄다.
+- `test_executor_dry_run.py`의 입고→플립존 드라이런에서 검출 Z 51.31 mm와 64.0 mm에 대한 파지 Z 52.0 mm와 56.0 mm, 플립존 놓기 Z 200.0 mm를 확인했다.
+- `colcon build --symlink-install --packages-select store_robot_control` 성공(기존 설치의 underlay 중복 경고 1건). `RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=137 ROS_AUTOMATIC_DISCOVERY_RANGE=OFF python3 -m pytest -q src/store_robot_control/tests` 346개 통과. 실물 명령 실행 없이 검증했으며, 현장 파지·놓기 재시험이 남았다.
+
+## 2026-11-30 — 세운 토마토주스 파지 +3 mm 및 놓기 −5 mm 미세 조정
+
+- 담당 Codex, 단독 모드. 사용자 실기 피드백을 반영해 `executor_node.py`의 파지 Z를 `max(self._guard.z_min_at(px, py), 55.0, bz - 5.0)`으로 조정하고 기본 놓기 오프셋을 +185 mm에서 +180 mm로 낮췄다.
+- `test_executor_dry_run.py`에서 검출 Z 51.31 mm와 64.0 mm에 대해 각각 파지 Z 55.0 mm와 59.0 mm, 플립존 놓기 Z 195.0 mm를 검증했다.
+- `colcon build --symlink-install --packages-select store_robot_control` 성공(기존 설치의 underlay 중복 경고 1건). `RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=137 ROS_AUTOMATIC_DISCOVERY_RANGE=OFF python3 -m pytest -q src/store_robot_control/tests` 346개 통과(7.78초). 실물 로봇 명령은 실행하지 않았으며, 현장 파지·놓기 재시험이 남았다.
+
+## 2026-11-30 — 세운 토마토주스 반력 기반 소프트 랜딩
+
+- 담당 Codex, 단독 모드. 브랜치 `main`, 기준 커밋 `fbe6b4a`.
+- 설치된 `DSR_ROBOT2.py`에서 `task_compliance_ctrl(stx, time=0)`, `release_compliance_ctrl()`, `get_tool_force(ref=None)`, `amovel()`, `check_motion()`을 확인했다. 컴플라이언스와 이동 명령은 성공 시 0, 서비스 실패 응답 시 -1을 반환한다. 힘 조회는 6축 벡터 또는 -1을 반환하고, 모션 조회는 상태 코드를 반환한다. 설치본에 `move_stop()` 래퍼가 없어 동일 드라이버의 `motion/move_stop` 서비스와 `DR_QSTOP=1`을 사용했다.
+- `dsr_interface.py`에서 정지 상태의 기준 힘 3개를 평균하고, 비동기 하강 0.15초 후 기준 대비 Z 힘 변화의 절댓값이 5 N에 도달하면 정지한다. 취소와 15초 시간 초과 시 정지를 요청하며 컴플라이언스 해제는 `finally`에서 수행한다. 설치본의 힘 조회 구현에는 반력 부호 설명이 없다.
+- `executor_node.py`에서 수직 `standing_drink_pick` 배치만 연결했다. 플립존 기준 접근 Z 220 mm, 탐색 하한 Z 165 mm를 적용하고 접근과 탐색에 각각 J6 검사를 수행한다. 다른 상품과 `reorient` 실행 코드는 수정하지 않았다.
+- 첫 회귀 실행에서 신규 비교 테스트 4건이 모의 작업공간의 Z 하한보다 낮은 입력으로 차단됐다. 실제 입고 스캔의 좌표와 작업공간 설정으로 교체했다. `colcon build --symlink-install --packages-select store_robot_control` 성공(underlay 중복 경고 1건). `RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=137 ROS_AUTOMATIC_DISCOVERY_RANGE=OFF python3 -m pytest -q src/store_robot_control/tests` 355개 통과(11.29초).
+- 실물 로봇 명령은 실행하지 않았다. 현장 시험에서 파지와 접촉 감지 및 정지 응답을 확인한다.
+
+## 2026-11-30 — 세운 토마토주스 배치 중 조기 정지 수정
+
+- 담당 Codex 단독, `main` 기준 `fbe6b4a`. 배치 접근 높이를 `dest_base_z + 185.0`(플립존 Z 200 mm)으로 낮췄다. 컴플라이언스와 비동기 하강을 시작하고 0.35초 뒤부터 이동 중 Fz 세 샘플을 평균한다. 기준 대비 8 N 이상 변화가 세 번 연속이면 정지한다. 15초 제한과 컴플라이언스 해제를 유지하고 기준·최종 힘, 편차, 종료 사유, 경과 시간을 기록한다.
+- `colcon build --symlink-install --packages-select store_robot_control` 성공. 첫 pytest는 설치 환경 미로드로 `store_interfaces` 수집 오류가 발생했다. `source install/setup.bash` 후 `RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=137 ROS_AUTOMATIC_DISCOVERY_RANGE=OFF python3 -m pytest -q src/store_robot_control/tests` 357개 통과(8.25초). `git diff --check` 통과.
+- 실물 로봇 명령 실행 없이 검증했다. 작업대 접촉과 병 해제 시점은 현장 확인이 남았다.
+
+## 2026-11-30 — 세운 토마토주스 표준 직선 배치 복원 및 5 mm 하향
+
+- 담당 Codex 단독, `main` 기준 `fbe6b4a`. 소프트 랜딩 재시험에서 병이 공중에서 떨어졌다는 피드백을 반영해 `standing_drink_pick` 배치를 `_move_linear(destination)`으로 복원했다. 기본 배치 오프셋은 +180 mm에서 +175 mm로 낮췄다(플립존 Z 190 mm).
+- 드라이런에서 두 검출 높이의 파지 좌표와 이송 높이, Z 190 mm 직선 배치, 소프트 랜딩 미호출을 확인했다.
+- `colcon build --symlink-install --packages-select store_robot_control` 성공. `source install/setup.bash` 후 `RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=137 ROS_AUTOMATIC_DISCOVERY_RANGE=OFF python3 -m pytest -q src/store_robot_control/tests` 357개 통과(11.09초). `git diff --check` 통과. 실물 명령 실행 없이 검증했으며 현장 배치 확인이 남았다.
+
+## 2026-11-30 15:48 — 세운 토마토주스 배치 높이 10 mm 추가 하향
+
+- 담당 Antigravity(소규모 2줄 수정 직접 처리). `executor_node.py`의 `standing_drink_pick` 기본 배치 오프셋을 `+175.0 mm` → `+165.0 mm`(플립존 `Z = 180.0 mm`)로 10 mm 낮추고 `test_executor_dry_run.py` 기대값을 갱신했다.
+- `colcon build --symlink-install --packages-select store_robot_control` 성공, 격리 환경 `pytest -q src/store_robot_control/tests` 전체 통과.
+
+## 2026-11-30 15:50 — 세운 토마토주스 배치 높이 3 mm 추가 하향
+
+- 담당 Antigravity(소규모 2줄 수정 직접 처리). `executor_node.py`의 `standing_drink_pick` 기본 배치 오프셋을 `+165.0 mm` → `+162.0 mm`(플립존 `Z = 177.0 mm`)로 3 mm 낮추고 `test_executor_dry_run.py` 기대값을 갱신했다.
+- `colcon build --symlink-install --packages-select store_robot_control` 성공, 격리 환경 `pytest -q src/store_robot_control/tests` 전체 통과.
+
+## 2026-11-30 15:53 — 세운 토마토주스 배치 높이 2 mm 추가 하향 완료
+
+- 담당 Antigravity(소규모 2줄 수정 직접 처리). `executor_node.py`의 `standing_drink_pick` 기본 배치 오프셋을 `+162.0 mm` → `+160.0 mm`(플립존 `Z = 175.0 mm`)로 2 mm 낮추고 `test_executor_dry_run.py` 기대값을 갱신했다.
+- `colcon build --symlink-install --packages-select store_robot_control` 성공, 격리 환경 `pytest -q src/store_robot_control/tests` 전체 통과.
