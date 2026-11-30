@@ -8,6 +8,7 @@ from sensor_msgs.msg import CameraInfo, Image
 from store_interfaces.msg import NodeHealth
 
 from store_vision.nodes.image_utils import numpy_to_image_msg
+from store_vision.nodes.webcam_node import resolve_webcam_source
 
 
 FRAME_ID = 'camera_color_optical_frame'
@@ -19,12 +20,18 @@ class RealSenseNode(Node):
     def __init__(self) -> None:
         super().__init__('realsense_node')
         self.declare_parameter('mock_mode', True)
+        self.declare_parameter('webcam_mode', False)
+        self.declare_parameter('webcam_device', '')
         self.declare_parameter('test_image_path', '')
         self.declare_parameter('mock_depth_mm', 500)
         self.declare_parameter('publish_hz', 2.0)
         self.declare_parameter('heartbeat_period_sec', 2.0)
 
         self.mock_mode = self.get_parameter('mock_mode').get_parameter_value().bool_value
+        self.webcam_mode = self.get_parameter('webcam_mode').get_parameter_value().bool_value
+        self.webcam_device = (
+            self.get_parameter('webcam_device').get_parameter_value().string_value
+        )
         self.test_image_path = (
             self.get_parameter('test_image_path').get_parameter_value().string_value
         )
@@ -44,6 +51,7 @@ class RealSenseNode(Node):
         self._mock_images: list[tuple[str, np.ndarray]] = []
         self._mock_idx = 0
         self._pipeline = None
+        self._webcam_cap = None
         self._intrinsics: tuple[float, float, float, float] | None = None
 
         if self.mock_mode:
@@ -54,6 +62,8 @@ class RealSenseNode(Node):
                 f'realsense_node started in mock_mode ({len(self._mock_images)} image(s), '
                 f'depth={self.mock_depth_mm}mm)'
             )
+        elif self.webcam_mode:
+            self._init_webcam()
         else:
             self._init_realsense()
         self.create_timer(self.get_parameter('heartbeat_period_sec').value, self.publish_heartbeat)
@@ -173,11 +183,39 @@ class RealSenseNode(Node):
         intrinsics = self._intrinsics or (615.0, 615.0, w / 2.0, h / 2.0)
         self._publish_images(bgr, depth, stamp, intrinsics)
 
+    def _init_webcam(self) -> None:
+        source = resolve_webcam_source(0, device_path=self.webcam_device)
+        cap = cv2.VideoCapture(source, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            cap = cv2.VideoCapture(source)
+        if not cap.isOpened():
+            self._hardware_error = f'외부 웹캠을 열 수 없습니다: {source}'
+            self.get_logger().error(self._hardware_error)
+            return
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        self._webcam_cap = cap
+        self.create_timer(1.0 / 10.0, self._publish_webcam_frame)
+        self.get_logger().info(f'realsense_node started in webcam_mode: {source}')
+
+    def _publish_webcam_frame(self) -> None:
+        if self._webcam_cap is None:
+            return
+        ok, bgr = self._webcam_cap.read()
+        if not ok or bgr is None:
+            return
+        h, w = bgr.shape[:2]
+        depth_mm = np.full((h, w), int(self.mock_depth_mm), dtype=np.uint16)
+        stamp = self.get_clock().now().to_msg()
+        self._publish_images(bgr, depth_mm, stamp, (615.0, 615.0, w / 2.0, h / 2.0))
+
     def publish_heartbeat(self) -> None:
         if self._hardware_error:
             state, message = 'ERROR', self._hardware_error
         elif self.mock_mode:
             state, message = 'OK', '모의 RealSense 프레임을 발행 중입니다.'
+        elif self.webcam_mode:
+            state, message = 'OK', '외부 웹캠 프레임을 발행 중입니다.'
         else:
             state, message = 'OK', 'RealSense 하드웨어에서 프레임을 수신 중입니다.'
         self._health_pub.publish(NodeHealth(
@@ -186,6 +224,9 @@ class RealSenseNode(Node):
         ))
 
     def destroy_node(self):
+        if self._webcam_cap is not None:
+            self._webcam_cap.release()
+            self._webcam_cap = None
         if self._pipeline is not None:
             try:
                 self._pipeline.stop()

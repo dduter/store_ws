@@ -183,7 +183,7 @@ class YoloOverlayViewer(Node):
                 status_ko = _STATUS_DISPLAY_KO.get(status, status)
                 exp_raw = str(vlm.get('expiration_raw', '')).strip()
                 color_bgr = _STATUS_COLORS_BGR.get(status, (0, 220, 0))
-                tag = f'{status_ko} {exp_raw}'.strip() if exp_raw else status_ko
+                tag = status_ko if status == 'MarkerContaminated' or not exp_raw else f'{status_ko} {exp_raw}'.strip()
                 label = f'{display_name} [{tag}] {conf * 100:.0f}%'
             else:
                 color_bgr = (0, 200, 255) if is_back else (0, 220, 0)

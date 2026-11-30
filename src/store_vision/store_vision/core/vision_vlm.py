@@ -179,7 +179,8 @@ class VlmInspector:
             data_url = self._encode_bgr_to_data_url(crop_bgr)
             user_text = (
                 f'Product: {product_name or "unknown"}. '
-                'Read the handwritten expiration date (YYYY.MM.DD) and check for black marker pen contamination.'
+                'Read the printed or handwritten expiration date (YYYY.MM.DD, especially on white paper labels) '
+                'and check for black marker pen contamination.'
             )
             client = self._get_client()
             resp = client.chat.completions.create(

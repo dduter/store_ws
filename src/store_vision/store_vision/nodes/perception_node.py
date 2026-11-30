@@ -35,8 +35,10 @@ from store_vision.core.coordinate_math import (
     pixel_to_camera_3d,
     pose_6d_to_matrix,
 )
+from store_vision.core.contamination_detector import ContaminationDetector
 from store_vision.core.depth_layer import assign_depth_layers
-from store_vision.core.vision_vlm import VlmInspector, crop_roi_bgr
+from store_vision.core.expiration_ocr import ExpirationOcrReader, build_vlm_composite
+from store_vision.core.vision_vlm import VlmInspector, crop_roi_bgr, resolve_vlm_status
 from store_vision.nodes.image_utils import image_msg_to_numpy
 
 
@@ -81,6 +83,8 @@ class PerceptionNode(Node):
         self.vlm_inspector = VlmInspector(
             model=self._vlm_model, timeout_sec=self._vlm_timeout
         )
+        self.contam_detector = ContaminationDetector(ref_dir=config_dir / 'ref_images')
+        self.ocr_reader = ExpirationOcrReader()
         self._layer_gap_mm = param('layer_gap_mm').value
         self._pose_timeout = param('robot_pose_timeout_sec').value
         self._intrinsics = tuple(param(name).value for name in ('fx', 'fy', 'cx', 'cy'))
@@ -389,15 +393,10 @@ class PerceptionNode(Node):
 
         front_indices = [idx for idx, product in enumerate(products) if not product.is_backside]
         if request.run_vlm_inspection and self._vlm_enabled and front_indices:
-            has_key = bool(
-                os.environ.get('OPENAI_API_KEY')
-                or self.vlm_inspector.api_key
-                or self.vlm_inspector._client is not None
-            )
-            if color is not None and has_key:
+            if color is not None:
                 self._inspect_products(products, color, front_indices)
             else:
-                self.get_logger().warning('VLM 검수가 요청되었으나 컬러 프레임 또는 OPENAI_API_KEY가 없어 Unjudgeable로 표시합니다.')
+                self.get_logger().warning('2차 검수가 요청되었으나 컬러 프레임이 없어 Unjudgeable로 표시합니다.')
                 for prod_idx in front_indices:
                     products[prod_idx].status = 'Unjudgeable'
 
@@ -505,25 +504,63 @@ class PerceptionNode(Node):
     def _inspect_products(
         self, products: list[DetectedProduct], color: np.ndarray, front_indices: list[int]
     ) -> None:
-        vlm_tasks = [
-            (
-                prod_idx,
-                crop_roi_bgr(
-                    color,
-                    products[prod_idx].bbox_px,
-                    pad_ratio=self._vlm_roi_pad_ratio,
-                ),
-                products[prod_idx].product_name,
+        contam_detector = getattr(self, 'contam_detector', None)
+        ocr_reader = getattr(self, 'ocr_reader', None)
+        vlm_tasks: list[tuple[int, np.ndarray, str]] = []
+
+        for prod_idx in front_indices:
+            roi = crop_roi_bgr(
+                color,
+                products[prod_idx].bbox_px,
+                pad_ratio=self._vlm_roi_pad_ratio,
             )
-            for prod_idx in front_indices
-        ]
-        vlm_results = self.vlm_inspector.inspect_batch_parallel(
-            vlm_tasks, max_workers=self._vlm_max_workers
-        )
-        for prod_idx, vlm_res in vlm_results.items():
-            products[prod_idx].expiration_raw = vlm_res.expiration_raw
-            products[prod_idx].status = vlm_res.status
-            products[prod_idx].disposal_reason = vlm_res.disposal_reason
+
+            # 1차: 로컬 마커 오염 검사 먼저 수행 (오염 의심 시 OCR 생략 후 바로 VLM)
+            contam_suspect = False
+            if contam_detector is not None and roi.size > 0:
+                contam_res = contam_detector.inspect(roi, products[prod_idx].yolo_class)
+                contam_suspect = bool(contam_res.is_contaminated or contam_res.score >= 0.004)
+            if contam_suspect:
+                vlm_tasks.append((prod_idx, roi, products[prod_idx].product_name))
+                continue
+
+            # 2차: 오염 미의심 시 OCR로 A4 라벨 날짜 판독
+            ocr_res = ocr_reader.read_roi(roi) if ocr_reader is not None else {'dates': [], 'label_boxes': []}
+            ocr_dates = ocr_res.get('dates') or []
+            if ocr_dates:
+                chosen_date = str(ocr_dates[0]).strip()
+                status, disposal_reason = resolve_vlm_status(
+                    is_backside=False,
+                    expiration_raw=chosen_date,
+                    is_contaminated=False,
+                )
+                products[prod_idx].expiration_raw = chosen_date
+                products[prod_idx].status = status
+                products[prod_idx].disposal_reason = disposal_reason
+                continue
+
+            # 3차: OCR 미인식 시 라벨 확대 합성 크롭으로 VLM Fallback
+            vlm_img = build_vlm_composite(roi, ocr_res.get('label_boxes') or [])
+            vlm_tasks.append((prod_idx, vlm_img, products[prod_idx].product_name))
+
+        if vlm_tasks:
+            has_key = bool(
+                os.environ.get('OPENAI_API_KEY')
+                or getattr(self.vlm_inspector, 'api_key', None)
+                or getattr(self.vlm_inspector, '_client', None) is not None
+            )
+            if has_key:
+                vlm_results = self.vlm_inspector.inspect_batch_parallel(
+                    vlm_tasks, max_workers=self._vlm_max_workers
+                )
+                for prod_idx, vlm_res in vlm_results.items():
+                    products[prod_idx].expiration_raw = vlm_res.expiration_raw
+                    products[prod_idx].status = vlm_res.status
+                    products[prod_idx].disposal_reason = vlm_res.disposal_reason
+            else:
+                self.get_logger().warning('VLM 호출이 필요하나 OPENAI_API_KEY가 없어 해당 상품을 Unjudgeable로 표시합니다.')
+                for prod_idx, _, _ in vlm_tasks:
+                    products[prod_idx].status = 'Unjudgeable'
 
         debug_items = [
             {

@@ -1625,3 +1625,190 @@
 
 - 담당 Antigravity(소규모 2줄 수정 직접 처리). `executor_node.py`의 `standing_drink_pick` 기본 배치 오프셋을 `+162.0 mm` → `+160.0 mm`(플립존 `Z = 175.0 mm`)로 2 mm 낮추고 `test_executor_dry_run.py` 기대값을 갱신했다.
 - `colcon build --symlink-install --packages-select store_robot_control` 성공, 격리 환경 `pytest -q src/store_robot_control/tests` 전체 통과.
+
+---
+
+## [2026-11-30 11:26] `webcam_node` 로지텍 C270 `/dev/v4l/by-id` 자동 탐색 적용
+
+- **목적 / 배경**: 노트북 내장 웹캠(`/dev/video2`)과 로지텍 C270(`/dev/video8`)이 함께 연결되어 있거나 작업자 PC별로 `/dev/videoN` 번호가 바뀌는 환경에서도 별도 `camera_index` 지정 없이 항상 로지텍 C270을 자동 인식하도록 개선.
+- **담당 역할**: Antigravity 단독 수행 (`webcam_node.py` 수정, 단위 테스트 추가, 실물 C270 프레임 읽기·pytest 검증, `WORKLOG.md` 기록).
+- **변경 파일 및 핵심 내용**:
+  - [webcam_node.py](file:///home/ms-04/store_ws/src/store_vision/store_vision/nodes/webcam_node.py): `device_path` 파라미터 및 `resolve_webcam_source()` 추가(`device_path` 우선 → `/dev/v4l/by-id/*046d*C270*video-index0` 등 로지텍 C270 자동 탐색 → 미발견 시 `camera_index` 폴백), 하트비트 메시지에 실제 사용 장치 경로(`_active_source`) 표시.
+  - [test_vision_core.py](file:///home/ms-04/store_ws/src/store_vision/tests/test_vision_core.py): `test_resolve_webcam_source` 단위 테스트 추가.
+- **테스트 / 리뷰 결과**:
+  - 실물 C270 캡처 확인: `SOURCE: /dev/v4l/by-id/usb-046d_C270_HD_WEBCAM_200901010001-video-index0 OPEN_OK: True SHAPE: (480, 640, 3)`.
+  - `pytest src/store_vision/tests -q`: **85 passed in 0.67s**.
+- **남은 TODO**:
+  - 변경 내용 커밋 및 `git push origin main` 반영.
+
+
+---
+
+## [2026-11-30 11:57] `mobile_yolo_test.py` `main` 기준 전체 업데이트 (한글 라벨·자세 구분·VLM 검수·HTTP 실시간 폴백)
+
+- **목적 / 배경**: 모바일 웹 테스터에 `main` 통합본의 한글 라벨/상태 표기, 토마토주스 세움/누움(`infer_drink_posture`) 표시, GPT-4o VLM 유통기한+오염 검수, 자체 서명 SSL에서 `wss://` 차단 시 HTTP 실시간 폴백을 일괄 반영.
+- **변경 파일 및 핵심 내용**:
+  - [mobile_yolo_test.py](file:///home/ms-04/store_ws/scripts/mobile_yolo_test.py): Pillow 한글 폰트 렌더링(`토마토주스`/`빼빼로`/`포스틱`/`뒷면`, `[정상]`/`[만료]`/`[오염]`/`[판독불가]`), `drink_front` 세움/누움 표기, `VlmInspector` 연동 `📅 VLM 유통기한+오염 검수` 버튼, `wss://` 실패 시 `POST /predict (draw=false)` HTTP 실시간 폴백 추가.
+- **테스트 / 리뷰 결과**:
+  - `python3 -m py_compile scripts/mobile_yolo_test.py`: 통과.
+  - 서버(`https://172.24.1.204:8000`) 정상 기동 확인.
+- **남은 TODO**:
+  - 실물 상품으로 모바일 웹 실시간/VLM 테스트.
+
+## [2026-11-30 13:45] A4 프린트 유통기한 라벨 OCR 테스트 스크립트 작성
+
+- **목적 / 배경**: `expiry_label` 별도 YOLO 라벨링 없이, 제품 위 A4 용지 프린트 라벨에서 유통기한을 OCR로 추출·판정하는 프로토타입 검증을 위해 작성.
+- **담당 역할**: Antigravity 단독 작성 (단일 테스트 스크립트 추가).
+- **변경 파일 및 핵심 내용**:
+  - `scripts/test_ocr_expiry.py` 신규 생성
+    - OpenCV HSV(고명도·저채도) 기반 흰색 A4 라벨 후보 영역 검출(`find_white_label_boxes`) 및 2배 업스케일(`preprocess_for_ocr`)
+    - `rapidocr_onnxruntime` 기반 0/90/180/270도 회전 fallback OCR(`run_rapidocr_with_rotations`)
+    - `store_vision.core.vision_vlm`의 `parse_expiration_date`, `is_expired`를 재사용해 날짜 파싱 및 만료 판정
+- **테스트 / 리뷰 결과**:
+  - `python3 -m py_compile` 및 합성 흰색 사각형 이미지/날짜 문자열 파싱 단위 검증 통과 (`boxes: [(91, 116, 270, 205)]`, `dates: ['2026.12.05', '2026.11.30']`)
+  - 현재 환경에 `rapidocr_onnxruntime` 미설치 및 실제 A4 라벨 샘플 이미지 부재로 실물 OCR 테스트는 미실행
+- **남은 TODO**: `pip install rapidocr-onnxruntime` 설치 후 실제 카메라/제품 크롭 이미지로 인식률 테스트
+
+## [2026-11-30 13:50] 모바일 웹 하이브리드 테스트 서버 구축 (`YOLO + OCR + VLM`)
+
+- **목적 / 배경**: 휴대폰 웹에서 실제 제품(A4 프린트 라벨 부착)을 촬영/업로드해 `YOLO 객체인식 → 흰색 A4 라벨 OCR → VLM 마커 오염검사 및 Fallback` 파이프라인을 실시간 검증하기 위함.
+- **담당 역할**: Antigravity 단독 구현 및 검증.
+- **변경 파일 및 핵심 내용**:
+  - `/home/ms-04/yolo_venv` 환경에 `rapidocr-onnxruntime==1.4.4`, `onnxruntime==1.32.0` 설치 (`uv pip install`).
+  - `scripts/mobile_ocr_test.py` 신규 생성 (포트 `8001`, HTTPS `.certs/` 사용):
+    - `YOLO` 상품 검출 → `test_ocr_expiry.py`의 `find_white_label_boxes` + `RapidOCR` 회전 보정으로 유통기한 추출 → `VlmInspector`로 마커 오염 검사 및 OCR 미인식 시 날짜 Fallback.
+    - 결과 이미지에 상품 박스(4색 상태) + 흰색 A4 라벨 후보 박스(마젠타) 동시 표시.
+- **테스트 / 리뷰 결과**:
+  - `FastAPI TestClient`로 `GET /` (200) 및 `POST /predict` (`config/ref_images/pepero_almond_front/ref_0.jpg`, `run_vlm=false`) 스모크 테스트 통과 (`pepero_almond_front 0.9644`).
+  - `https://0.0.0.0:8001` 데몬 서버 기동 완료.
+- **남은 TODO**: 휴대폰 브라우저(`https://172.24.1.204:8001`)에서 A4 라벨 부착 제품 실물 테스트 및 임계값 튜닝.
+
+## [2026-11-30 14:01] 스마트 조건부 VLM 호출 및 라벨 확대 합성 크롭 적용
+
+- **목적 / 배경**: 매 프레임 VLM을 무조건 호출하는 대신, **OCR 미인식(`ocr_missed`) 또는 1차 로컬 오염 의심(`contam_suspect`) 시에만 VLM을 호출**하고, 호출 시 흰색 A4 라벨 확대 크롭을 상품 ROI에 합쳐 전달해 비용·속도와 정확도를 동시에 확보.
+- **담당 역할**: Antigravity 단독 구현 및 검증.
+- **변경 파일 및 핵심 내용**:
+  - `scripts/mobile_ocr_test.py` 수정:
+    - `ContaminationDetector(ref_dir=config/ref_images)` 연동하여 1차 로컬 마커 오염 스크리닝 수행 (`local_contam_score` 기록).
+    - `_build_vlm_composite()` 추가: 상품 ROI 하단에 1순위 흰색 A4 라벨 확대 크롭을 합성하여 `VlmInspector`에 전달.
+    - `vlm_mode` (`smart` | `always` | `off`) 도입: `smart` 기본값에서 OCR 성공 + 오염 미의심 시 VLM 호출 생략.
+- **테스트 / 리뷰 결과**:
+  - `FastAPI TestClient` 스모크 테스트 통과 (`_build_vlm_composite` 출력 크기 검증, `GET /` 200, `POST /predict` `vlm_mode=off` `pepero_almond_front` `local_contam_score: 0.0`).
+  - `https://0.0.0.0:8001` 데몬 재기동 완료.
+- **남은 TODO**: 휴대폰 웹(`https://172.24.1.204:8001`)에서 A4 라벨 및 마커 오염 샘플 실물 테스트.
+
+## [2026-11-30 14:23] 모바일 OCR 결과 시각화 개선 (핑크 박스 제거, 선·글씨 해상도 비례 확대)
+
+- **목적 / 배경**: 고해상도 휴대폰 사진에서 핑크색(흰 라벨 후보) 디버그 박스가 화면을 가리고, 고정 픽셀값(`font=18`, `thickness=3`) 때문에 클래스명과 박스 선이 너무 작고 얇게 보이는 문제 해결.
+- **담당 역할**: Antigravity 단독 수정 및 검증.
+- **변경 파일 및 핵심 내용**:
+  - `scripts/mobile_ocr_test.py` 수정:
+    - `_draw_results()`: 마젠타(`ocr_label_boxes`) 디버그 박스 렌더링 제거, 이미지 장변(`long_side`)에 비례하여 `box_thickness = max(4, long_side / 180)` 및 `font_size = max(24, long_side / 34)` 자동 스케일링 적용.
+    - `predict()`: `max(h, w) > 1600`인 초대형 업로드 이미지를 `1600px` 이하로 축소해 OCR 지연 시간 단축.
+- **테스트 / 리뷰 결과**:
+  - `FastAPI TestClient` 스모크 테스트 통과 (`POST /predict`, `detections: 1`).
+  - `https://0.0.0.0:8001` 데몬 재기동 완료.
+- **남은 TODO**: 없음.
+
+## [2026-11-30 14:26] 모바일 OCR 웹 UI를 기존 `mobile_yolo_test.py` 구성으로 개편
+
+- **목적 / 배경**: 오전 테스트에 사용한 `mobile_yolo_test.py`와 동일한 모바일 친화적 화면 구성(실시간 스트림 + 전/후면 전환 + 사진 찍기/앨범 선택 + 검수 버튼 + 결과 리스트)으로 `mobile_ocr_test.py` UI 통일.
+- **담당 역할**: Antigravity 단독 구현 및 검증.
+- **변경 파일 및 핵심 내용**:
+  - `scripts/mobile_ocr_test.py` 수정:
+    - `/health` 및 `/ws/predict` WebSocket 실시간 YOLO 미리보기 엔드포인트 추가.
+    - `_HTML_PAGE`를 `mobile_yolo_test.py` 레이아웃 기반으로 개편 (`🎥 실시간 시작`, `🔄 전/후면 전환`, `📷 사진 찍기`, `🖼️ 앨범 선택`, `📅 OCR + 스마트 VLM 검수`, VLM 모드 선택, 신뢰도 슬라이더, 클래스 목록 접기).
+- **테스트 / 리뷰 결과**:
+  - `FastAPI TestClient` 스모크 테스트 통과 (`GET /`, `GET /health`, `POST /predict`).
+  - `https://0.0.0.0:8001` 데몬 재기동 완료.
+- **남은 TODO**: 없음.
+
+## [2026-11-30 14:35] 웹서버 응답 지연 및 OCR 병목 최적화
+
+- **목적 / 배경**: 다수 상품 검수 시 OCR 16회 중복 호출 및 `async def predict` 이벤트 루프 블로킹으로 웹 화면 응답이 느려지는 문제 해결.
+- **담당 역할**: Antigravity 단독 수정 및 검증.
+- **변경 파일 및 핵심 내용**:
+  - `scripts/mobile_ocr_test.py` 수정:
+    - `RapidOCR(use_cls=True)` 특성을 활용해 `_run_ocr_on_roi()` 탐색을 `white_label` 상위 2개 × `(0°, 90°)`(라벨 미검출 시에만 `full_roi 0°`)로 축소.
+    - `async def predict` → 동기 `def predict`로 변경해 FastAPI 워커 스레드풀에서 실행되도록 개선(`/health`, `/ws/predict` 블로킹 방지).
+    - 프론트엔드 `runPredict()`에 `predictInFlight` 가드 추가.
+- **테스트 / 리뷰 결과**:
+  - `FastAPI TestClient` 스모크 테스트 통과 (`ocr_ms` `5545.1ms` → `1674.9ms`로 단축).
+  - `https://0.0.0.0:8001` 데몬 재기동 완료.
+- **남은 TODO**: 없음.
+
+## [2026-11-30 14:49] 모바일 테스트 UI 단순화 (실시간 제거, 1번/2번 모드 분리, 글씨 크기 조정)
+
+- **목적 / 배경**: 불필요한 실시간 스트림 및 VLM 모드 드롭다운을 제거하고, 1번 모드(앞/뒤 구분) → 버튼 1회 클릭으로 2번 모드(스마트 OCR+VLM 오염·유통기한 검수) 결과를 깔끔하게 확인하도록 단순화.
+- **담당 역할**: Antigravity 단독 수정 및 검증.
+- **변경 파일 및 핵심 내용**:
+  - `scripts/mobile_ocr_test.py` 수정:
+    - `/ws/predict` 및 실시간 UI(`🎥 실시간 시작`, `🔄 전/후면 전환`), VLM 모드 드롭다운 제거.
+    - `/predict`에 `stage` 파라미터(`1`: 앞/뒤 YOLO만, `2`: OCR + 스마트 조건부 VLM) 추가.
+    - `_draw_results()` 폰트 크기 축소(`long_side / 46`, `box_thickness: long_side / 210`).
+    - 결과 리스트에서 디버그 세부 텍스트 제거, 최종 결과(상품명, 상태/날짜, 신뢰도)만 표시.
+- **테스트 / 리뷰 결과**:
+  - `FastAPI TestClient` 스모크 테스트 통과 (`GET /`, `GET /health`, `POST /predict stage=1`, `pepero_almond_front`).
+  - `https://0.0.0.0:8001` 데몬 재기동 완료.
+- **남은 TODO**: 없음.
+
+## [2026-11-30 15:15] 2번 모드 라벨 분리 및 이미지 경계 클램핑 적용
+
+- **목적 / 배경**: 2번 모드 실행 시 박스 라벨에 1번 모드 정보(클래스명·신뢰도) 대신 2번 모드 검수 결과만 표시하고, 이미지 상단/우측 가장자리에서 라벨 텍스트가 잘리는 현상 방지.
+- **담당 역할**: Antigravity 단독 수정 및 검증.
+- **변경 파일 및 핵심 내용**:
+  - `scripts/mobile_ocr_test.py` 수정:
+    - `_draw_results(img, detections, stage=...)`에 `stage` 구분 추가: `stage=1`은 `상품명 [앞면/뒷면] %`, `stage=2`는 검수 결과(`정상 YYYY.MM.DD`, `만료 YYYY.MM.DD`, `오염`, `판독불가`, `뒷면`)만 표시.
+    - `x_left`, `y_top`을 이미지 `[0, w] × [0, h]` 내부로 클램핑하여 상단/우측 잘림 방지.
+- **테스트 / 리뷰 결과**:
+  - 우측 상단 경계 박스(`[350, 2, 398, 200]`) 대상 `_draw_results(stage=1/2)` 단위 검증 통과.
+  - `https://0.0.0.0:8001` 데몬 재기동 완료.
+- **남은 TODO**: 없음.
+
+## [2026-11-30 16:03] `store_vision` 본체 하이브리드 검수 통합 (오염 먼저 → OCR → 조건부 VLM)
+
+- **목적 / 배경**: 모바일 테스트에서 검증된 하이브리드 검수 파이프라인을 실제 ROS2 `PerceptionNode`에 통합하고, 오염 의심 시 OCR을 생략하는 **오염 먼저 → OCR → 조건부 VLM** 순서로 일원화.
+- **담당 역할**: Codex 위임 시도 중 컨테이너 샌드박스 오류(`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`)가 발생해 Antigravity가 직접 구현·검증 수행.
+- **변경 파일 및 핵심 내용**:
+  - `src/store_vision/store_vision/core/expiration_ocr.py` 신규 생성: `find_white_label_boxes`, `extract_date_candidates`, `preprocess_for_ocr`, `build_vlm_composite`, `ExpirationOcrReader`(lazy-load, 미설치 시 graceful fallback).
+  - `src/store_vision/store_vision/core/vision_vlm.py`: `VlmInspector.inspect_roi()` 프롬프트에 흰색 라벨 위 인쇄된 유통기한(`printed or handwritten ...`) 명시.
+  - `src/store_vision/store_vision/nodes/perception_node.py`: `ContaminationDetector` + `ExpirationOcrReader` 초기화, `_inspect_products()`를 **1차 오염 검사(의심 시 OCR 스킵 후 VLM) → 2차 OCR(성공 시 VLM 스킵) → 3차 합성 크롭 VLM Fallback** 순으로 개편. `ScanWorkspace` 서비스 규격(`run_vlm_inspection`) 유지.
+  - `scripts/mobile_ocr_test.py`: 공통 `store_vision.core.expiration_ocr` 재사용 및 동일 순서(오염 먼저) 적용.
+  - `src/store_vision/tests/test_vision_core.py`: `test_expiration_ocr_helpers`, `test_perception_node_hybrid_order` 추가.
+- **테스트 / 리뷰 결과**:
+  - `pytest src/store_vision/tests/test_vision_core.py -v`: **87 passed in 0.71s** (기존 85 + 신규 2).
+  - `py_compile` 및 `mobile_ocr_test.py` `TestClient` 스모크 테스트 통과, `https://0.0.0.0:8001` 데몬 재기동 완료.
+- **남은 TODO**: 실제 로봇 카메라(`RealSense`) 환경에서 `colcon build --packages-select store_vision` 및 `rapidocr-onnxruntime` 설치 여부 확인 후 시연 테스트.
+
+## [2026-11-30 16:27] `vision.launch.py` 통합 실행 구성 (`yolo_docker_node` + `realsense_node` + `webcam_node` + `perception_node`)
+
+- **목적 / 배경**: 비전 PC에서 4개 비전 구성요소를 단일 `ros2 launch` 명령으로 한 번에 기동할 수 있도록 구성.
+- **담당 역할**: Antigravity 단독 수정 및 빌드 검증.
+- **변경 파일 및 핵심 내용**:
+  - `src/store_bringup/launch/vision.launch.py`: `enable_realsense`(기본 `true`, 실물 `realsense_node`), `enable_yolo_docker`(기본 `true`, `docker compose -f docker/docker-compose.yaml up -d`) 추가. 기존 `enable_realsense_mock` 및 `store_bot.launch.py` 호환 유지.
+- **테스트 / 리뷰 결과**:
+  - `colcon build --packages-select store_bringup --symlink-install` 성공 (1.28s).
+  - `ros2 launch store_bringup vision.launch.py --show-args` 정상 출력 확인.
+- **남은 TODO**: 없음.
+
+## [2026-11-30 16:33] 외부 로지텍 웹캠 임시 카메라 모드(`webcam_mode`) 및 `docker-compose.yaml` 경로 수정
+
+- **목적 / 배경**: RealSense D435i 미연결 환경에서 로지텍 C270 외부 웹캠을 메인 상품 카메라(`/camera/color/image_raw`)로 임시 사용하고, 심볼릭 링크 설치 환경에서 `vision.launch.py`의 `docker-compose.yaml` 경로 오류 수정.
+- **담당 역할**: Antigravity 단독 수정 및 빌드·테스트 검증.
+- **변경 파일 및 핵심 내용**:
+  - `src/store_vision/store_vision/nodes/realsense_node.py`: `webcam_mode`, `webcam_device` 파라미터 추가. `resolve_webcam_source()`로 로지텍 C270을 자동 선택해 `/camera/color/image_raw` + 500mm 모의 정렬 깊이 + `camera_info` 발행.
+  - `src/store_bringup/launch/vision.launch.py`: `_find_docker_compose()`로 `/home/ms-04/store_ws/docker/docker-compose.yaml` 정확히 탐색, `use_webcam_as_camera` 인자 추가(`true` 시 `realsense_node`를 `webcam_mode:=true`로 실행하고 `webcam_node` 중복 점유 방지).
+- **테스트 / 리뷰 결과**:
+  - `colcon build --packages-select store_vision store_bringup --symlink-install` 성공.
+  - `pytest src/store_vision/tests/test_vision_core.py -v`: **87 passed in 0.68s**.
+  - `vision.launch.py` `_DOCKER_COMPOSE_PATH` 검증 통과 (`/home/ms-04/store_ws/docker/docker-compose.yaml`).
+- **남은 TODO**: 없음.
+
+## [2026-11-30 17:58] `view_d435i_yolo.py` 오염(`MarkerContaminated`) 라벨 날짜 숨김 처리
+
+- **목적 / 배경**: 뷰어 화면에서 오염 상품의 경우 유통기한 날짜를 함께 표시하지 않고 `상품명 [오염] %`만 깔끔하게 표시.
+- **담당 역할**: Antigravity 단독 수정 및 검증.
+- **변경 파일 및 핵심 내용**:
+  - `scripts/view_d435i_yolo.py`: `status == 'MarkerContaminated'`일 때 `exp_raw`를 붙이지 않고 `status_ko`(`오염`)만 표시하도록 수정. (`Expired`/`Normal`은 기존처럼 날짜 유지)
+- **테스트 / 리뷰 결과**: `python3 -m py_compile scripts/view_d435i_yolo.py` 통과.
+- **남은 TODO**: 없음.

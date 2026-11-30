@@ -4,11 +4,15 @@
             xsi:schemaLocation="https://cdds.io/config https://raw.githubusercontent.com/eclipse-cyclonedds/cyclonedds/master/etc/cyclonedds.xsd">
   <Domain id="any">
     <General>
-      <Interfaces>
-        <NetworkInterface name="lo" priority="default" multicast="true"/>
-      </Interfaces>
       <AllowMulticast>true</AllowMulticast>
     </General>
+    <Discovery>
+      <Peers>
+        <Peer address="127.0.0.1"/>
+        <Peer address="172.24.1.204"/>
+        <Peer address="172.24.2.132"/>
+      </Peers>
+    </Discovery>
     <Internal>
       <SocketReceiveBufferSize min="64MB"/>
       <SocketSendBufferSize min="64MB"/>

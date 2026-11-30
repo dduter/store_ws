@@ -627,3 +627,110 @@ def test_dimension_no_overlap_and_strict_vest_conf():
         ]
     })))
     node._estop_pub.publish.assert_not_called()
+
+
+
+def test_resolve_webcam_source(tmp_path):
+    from store_vision.nodes.webcam_node import resolve_webcam_source
+
+    by_id = tmp_path / 'by-id'
+    by_id.mkdir()
+    assert resolve_webcam_source(0, by_id_dir=by_id) == 0
+    assert resolve_webcam_source(0, device_path='/dev/video5', by_id_dir=by_id) == '/dev/video5'
+
+    (by_id / 'usb-SunplusIT_Inc_HD_Webcam-video-index0').touch()
+    assert resolve_webcam_source(0, by_id_dir=by_id) == 0
+
+    c270 = by_id / 'usb-046d_C270_HD_WEBCAM_200901010001-video-index0'
+    c270.touch()
+    assert resolve_webcam_source(0, by_id_dir=by_id) == str(c270)
+
+
+
+def test_expiration_ocr_helpers():
+    import cv2
+    from store_vision.core.expiration_ocr import (
+        build_vlm_composite,
+        extract_date_candidates,
+        find_white_label_boxes,
+    )
+
+    img = np.zeros((300, 300, 3), dtype=np.uint8)
+    cv2.rectangle(img, (60, 80), (220, 150), (245, 245, 245), -1)
+    boxes = find_white_label_boxes(img)
+    assert len(boxes) == 1
+    assert extract_date_candidates(['유통기한 2026.12.05', '2026 . 11 . 30']) == [
+        '2026.12.05',
+        '2026.11.30',
+    ]
+    comp = build_vlm_composite(img, boxes)
+    assert comp.shape[0] > img.shape[0] and comp.shape[1] >= img.shape[1]
+
+
+def test_perception_node_hybrid_order():
+    from store_interfaces.msg import DetectedProduct
+    from store_vision.core.vision_vlm import VlmInspectionResult
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    ocr_calls = []
+    vlm_calls = []
+
+    class _FakeContam:
+        def inspect(self, roi, cls_name):
+            _ = roi
+            if cls_name == 'drink_front':
+                return SimpleNamespace(is_contaminated=False, score=0.01)  # suspect -> skip OCR
+            return SimpleNamespace(is_contaminated=False, score=0.0)
+
+    class _FakeOcr:
+        def read_roi(self, roi):
+            _ = roi
+            ocr_calls.append(len(ocr_calls))
+            if len(ocr_calls) == 1:
+                return {'dates': ['2099.12.31'], 'label_boxes': [[10, 10, 80, 40]]}
+            return {'dates': [], 'label_boxes': [[10, 10, 80, 40]]}
+
+    class _FakeVlm:
+        api_key = 'dummy'
+        _client = None
+
+        def inspect_batch_parallel(self, tasks, max_workers=4):
+            _ = max_workers
+            out = {}
+            for idx, crop, name in tasks:
+                vlm_calls.append((idx, crop.shape, name))
+                if idx == 0:
+                    out[idx] = VlmInspectionResult('', True, 'black_marker_stain', 'MarkerContaminated', 'black_marker_stain')
+                else:
+                    out[idx] = VlmInspectionResult('2025.01.01', False, '', 'Expired', 'expired:2025.01.01')
+            return out
+
+    debug_msgs = []
+    node = SimpleNamespace(
+        _vlm_roi_pad_ratio=0.05,
+        _vlm_max_workers=4,
+        contam_detector=_FakeContam(),
+        ocr_reader=_FakeOcr(),
+        vlm_inspector=_FakeVlm(),
+        vlm_debug_pub=SimpleNamespace(publish=debug_msgs.append),
+        get_logger=lambda: SimpleNamespace(warning=lambda _: None),
+    )
+
+    p0 = DetectedProduct(yolo_class='drink_front', product_name='drink_lying', bbox_px=[10, 10, 90, 90])
+    p1 = DetectedProduct(yolo_class='pepero_almond_front', product_name='pepero_almond', bbox_px=[100, 10, 180, 90])
+    p2 = DetectedProduct(yolo_class='postick_front', product_name='postick', bbox_px=[200, 10, 280, 90])
+    products = [p0, p1, p2]
+    color = np.full((300, 320, 3), 120, dtype=np.uint8)
+
+    PerceptionNode._inspect_products(node, products, color, [0, 1, 2])
+
+    # p0 (contam_suspect) skipped OCR -> ocr_calls only 2 times (p1, p2)
+    assert len(ocr_calls) == 2
+    # p1 (OCR hit) skipped VLM -> vlm_calls only 2 times (p0, p2)
+    assert [c[0] for c in vlm_calls] == [0, 2]
+    # p2 received composite crop taller than original ROI
+    assert vlm_calls[1][1][0] > 90
+    assert products[0].status == 'MarkerContaminated'
+    assert products[1].status == 'Normal' and products[1].expiration_raw == '2099.12.31'
+    assert products[2].status == 'Expired' and products[2].expiration_raw == '2025.01.01'
+    assert len(debug_msgs) == 1

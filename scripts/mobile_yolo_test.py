@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import subprocess
 import sys
 import time
@@ -16,13 +17,50 @@ import torch
 import uvicorn
 from fastapi import FastAPI, File, Form, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
+from PIL import Image as PilImage
+from PIL import ImageDraw, ImageFont
 from ultralytics import YOLO
 
 _STORE_VISION_ROOT = Path("/home/ms-04/store_ws/src/store_vision")
 if str(_STORE_VISION_ROOT) not in sys.path:
     sys.path.insert(0, str(_STORE_VISION_ROOT))
 
+from store_vision.core.catalog_utils import infer_drink_posture
 from store_vision.core.contamination_detector import ContaminationDetector
+from store_vision.core.vision_vlm import VlmInspector, crop_roi_bgr
+
+_CLASS_DISPLAY_KO = {
+    "drink_front": "토마토주스",
+    "pepero_almond_front": "빼빼로",
+    "postick_front": "포스틱",
+    "product_back": "뒷면",
+    "vest": "조끼",
+}
+
+_STATUS_DISPLAY_KO = {
+    "Normal": "정상",
+    "Expired": "만료",
+    "MarkerContaminated": "오염",
+    "Unreadable": "판독불가",
+    "Unjudgeable": "판정불가",
+    "NeedsReorientation": "뒷면",
+}
+
+_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/nanum/NanumBarunGothicBold.ttf",
+    "/usr/share/fonts/truetype/nanum/NanumSquareB.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+)
+
+
+def _load_korean_font(size: int = 18) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for path in _FONT_CANDIDATES:
+        if Path(path).exists():
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
 
 _PRIMARY_WEIGHTS = Path("/home/ms-04/store_ws/config/weights/products_yolov8n.pt")
 _FALLBACK_WEIGHTS = Path("/home/ms-04/datasets/best.pt")
@@ -43,7 +81,22 @@ app = FastAPI(title="StoreBot Mobile YOLO Live Tester")
 
 _device = "cuda:0" if torch.cuda.is_available() else "cpu"
 _models: dict[str, YOLO] = {}
-_contamination_detector = ContaminationDetector(_REF_IMAGES_DIR)
+
+
+def _load_dotenv_if_present() -> None:
+    env_path = Path(__file__).resolve().parents[1] / ".env"
+    if not env_path.is_file() or os.environ.get("OPENAI_API_KEY"):
+        return
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
+
+
+_load_dotenv_if_present()
 
 
 def load_models() -> dict[str, YOLO]:
@@ -87,18 +140,20 @@ def _run_inference(img: np.ndarray, model_key: str, conf: float) -> tuple[list[d
                 y1_c = max(0, int(round(xyxy[1])))
                 x2_c = min(w, int(round(xyxy[2])))
                 y2_c = min(h, int(round(xyxy[3])))
-                contam = _contamination_detector.inspect(img[y1_c:y2_c, x1_c:x2_c], cls_name)
+                posture_ko = ""
+                if cls_name in ("drink_front", "drink"):
+                    posture = infer_drink_posture([x1_c, y1_c, x2_c, y2_c], 500.0, 500.0, 500.0, view_zone="shelf_front")
+                    posture_ko = "세워짐" if posture == "drink_standing" else "누워짐"
                 detections.append(
                     {
                         "model_key": key,
                         "class_id": cls_id,
                         "class_name": cls_name,
+                        "display_name": _CLASS_DISPLAY_KO.get(cls_name, cls_name),
+                        "posture_ko": posture_ko,
                         "conf": round(float(box.conf[0].item()), 4),
                         "bbox_xyxy": xyxy,
-                        "is_contaminated": contam.is_contaminated,
-                        "contamination_score": contam.score,
-                        "match_inliers": contam.match_inliers,
-                        "contamination_reason": contam.reason,
+                        "is_contaminated": False,
                     }
                 )
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -220,6 +275,10 @@ HTML_PAGE = """<!DOCTYPE html>
         </label>
       </div>
 
+      <div class="mode-row" style="margin-top:8px;margin-bottom:4px;">
+        <button class="btn" id="vlmBtn" style="flex:1;background:#0ea5e9;color:#0f172a;">📅 VLM 유통기한+오염 검수</button>
+      </div>
+
       <div class="slider-wrap">
         <span style="font-size:0.82rem;color:#cbd5e1;">신뢰도:</span>
         <input id="confSlider" type="range" min="0.15" max="0.85" step="0.05" value="0.40" />
@@ -254,6 +313,7 @@ HTML_PAGE = """<!DOCTYPE html>
     const galInput = document.getElementById("galInput");
     const liveBtn = document.getElementById("liveBtn");
     const flipBtn = document.getElementById("flipBtn");
+    const vlmBtn = document.getElementById("vlmBtn");
     const confSlider = document.getElementById("confSlider");
     const confVal = document.getElementById("confVal");
     const statusEl = document.getElementById("status");
@@ -268,20 +328,45 @@ HTML_PAGE = """<!DOCTYPE html>
     const fpsBadge = document.getElementById("fpsBadge");
     const tabBtns = document.querySelectorAll(".tab-btn");
 
-    const CLASS_COLORS = {
-      postick_front: "#eab308",
-      pepero_almond_front: "#22c55e",
-      drink_front: "#a855f7",
-      product_back: "#f97316",
-      vest: "#38bdf8",
-      ciga: "#ef4444",
+    const CLASS_DISPLAY_KO = {
+      postick_front: "포스틱",
+      pepero_almond_front: "빼빼로",
+      drink_front: "토마토주스",
+      product_back: "뒷면",
+      vest: "조끼",
+      ciga: "담배",
     };
+
+    const STATUS_DISPLAY_KO = {
+      Normal: "정상",
+      Expired: "만료",
+      MarkerContaminated: "오염",
+      Unreadable: "판독불가",
+      Unjudgeable: "판정불가",
+      NeedsReorientation: "뒷면",
+    };
+
+    const STATUS_COLORS = {
+      front: "#22c55e",   // 앞면 / 정상: 초록
+      back: "#f97316",    // 뒷면: 주황
+      contam: "#ef4444",  // 오염: 빨강
+      expired: "#3b82f6", // 유통기한 만료: 파랑
+    };
+
+    function getStatusColor(d) {
+      const vlmStatus = d.vlm_status || "";
+      if (d.class_name === "product_back" || vlmStatus === "NeedsReorientation") return STATUS_COLORS.back;
+      if (Boolean(d.is_contaminated) || vlmStatus === "MarkerContaminated") return STATUS_COLORS.contam;
+      if (vlmStatus === "Expired") return STATUS_COLORS.expired;
+      return STATUS_COLORS.front;
+    }
 
     let selectedModel = "best";
     let lastBlob = null;
     let stream = null;
     let ws = null;
     let isLive = false;
+    let useHttpLive = false;
     let inFlight = false;
     let facingMode = "environment";
     let frameTimes = [];
@@ -339,12 +424,23 @@ HTML_PAGE = """<!DOCTYPE html>
       }
       detList.innerHTML = detections
         .map((d) => {
-          const isContam = Boolean(d.is_contaminated);
-          const statusTag = d.class_name === "product_back"
-            ? "[뒷면]"
-            : (isContam ? `[오염 ${(Number(d.contamination_score || 0) * 100).toFixed(0)}%]` : "[정상]");
-          const nameColor = isContam ? "#f87171" : (CLASS_COLORS[d.class_name] || "#4ade80");
-          return `<div class="det-item"><div><span class="det-name" style="color:${nameColor}">${d.class_name} ${statusTag}</span><span class="det-model">${d.model_key} · inliers:${d.match_inliers ?? 0}</span></div><span class="det-conf">${(d.conf * 100).toFixed(1)}%</span></div>`;
+          const dispName = d.display_name || CLASS_DISPLAY_KO[d.class_name] || d.class_name;
+          const postureTag = d.posture_ko ? `(${d.posture_ko})` : "";
+          const vlmStatus = d.vlm_status || "";
+          const expRaw = d.expiration_raw ? ` ${d.expiration_raw}` : "";
+          const isContam = Boolean(d.is_contaminated) || vlmStatus === "MarkerContaminated";
+          let statusTag;
+          if (d.class_name === "product_back") {
+            statusTag = "[뒷면]";
+          } else if (vlmStatus) {
+            const stKo = STATUS_DISPLAY_KO[vlmStatus] || vlmStatus;
+            statusTag = `[${stKo}${expRaw}]`;
+          } else {
+            statusTag = "[앞면]";
+          }
+          const nameColor = getStatusColor(d);
+          const subText = vlmStatus ? `${d.class_name} · ${d.disposal_reason || "VLM 검수"}` : `${d.class_name} · 1단계 앞뒤 구분`;
+          return `<div class="det-item"><div><span class="det-name" style="color:${nameColor}">${dispName}${postureTag} ${statusTag}</span><span class="det-model">${subText}</span></div><span class="det-conf">${(d.conf * 100).toFixed(1)}%</span></div>`;
         })
         .join("");
     }
@@ -370,14 +466,16 @@ HTML_PAGE = """<!DOCTYPE html>
         const bw = (x2 - x1) * scaleX;
         const bh = (y2 - y1) * scaleY;
         const isContam = Boolean(d.is_contaminated);
-        const color = isContam ? "#ef4444" : (CLASS_COLORS[d.class_name] || "#38bdf8");
+        const color = getStatusColor(d);
 
         ctx.strokeStyle = color;
         ctx.lineWidth = 3;
         ctx.strokeRect(bx, by, bw, bh);
 
-        const tag = d.class_name === "product_back" ? "BACK" : (isContam ? "CONTAM" : "OK");
-        const label = `${d.class_name} [${tag}] ${(d.conf * 100).toFixed(0)}%`;
+        const dispName = d.display_name || CLASS_DISPLAY_KO[d.class_name] || d.class_name;
+        const postureTag = d.posture_ko ? `(${d.posture_ko})` : "";
+        const tag = d.class_name === "product_back" ? "뒷면" : "앞면";
+        const label = `${dispName}${postureTag} [${tag}] ${(d.conf * 100).toFixed(0)}%`;
         ctx.font = "bold 14px -apple-system, sans-serif";
         const tw = ctx.measureText(label).width + 10;
         const th = 22;
@@ -391,7 +489,8 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     function sendNextFrame() {
-      if (!isLive || !ws || ws.readyState !== WebSocket.OPEN || inFlight) return;
+      if (!isLive || inFlight) return;
+      if (!useHttpLive && (!ws || ws.readyState !== WebSocket.OPEN)) return;
       if (!video.videoWidth || !video.videoHeight) {
         requestAnimationFrame(sendNextFrame);
         return;
@@ -415,8 +514,37 @@ HTML_PAGE = """<!DOCTYPE html>
 
       inFlight = true;
       sendCanvas.toBlob(
-        (blob) => {
-          if (!blob || !isLive || !ws || ws.readyState !== WebSocket.OPEN) {
+        async (blob) => {
+          if (!blob || !isLive) {
+            inFlight = false;
+            return;
+          }
+          if (useHttpLive) {
+            try {
+              const form = new FormData();
+              form.append("file", blob, "frame.jpg");
+              form.append("conf", confSlider.value);
+              form.append("model_key", selectedModel);
+              form.append("draw", "false");
+              const res = await fetch("/predict", { method: "POST", body: form });
+              const data = await res.json();
+              inFlight = false;
+              if (!isLive) return;
+              const now = performance.now();
+              frameTimes.push(now);
+              while (frameTimes.length > 0 && now - frameTimes[0] > 1000) frameTimes.shift();
+              fpsBadge.textContent = `${frameTimes.length} FPS`;
+              latencyBadge.textContent = `${data.inference_ms} ms`;
+              drawOverlay(data.detections || [], sw, sh);
+              renderDetList(data.detections || []);
+              if (isLive) requestAnimationFrame(sendNextFrame);
+            } catch (err) {
+              inFlight = false;
+              if (isLive) setTimeout(() => requestAnimationFrame(sendNextFrame), 300);
+            }
+            return;
+          }
+          if (!ws || ws.readyState !== WebSocket.OPEN) {
             inFlight = false;
             return;
           }
@@ -431,6 +559,18 @@ HTML_PAGE = """<!DOCTYPE html>
         "image/jpeg",
         0.72
       );
+    }
+
+    function startHttpLiveFallback() {
+      if (!isLive && !stream) return;
+      useHttpLive = true;
+      isLive = true;
+      inFlight = false;
+      frameTimes = [];
+      liveBtn.textContent = "⏹ 실시간 중지";
+      liveBtn.classList.add("running");
+      statusEl.textContent = "✅ 실시간 YOLO 동작 중 (HTTP 모드)";
+      sendNextFrame();
     }
 
     async function startLive() {
@@ -455,10 +595,19 @@ HTML_PAGE = """<!DOCTYPE html>
       videoStage.style.display = "block";
       resultCard.style.display = "block";
       resultTitle.textContent = "🎥 실시간 검출";
+      useHttpLive = false;
 
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       ws = new WebSocket(`${proto}//${location.host}/ws/predict`);
+      const wsTimer = setTimeout(() => {
+        if (ws && ws.readyState !== WebSocket.OPEN) {
+          try { ws.close(); } catch (_) {}
+          ws = null;
+          startHttpLiveFallback();
+        }
+      }, 1500);
       ws.onopen = () => {
+        clearTimeout(wsTimer);
         isLive = true;
         inFlight = false;
         frameTimes = [];
@@ -467,6 +616,12 @@ HTML_PAGE = """<!DOCTYPE html>
         statusEl.textContent = "✅ 실시간 YOLO 동작 중";
         ws.send(JSON.stringify({ model_key: selectedModel, conf: Number(confSlider.value) }));
         sendNextFrame();
+      };
+      ws.onerror = () => {
+        clearTimeout(wsTimer);
+        if (!isLive && stream && !useHttpLive) {
+          startHttpLiveFallback();
+        }
       };
       ws.onmessage = (ev) => {
         inFlight = false;
@@ -552,13 +707,14 @@ HTML_PAGE = """<!DOCTYPE html>
       });
     }
 
-    async function runPredict(blob) {
+    async function runPredict(blob, runVlm = false) {
       if (isLive) stopLive();
-      statusEl.textContent = "⏳ GPU 추론 중...";
+      statusEl.textContent = runVlm ? "⏳ YOLO + GPT-4o VLM 유통기한 검수 중..." : "⏳ GPU 추론 중...";
       const form = new FormData();
       form.append("file", blob, "capture.jpg");
       form.append("conf", confSlider.value);
       form.append("model_key", selectedModel);
+      form.append("run_vlm", runVlm ? "true" : "false");
 
       try {
         const res = await fetch("/predict", { method: "POST", body: form });
@@ -585,6 +741,26 @@ HTML_PAGE = """<!DOCTYPE html>
         statusEl.textContent = "전송 오류: " + e;
       }
     }
+
+    vlmBtn.addEventListener("click", () => {
+      if (isLive && video.videoWidth && video.videoHeight) {
+        sendCanvas.width = video.videoWidth;
+        sendCanvas.height = video.videoHeight;
+        sendCtx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
+        sendCanvas.toBlob((blob) => {
+          if (blob) {
+            lastBlob = blob;
+            runPredict(blob, true);
+          }
+        }, "image/jpeg", 0.90);
+        return;
+      }
+      if (lastBlob) {
+        runPredict(lastBlob, true);
+      } else {
+        statusEl.textContent = "먼저 실시간 시작 또는 사진 찍기/앨범 선택으로 이미지를 올려주세요.";
+      }
+    });
 
     async function handleFile(e) {
       const file = e.target.files?.[0];
@@ -628,32 +804,53 @@ def health() -> JSONResponse:
 
 
 def _draw_boxes(img: np.ndarray, detections: list[dict]) -> np.ndarray:
-    """Draw bounding boxes with contamination-aware colors."""
+    """Draw bounding boxes with fixed 4-color spec (front/normal=green, back=orange, contam=red, expired=blue)."""
     canvas = img.copy()
-    palette = {
-        "best": (34, 197, 94),
-    }
+    labels_to_draw: list[tuple[int, int, str, tuple[int, int, int]]] = []
     for det in detections:
         x1, y1, x2, y2 = [int(round(v)) for v in det["bbox_xyxy"]]
-        is_contam = bool(det.get("is_contaminated", False))
-        color = (68, 68, 239) if is_contam else palette.get(det["model_key"], (0, 255, 255))
-        tag = "BACK" if det["class_name"] == "product_back" else ("CONTAM" if is_contam else "OK")
-        label = f"{det['class_name']} [{tag}] {det['conf'] * 100:.0f}%"
+        vlm_status = det.get("vlm_status", "")
+        exp_raw = det.get("expiration_raw", "")
+        is_contam = bool(det.get("is_contaminated", False)) or vlm_status == "MarkerContaminated"
+        if det["class_name"] == "product_back" or vlm_status == "NeedsReorientation":
+            color = (22, 115, 249)   # 주황 (#f97316)
+        elif is_contam:
+            color = (68, 68, 239)    # 빨강 (#ef4444)
+        elif vlm_status == "Expired":
+            color = (246, 130, 59)   # 파랑 (#3b82f6)
+        else:
+            color = (94, 197, 34)    # 초록 (#22c55e)
+
+        disp_name = det.get("display_name") or _CLASS_DISPLAY_KO.get(det["class_name"], det["class_name"])
+        posture_tag = f"({det['posture_ko']})" if det.get("posture_ko") else ""
+        if det["class_name"] == "product_back":
+            tag = "뒷면"
+        elif vlm_status:
+            st_ko = _STATUS_DISPLAY_KO.get(vlm_status, vlm_status)
+            tag = f"{st_ko} {exp_raw}".strip()
+        else:
+            tag = "앞면"
+        label = f"{disp_name}{posture_tag} [{tag}] {det['conf'] * 100:.0f}%"
         cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 3)
-        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
+        labels_to_draw.append((x1, y1, label, color))
+
+    if not labels_to_draw:
+        return canvas
+
+    pil_img = PilImage.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(pil_img)
+    font = _load_korean_font(18)
+    for x1, y1, label, bgr in labels_to_draw:
+        rgb = (bgr[2], bgr[1], bgr[0])
+        bbox = draw.textbbox((0, 0), label, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
         y_top = max(y1 - th - 10, 0)
-        cv2.rectangle(canvas, (x1, y_top), (x1 + tw + 8, y_top + th + 8), color, -1)
-        cv2.putText(
-            canvas,
-            label,
-            (x1 + 4, y_top + th + 4),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (15, 23, 42),
-            2,
-            cv2.LINE_AA,
-        )
-    return canvas
+        draw.rectangle([x1, y_top, x1 + tw + 10, y_top + th + 8], fill=rgb)
+        draw.text((x1 + 5, y_top + 3), label, font=font, fill=(15, 23, 42))
+    return cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+
+
+_vlm_inspector = VlmInspector(model="gpt-4o")
 
 
 @app.post("/predict")
@@ -661,6 +858,8 @@ async def predict(
     file: UploadFile = File(...),
     conf: float = Form(0.40),
     model_key: str = Form(DEFAULT_MODEL_KEY),
+    run_vlm: bool = Form(False),
+    draw: bool = Form(True),
 ) -> JSONResponse:
     raw = await file.read()
     arr = np.frombuffer(raw, dtype=np.uint8)
@@ -673,16 +872,38 @@ async def predict(
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
 
-    annotated = _draw_boxes(img, detections)
-    ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-    if not ok:
-        return JSONResponse({"error": "Failed to encode output image"}, status_code=500)
+    if run_vlm and detections:
+        vlm_tasks = []
+        for idx, det in enumerate(detections):
+            if det["class_name"] == "product_back":
+                det["vlm_status"] = "NeedsReorientation"
+                det["expiration_raw"] = ""
+                det["disposal_reason"] = ""
+            else:
+                roi = crop_roi_bgr(img, det["bbox_xyxy"], pad_ratio=0.05)
+                vlm_tasks.append((idx, roi, det["class_name"]))
+        if vlm_tasks:
+            vlm_results = _vlm_inspector.inspect_batch_parallel(vlm_tasks, max_workers=4)
+            for idx, vres in vlm_results.items():
+                detections[idx]["vlm_status"] = vres.status
+                detections[idx]["expiration_raw"] = vres.expiration_raw
+                detections[idx]["disposal_reason"] = vres.disposal_reason
+                if vres.is_contaminated:
+                    detections[idx]["is_contaminated"] = True
+
+    image_b64 = ""
+    if draw:
+        annotated = _draw_boxes(img, detections)
+        ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        if not ok:
+            return JSONResponse({"error": "Failed to encode output image"}, status_code=500)
+        image_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
 
     return JSONResponse(
         {
             "inference_ms": elapsed_ms,
             "detections": detections,
-            "image_b64": base64.b64encode(buf.tobytes()).decode("ascii"),
+            "image_b64": image_b64,
         }
     )
 

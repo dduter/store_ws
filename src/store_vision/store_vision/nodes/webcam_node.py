@@ -1,3 +1,4 @@
+from pathlib import Path
 from time import monotonic
 
 import cv2
@@ -12,17 +13,44 @@ from store_interfaces.msg import NodeHealth
 from store_vision.nodes.image_utils import numpy_to_image_msg
 
 
+_BY_ID_DIR = Path('/dev/v4l/by-id')
+_LOGITECH_PATTERNS = (
+    '*046d*C270*video-index0',
+    '*C270*video-index0',
+    '*046d*video-index0',
+)
+
+
+def resolve_webcam_source(
+    camera_index: int,
+    device_path: str = '',
+    by_id_dir: Path = _BY_ID_DIR,
+) -> int | str:
+    """Resolve webcam source: explicit device_path -> Logitech C270 by-id -> camera_index."""
+    explicit = (device_path or '').strip()
+    if explicit:
+        return explicit
+    if by_id_dir.is_dir():
+        for pattern in _LOGITECH_PATTERNS:
+            matches = sorted(by_id_dir.glob(pattern))
+            if matches:
+                return str(matches[0])
+    return camera_index
+
+
 class WebcamNode(Node):
     """조끼 검출용 USB 영상 발행과 원격 모드의 카메라 인계를 담당한다."""
 
     def __init__(self) -> None:
         super().__init__('webcam_node')
         self.declare_parameters('', [
-            ('camera_index', 0), ('width', 640), ('height', 480),
+            ('camera_index', 0), ('device_path', ''), ('width', 640), ('height', 480),
             ('fps', 15.0), ('mock_mode', False), ('heartbeat_period_sec', 2.0),
         ])
         param = self.get_parameter
         self._camera_index = param('camera_index').value
+        self._device_path = param('device_path').value
+        self._active_source: int | str = self._camera_index
         self._width = param('width').value
         self._height = param('height').value
         self._fps = param('fps').value
@@ -78,7 +106,9 @@ class WebcamNode(Node):
                 if monotonic() < self._retry_at:
                     return
                 self._retry_at = monotonic() + 1.0
-                capture = cv2.VideoCapture(self._camera_index)
+                source = resolve_webcam_source(self._camera_index, self._device_path)
+                self._active_source = source
+                capture = cv2.VideoCapture(source)
                 if not capture.isOpened():
                     capture.release()
                     return
@@ -101,9 +131,9 @@ class WebcamNode(Node):
         elif self._mock:
             state, message = 'OK', '모의 웹캠 영상을 발행 중입니다.'
         elif self._capture is None:
-            state, message = 'WAITING', f'웹캠 장치 {self._camera_index} 연결을 기다리는 중입니다.'
+            state, message = 'WAITING', f'웹캠 장치 {self._active_source} 연결을 기다리는 중입니다.'
         else:
-            state, message = 'OK', f'웹캠 장치 {self._camera_index} 영상을 발행 중입니다.'
+            state, message = 'OK', f'웹캠 장치 {self._active_source} 영상을 발행 중입니다.'
         self._health_pub.publish(NodeHealth(
             node_name=self.get_name(), alive=True, state=state, message=message,
             stamp=self.get_clock().now().to_msg(),
