@@ -81,12 +81,14 @@ class OrchestratorNode(Node):
         self.declare_parameter("scan_timeout_sec", 15.0)
         self.declare_parameter("action_timeout_sec", 90.0)
         self.declare_parameter("enable_front_scan", True)
+        self.declare_parameter("run_vlm_inspection", True)
 
         ont_path = self.get_parameter("ontology_path").get_parameter_value().string_value
         cat_path = self.get_parameter("catalog_path").get_parameter_value().string_value
         zones_path = self.get_parameter("zones_path").get_parameter_value().string_value
         self._scan_timeout = self.get_parameter("scan_timeout_sec").get_parameter_value().double_value
         self._action_timeout = self.get_parameter("action_timeout_sec").get_parameter_value().double_value
+        self._run_vlm_inspection = self.get_parameter("run_vlm_inspection").get_parameter_value().bool_value
 
         self._kg = KGManager()
         self._kg.load_initial_graph(ont_path, cat_path, zones_yaml=zones_path)
@@ -243,7 +245,7 @@ class OrchestratorNode(Node):
 
         req = ScanWorkspace.Request()
         req.zone = zone
-        req.run_vlm_inspection = run_vlm
+        req.run_vlm_inspection = bool(run_vlm and self._run_vlm_inspection)
 
         done_evt = threading.Event()
         future = self._scan_client.call_async(req)

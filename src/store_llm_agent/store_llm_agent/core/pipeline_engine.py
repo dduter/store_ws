@@ -796,10 +796,15 @@ class StorePipelineEngine:
         if parsed.intent == "order":
             if checkout_fulfilled >= total_requested and total_requested > 0:
                 trace.success = True
-                trace.message = "고객 주문 처리 완료"
+                trace.message = self._summarize_completion(
+                    "주문하신 상품 전달을 완료했습니다.", trace.executed_actions
+                )
             elif checkout_fulfilled > 0 and confirm_partial:
                 trace.success = True
-                trace.message = f"요청하신 상품 중 준비 가능한 {checkout_fulfilled}개 전달 완료"
+                trace.message = self._summarize_completion(
+                    f"요청하신 상품 중 준비 가능한 {checkout_fulfilled}개를 전달했습니다.",
+                    trace.executed_actions,
+                )
             elif checkout_fulfilled > 0:
                 trace.success = False
                 trace.message = self._format_stock_notice(
@@ -825,10 +830,33 @@ class StorePipelineEngine:
 
         trace.success = True
         if parsed.intent == "inbound":
-            trace.message = "입고 3단 진열대 정리 완료"
+            trace.message = self._summarize_completion(
+                "입고 3단 진열대 정리를 완료했습니다.", trace.executed_actions
+            )
         else:
-            trace.message = "검수 및 폐기 처리 완료"
+            work_actions = [
+                a for a in trace.executed_actions
+                if a.action_type not in ("scan_pose", "home")
+            ]
+            if not work_actions:
+                trace.message = "매대 검수를 완료했습니다. (폐기·뒤집기 대상 없음)"
+            else:
+                trace.message = self._summarize_completion(
+                    "매대 검수 및 폐기 처리를 완료했습니다.", trace.executed_actions
+                )
         return trace
+
+    @staticmethod
+    def _summarize_completion(prefix: str, actions: list[RobotActionStep]) -> str:
+        """실행된 핵심 로봇 행동들의 reason을 요약해 완료 상황 설명 대사를 생성한다."""
+        details = [
+            a.reason.strip()
+            for a in actions
+            if a.action_type not in ("scan_pose", "home") and a.reason.strip()
+        ]
+        if not details:
+            return prefix
+        return f"{prefix} ({', '.join(details)})"
 
     def build_ui_snapshot(self) -> dict[str, Any]:
         """관제 UI(`/store/ui_snapshot`)에 발행할 5개 표준 키 JSON 딕셔너리를 생성한다."""
