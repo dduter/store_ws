@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -104,6 +105,7 @@ class VoiceNode(Node):
                 if self._detector.is_wakeup():
                     self.get_logger().info("호출어 감지 → 음성 녹음 시작")
                     self._capture_and_publish("wakeword")
+                    time.sleep(1.0)
         except Exception as exc:
             self._health_state = "ERROR"
             self._health_msg = f"WakeWord 루프 중단: {exc}"

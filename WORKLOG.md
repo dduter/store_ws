@@ -1982,3 +1982,16 @@
 - **테스트 / 리뷰 결과**:
   - `python3 -m py_compile scripts/benchmark_storeplan.py` 및 `git diff --check` 통과.
 - **남은 TODO**: 없음.
+
+
+## [2026-12-01 16:37] `voice_node` / `WakeWordDetector` 녹음 후 호출어 연속 재감지 버그 수정
+
+- **목적 / 배경**: `voice_node`에서 호출어(`hello_rokey`) 감지 후 `pause()` → STT 녹음 → `resume()` 시 `openWakeWord` 모델 내부 롤링 버퍼가 초기화되지 않아 즉시 호출어가 재감지되는 현상을 수정함.
+- **담당 역할**: Antigravity 직접 수정 및 단위 테스트 검증.
+- **변경 파일 및 핵심 내용**:
+  - [voice_stt.py](file:///home/ms-04/store_ws/src/store_llm_agent/store_llm_agent/core/voice_stt.py): `WakeWordDetector.resume()`에서 스트림 재개 전 `self._model.reset()` 호출로 내부 예측 버퍼 초기화.
+  - [voice_node.py](file:///home/ms-04/store_ws/src/store_llm_agent/store_llm_agent/nodes/voice_node.py): `_wakeword_loop()`에서 캡처 완료 후 1.0초 쿨다운(`time.sleep(1.0)`) 추가.
+  - [test_voice_stt.py](file:///home/ms-04/store_ws/src/store_llm_agent/tests/test_voice_stt.py): `test_wakeword_detector_resume_resets_model_buffer` 회귀 테스트 추가.
+- **테스트 / 리뷰 결과**:
+  - `pytest -q src/store_llm_agent/tests/test_voice_stt.py`: **4 passed** (`git diff --check` 통과).
+- **남은 TODO**: 없음.

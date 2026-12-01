@@ -77,9 +77,11 @@ class WakeWordDetector:
             self._stream = None
 
     def resume(self) -> None:
-        """모델 재로드 없이 오디오 입력 스트림을 다시 연다."""
+        """모델 재로드 없이 내부 버퍼를 초기화하고 오디오 입력 스트림을 다시 연다."""
         if self._stream is not None:
             return
+        if self._model is not None and hasattr(self._model, "reset"):
+            self._model.reset()
         import sounddevice as sd
 
         self._stream = sd.InputStream(
