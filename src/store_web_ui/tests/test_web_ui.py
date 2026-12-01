@@ -136,13 +136,13 @@ def test_remote_request_state():
     state = core.StateStore()
     empty = {"active": False, "item": "", "message": "", "requested_at": ""}
     assert state.snapshot()["remote_request"] == empty
-    state.set_remote_request(True, "모형 담배", "요청")
+    state.set_remote_request(True, "담배", "요청")
     request = state.snapshot()["remote_request"]
-    assert request == {"active": True, "item": "모형 담배", "message": "요청", "requested_at": request["requested_at"]}
+    assert request == {"active": True, "item": "담배", "message": "요청", "requested_at": request["requested_at"]}
     assert datetime.fromisoformat(request["requested_at"]).utcoffset() == timedelta(0)
     request["item"] = ""
-    assert state.snapshot()["remote_request"]["item"] == "모형 담배"
-    state.set_remote_request(False, "모형 담배", "요청")
+    assert state.snapshot()["remote_request"]["item"] == "담배"
+    state.set_remote_request(False, "담배", "요청")
     assert state.version == 2
     assert state.snapshot()["remote_request"] == empty
 
@@ -239,17 +239,17 @@ def test_remote_request_api(dashboard):
     assert state.version == 0
     bridge.publish_text_cmd.assert_not_called()
     response = client.post(path, json={
-        "active": True, "item": "모형 담배", "message": "고객 요청", "send_text_cmd": True,
+        "active": True, "item": "담배", "message": "고객 요청", "send_text_cmd": True,
     }).json()
     request = state.snapshot()["remote_request"]
     assert response == {"ok": True, "remote_request": request}
     assert request["active"] is True and request["message"] == "고객 요청"
-    bridge.publish_text_cmd.assert_called_once_with("모형 담배 하나 주세요")
+    bridge.publish_text_cmd.assert_called_once_with("담배 하나 주세요")
     assert client.post(path, json={"active": False, "send_text_cmd": True}).json() == {
         "ok": True, "remote_request": {"active": False, "item": "", "message": "", "requested_at": ""},
     }
     bridge.publish_text_cmd.assert_called_once()
-    assert client.post(path, json={"active": True, "send_text_cmd": True}).json()["remote_request"]["item"] == "모형 담배"
+    assert client.post(path, json={"active": True, "send_text_cmd": True}).json()["remote_request"]["item"] == "담배"
     bridge.publish_text_cmd.assert_called_with("담배 하나 주세요")
 
 

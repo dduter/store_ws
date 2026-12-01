@@ -1955,3 +1955,19 @@
   - `colcon build --packages-select store_vision --symlink-install` 성공.
   - `pytest src/store_vision/tests/test_vision_core.py -q`: **87 passed in 0.63s**.
 - **남은 TODO**: 실물 검정 스티커 부착 상품으로 D435i 실기 검수 확인.
+
+
+
+## [2026-12-01 15:40] `origin/LLM` (`12180aa`) 로컬 `main` 병합 및 `"담배"` 명칭 통일
+
+- **목적 / 배경**: `origin/LLM`의 신규 TTS(`voice_tts.py`), `"담배"`/`"갑"` 단위 파싱, 주문 취소 처리 변경사항을 로컬 `main`에 병합하고, `products_catalog.yaml`의 실측 물리값(`57.0 mm`, `3.0 N`, `60×90×2.2 mm`)을 보존하면서 `store_web_ui`까지 `"담배"` 명칭으로 일관되게 통일함.
+- **담당 역할**: Antigravity 단독 병합·충돌 해결·UI 통일·빌드/테스트 검증.
+- **변경 파일 및 핵심 내용**:
+  - `origin/LLM` (`12180aa`) 병합: `voice_tts.py`, `test_voice_tts.py`, `orchestrator.py`(`enable_tts`), `benchmark_storeplan.py`, `llm_parser.py`, `pipeline_engine.py`, `sim_world.py`, `voice_stt.py`, `TEST_SCENARIOS.txt` 및 LLM 테스트 3종 반영.
+  - [products_catalog.yaml](file:///home/ms-04/store_ws/config/products_catalog.yaml): `ciga`/`cigarette_mock`의 `display_name`/`name`을 `"담배"`로 변경하고 로컬 `main`의 실측 파지(`57.0 mm`, `3.0 N`)·치수(`60×90×2.2 mm`) 유지.
+  - [app.js](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/static/app.js), [index.html](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/static/index.html), [server.py](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/server.py), [test_web_ui.py](file:///home/ms-04/store_ws/src/store_web_ui/tests/test_web_ui.py): 잔존 `"모형 담배"` 참조를 `"담배"`로 통일.
+- **테스트 / 리뷰 결과**:
+  - `colcon build --symlink-install --packages-select store_interfaces store_llm_agent store_robot_control store_vision store_web_ui store_bringup`: 6개 패키지 빌드 성공 (`3.86s`).
+  - `pytest -q src/store_llm_agent/tests src/store_vision/tests src/store_robot_control/tests src/store_web_ui/tests`: **542 passed in 45.13s**.
+  - `node --check src/store_web_ui/store_web_ui/static/app.js` 및 `git diff --check` 통과.
+- **남은 TODO**: `orchestrator` TTS(`edge-tts` / `gTTS`) 사용 시 해당 Python 패키지 설치 필요 (`enable_tts:=false`로 비활성화 가능).

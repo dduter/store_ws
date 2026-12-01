@@ -1,4 +1,4 @@
-"""STOREPLAN E2E 시나리오 테스트 (확정 3종 × 각 3개 실물 = 총 9개 상품 + 모형 담배 기준)."""
+"""STOREPLAN E2E 시나리오 테스트 (확정 3종 × 각 3개 실물 = 총 9개 상품 + 담배 기준)."""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -347,9 +347,9 @@ def test_e2e_8_out_of_stock_returns_success_false() -> None:
 
 
 def test_e2e_9_remote_auth_product_and_remote_intent_blocked() -> None:
-    parsed_tobacco = OrderConditions(intent="order", items=[ItemCondition(name="모형 담배", quantity=1)])
+    parsed_tobacco = OrderConditions(intent="order", items=[ItemCondition(name="담배", quantity=1)])
     engine = _build_engine(parsed_tobacco, [TaskSpec(intent="order")], [([], _containers_ok())])
-    res_tobacco = engine.handle_command("모형 담배 하나 줘")
+    res_tobacco = engine.handle_command("담배 하나 줘")
     assert res_tobacco.allowed is False
     assert res_tobacco.success is False
     assert res_tobacco.executed_actions == []
