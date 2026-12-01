@@ -46,6 +46,12 @@
         <h2>진행 안내</h2>
         <p id="customer-progress" role="status">주문을 기다리고 있습니다.</p>
       </section>
+      <section class="customer-camera">
+        <h2>실시간 매장 · 로봇 카메라 (YOLO 인식) <span class="badge" id="customer-realsense">대기</span></h2>
+        <figure>
+          <img src="/stream/realsense_customer" alt="실시간 매장 로봇 카메라 영상">
+        </figure>
+      </section>
       <section>
         <h2>현재 구매 가능한 매대 상품</h2>
         <ul id="customer-inventory" class="product-list"></ul>
@@ -61,20 +67,19 @@
       <section id="admin-gate">
         <div class="vest-heading">
           <h2>형광조끼 인식 대기 <span id="vest-status" class="badge">형광조끼: 미연결</span></h2>
-          <button id="gate-manual-toggle" type="button">직접 비밀번호 입력</button>
+          <button id="gate-manual-toggle" type="button" class="primary">관리자 페이지 바로 입장</button>
         </div>
-        <p class="hint">카메라에 형광조끼가 인식되면 관리자 비밀번호 입력창이 열립니다.</p>
+        <p class="hint">카메라에 형광조끼가 인식되면 자동으로 관리자 페이지가 열립니다.</p>
         <div class="gate-grid">
           <figure class="gate-cam">
             <figcaption>형광조끼 인식 카메라 <span class="badge" id="webcam">대기</span></figcaption>
             <img src="/stream/webcam" alt="형광조끼 인식 카메라 영상">
           </figure>
           <div class="gate-side">
-            <div id="gate-auth-box" class="gate-auth" hidden>
-              <h3>관리자 인증</h3>
-              <p class="hint" id="gate-auth-hint">형광조끼가 인식되었습니다. 관리자 비밀번호를 입력하세요.</p>
+            <div id="gate-auth-box" class="gate-auth">
+              <h3>관리자 페이지 입장</h3>
+              <p class="hint" id="gate-auth-hint">비밀번호 없이 바로 관리자 페이지에 입장할 수 있습니다.</p>
               <form id="gate-form" class="actions">
-                <input id="gate-admin-key" type="password" autocomplete="off" aria-label="관리자 비밀번호" placeholder="관리자 비밀번호" required>
                 <button class="primary">관리자 페이지 입장</button>
               </form>
             </div>
@@ -100,7 +105,6 @@
             <h2>MediaPipe 손 제어 · 관리자 원격 조작 <span class="badge" id="remote-state">비활성</span></h2>
             <p class="hint">모형 담배 전달 / 수동 제어</p>
             <form id="remote-form" class="actions">
-              <input id="admin-key" type="password" autocomplete="off" aria-label="관리자 키" placeholder="관리자 키" required>
               <button class="primary" value="on">원격 모드 활성화</button><button value="off">원격 모드 해제</button>
             </form>
             <fieldset id="controls" disabled>

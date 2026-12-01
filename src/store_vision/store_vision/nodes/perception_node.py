@@ -365,11 +365,12 @@ class PerceptionNode(Node):
                 continue
 
             depth_mm = float(np.median(valid))
+            flip_live_scan = request.zone == 'flip_zone' and color is not None
             display_pepero_scan = (
                 request.zone in ('display', 'inspect')
                 and yolo_cls.lower() in ('pepero_almond', 'pepero_almond_front', 'pepero')
             )
-            display_align_scan = display_pepero_scan or (
+            display_align_scan = flip_live_scan or display_pepero_scan or (
                 request.zone == 'display'
                 and yolo_cls.lower() in (
                     'drink', 'drink_lying', 'drink_front', 'drink_back', 'product_back',
@@ -377,16 +378,21 @@ class PerceptionNode(Node):
             )
             u0, v0 = u, v
             if inbound_scan or display_align_scan:
-                # 3단 빼빼로는 진한 초록 상자라 선반 끝 뎁스 낙차 대신 LAB 컬러 실루엣으로 회전각을 정확히 추출한다.
-                use_color = color if (inbound_scan or display_pepero_scan) else None
-                u, v, yaw = self._refine_pose_from_depth_silhouette(
+                # 3단 빼빼로·Flip Zone은 LAB 컬러 실루엣으로 중심과 회전각을 정밀 추출한다.
+                use_color = color if (inbound_scan or display_pepero_scan or flip_live_scan) else None
+                refine_kwargs: dict = {'color': use_color, 'mode': mode, 'fx': fx}
+                if debug_img is not None:
+                    refine_kwargs['debug_canvas'] = debug_img
+                refine_fn = getattr(
+                    self, '_refine_pose_from_depth_silhouette',
+                    PerceptionNode._refine_pose_from_depth_silhouette,
+                )
+                u, v, yaw = refine_fn(
                     depth, bbox, depth_mm, u, v, yaw,
-                    color=use_color,
-                    mode=mode, fx=fx,
-                    debug_canvas=debug_img,
+                    **refine_kwargs,
                 )
             ref_depth_mm = depth_mm
-            if inbound_scan and mode in ('pepero', 'postick'):
+            if (inbound_scan and (mode in ('pepero', 'postick') or yolo_cls.lower().endswith('_back'))) or flip_live_scan:
                 r_col, r_row = int(round(u)), int(round(v))
                 r_patch = depth[max(0, r_row - 2):r_row + 3, max(0, r_col - 2):r_col + 3]
                 r_valid = r_patch[np.isfinite(r_patch) & (r_patch > 0)]
@@ -399,8 +405,9 @@ class PerceptionNode(Node):
             base_rz = camera_yaw_to_base_rz(
                 yaw, t_base2gripper, self._t_gripper2camera, directed=(mode is not None),
             )
-            if inbound_scan and hasattr(self, 'get_logger'):
-                self.get_logger().info(
+            logger = self.get_logger() if hasattr(self, 'get_logger') else None
+            if inbound_scan and logger is not None and hasattr(logger, 'info'):
+                logger.info(
                     f'[INBOUND_DET] cls={yolo_cls} conf={confidence:.2f} bbox={bbox} '
                     f'uv=({u0:.1f},{v0:.1f})->({u:.1f},{v:.1f}) depth={depth_mm:.1f}mm '
                     f'ref_depth={ref_depth_mm:.1f}mm yaw={yaw:.1f} -> '
@@ -627,6 +634,14 @@ class PerceptionNode(Node):
             inner = np.zeros_like(cand)
             inner[iy1:iy2, ix1:ix2] = 255
             cand = cv2.bitwise_and(cand, inner)
+            # 적층·혼재 시 아래층 상품이나 상자 바닥이 LAB 마스크에 섞이지 않도록 중심 깊이(±45mm)로 게이팅한다.
+            roi_depth = depth[py1:py2, px1:px2].astype(np.float32)
+            valid_d = np.isfinite(roi_depth) & (roi_depth > 0)
+            if np.isfinite(depth_mm) and depth_mm > 0 and np.count_nonzero(valid_d) >= 20:
+                depth_consistent = (~valid_d) | (np.abs(roi_depth - depth_mm) <= 45.0)
+                gated = cv2.bitwise_and(cand, depth_consistent.astype(np.uint8) * 255)
+                if np.count_nonzero(gated) >= int(0.18 * max(1, bw * bh)):
+                    cand = gated
             cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((5, 5), dtype=np.uint8))
             cand = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, np.ones((15, 15), dtype=np.uint8))
             fill = float(np.count_nonzero(cand)) / float(max(1, bw * bh))
@@ -834,10 +849,11 @@ class PerceptionNode(Node):
                 for prod_idx, _, _ in vlm_tasks:
                     products[prod_idx].status = 'Unjudgeable'
 
-        if hasattr(self, 'get_logger'):
+        logger = self.get_logger() if hasattr(self, 'get_logger') else None
+        if logger is not None and hasattr(logger, 'info'):
             inspect_canvas = color.copy() if (color is not None and color.size) else None
             for p in products:
-                self.get_logger().info(
+                logger.info(
                     f'[INSPECT] id={p.track_id} cls={p.yolo_class} bbox={list(p.bbox_px)} '
                     f'status={p.status} exp="{p.expiration_raw}" reason="{p.disposal_reason}" '
                     f'pose={[round(v, 1) for v in p.pose_3d_base]}'

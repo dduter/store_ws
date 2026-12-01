@@ -260,9 +260,9 @@ class ActionDomain:
             return "unknown"
 
         x, y, z, _ = pose
-        # 0) 고정 Flip Zone 근접 확인 (XY <= 55mm)
+        # 0) 고정 Flip Zone 근접 확인 (180° 뒤집기 직후 40~70mm 밀림까지 수용하도록 95mm 반경 사용)
         if self.flip_zone_pose is not None:
-            if math.hypot(x - self.flip_zone_pose[0], y - self.flip_zone_pose[1]) <= 55.0:
+            if math.hypot(x - self.flip_zone_pose[0], y - self.flip_zone_pose[1]) <= 95.0:
                 return "flip_zone"
 
         # 1) 버퍼 슬롯 근접 확인 (XY <= 55mm)

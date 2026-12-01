@@ -57,6 +57,111 @@ def parse_vest_boxes(raw: str) -> list[dict]:
     return boxes
 
 
+def parse_yolo_boxes(raw: str) -> list[dict]:
+    """/store/yolo_detections JSON에서 상품 YOLO 바운딩 박스 목록을 파싱한다."""
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return []
+    if not isinstance(payload, dict) or not isinstance(payload.get("detections"), list):
+        return []
+    boxes = []
+    for item in payload["detections"]:
+        if not isinstance(item, dict):
+            continue
+        cls_name = str(item.get("class_name", "")).strip()
+        if not cls_name or cls_name.lower() in ("vest", "fluorescent_vest"):
+            continue
+        coords = item.get("bbox_px")
+        if not isinstance(coords, list) or len(coords) != 4:
+            continue
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in coords):
+            continue
+        conf = item.get("conf", 0.0)
+        conf_val = float(conf) if type(conf) in (int, float) and math.isfinite(conf) else 0.0
+        boxes.append({
+            "class_name": cls_name,
+            "conf": max(0.0, min(1.0, conf_val)),
+            "bbox_px": [int(round(v)) for v in coords],
+        })
+    return boxes
+
+
+def parse_vlm_boxes(raw: str) -> list[dict]:
+    """/store/vlm_inspection_debug JSON에서 유통기한·오염 검수 결과를 파싱한다."""
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return []
+    if not isinstance(payload, dict) or not isinstance(payload.get("products"), list):
+        return []
+    boxes = []
+    for item in payload["products"]:
+        if not isinstance(item, dict):
+            continue
+        coords = item.get("bbox_px")
+        if not isinstance(coords, list) or len(coords) != 4:
+            continue
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in coords):
+            continue
+        cls_name = str(item.get("yolo_class", "") or "product").strip()
+        boxes.append({
+            "class_name": cls_name,
+            "conf": None,
+            "bbox_px": [int(round(v)) for v in coords],
+            "status": str(item.get("status", "") or "").strip(),
+            "expiration_raw": str(item.get("expiration_raw", "") or "").strip(),
+            "disposal_reason": str(item.get("disposal_reason", "") or "").strip(),
+        })
+    return boxes
+
+
+def _bbox_iou(a: list[int], b: list[int]) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    if inter <= 0:
+        return 0.0
+    area_a = max(1, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / float(area_a + area_b - inter)
+
+
+def merge_yolo_and_vlm_boxes(yolo_boxes: list[dict], vlm_boxes: list[dict]) -> list[dict]:
+    """실시간 YOLO 박스에 최신 VLM 유통기한·오염 판독 결과를 IoU/근접 매칭해 합친다."""
+    if not vlm_boxes:
+        return [dict(b) for b in yolo_boxes]
+    matched_vlm: set[int] = set()
+    merged: list[dict] = []
+    for ybox in yolo_boxes:
+        item = dict(ybox)
+        best_idx, best_score = -1, 0.0
+        ycx = (ybox["bbox_px"][0] + ybox["bbox_px"][2]) / 2.0
+        ycy = (ybox["bbox_px"][1] + ybox["bbox_px"][3]) / 2.0
+        for idx, vbox in enumerate(vlm_boxes):
+            if idx in matched_vlm:
+                continue
+            iou = _bbox_iou(ybox["bbox_px"], vbox["bbox_px"])
+            vcx = (vbox["bbox_px"][0] + vbox["bbox_px"][2]) / 2.0
+            vcy = (vbox["bbox_px"][1] + vbox["bbox_px"][3]) / 2.0
+            dist = math.hypot(ycx - vcx, ycy - vcy)
+            same_cls = ybox["class_name"].lower() == vbox["class_name"].lower()
+            score = iou if iou >= 0.2 else ((0.19 - dist / 1000.0) if (same_cls and dist <= 120.0) else 0.0)
+            if score > best_score:
+                best_idx, best_score = idx, score
+        if best_idx >= 0:
+            matched_vlm.add(best_idx)
+            vbox = vlm_boxes[best_idx]
+            item["status"] = vbox.get("status", "")
+            item["expiration_raw"] = vbox.get("expiration_raw", "")
+            item["disposal_reason"] = vbox.get("disposal_reason", "")
+        merged.append(item)
+    for idx, vbox in enumerate(vlm_boxes):
+        if idx not in matched_vlm:
+            merged.append(dict(vbox))
+    return merged
+
+
 class StateStore:
     def __init__(self, stale_timeout_sec=6.0):
         self._lock = RLock()
@@ -252,6 +357,32 @@ _ENCODINGS = {
 }
 
 
+_STATUS_COLORS_BGR = {
+    "NORMAL": (106, 235, 172),
+    "EXPIRED": (140, 129, 255),
+    "MARKERCONTAMINATED": (70, 130, 255),
+    "UNREADABLE": (110, 193, 255),
+    "UNJUDGEABLE": (110, 193, 255),
+    "NEEDSREORIENTATION": (240, 216, 98),
+}
+
+
+def _format_vlm_tag(status: str, expiration_raw: str) -> str:
+    key = status.strip().upper()
+    exp = expiration_raw.strip()
+    if key == "EXPIRED":
+        return f"EXPIRED {exp}".strip()
+    if key == "MARKERCONTAMINATED":
+        return f"CONTAMINATED {exp}".strip()
+    if key == "NORMAL":
+        return f"OK {exp}".strip()
+    if key in ("UNREADABLE", "UNJUDGEABLE"):
+        return "UNREADABLE"
+    if key == "NEEDSREORIENTATION":
+        return "BACKSIDE"
+    return f"{status} {exp}".strip()
+
+
 def _draw_detection_boxes(image: np.ndarray, boxes: list[dict]) -> np.ndarray:
     canvas = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
     h, w = canvas.shape[:2]
@@ -261,11 +392,19 @@ def _draw_detection_boxes(image: np.ndarray, boxes: list[dict]) -> np.ndarray:
         x2, y2 = max(0, min(w - 1, x2)), max(0, min(h - 1, y2))
         if x2 <= x1 or y2 <= y1:
             continue
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), (106, 235, 172), 2)
-        label = f"{box['class_name']} {box['conf'] * 100:.0f}%"
+        status = str(box.get("status", "") or "").strip()
+        exp = str(box.get("expiration_raw", "") or "").strip()
+        color = _STATUS_COLORS_BGR.get(status.upper(), (106, 235, 172)) if status else (106, 235, 172)
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
+        conf = box.get("conf")
+        label = f"{box['class_name']} {conf * 100:.0f}%" if isinstance(conf, (int, float)) else str(box["class_name"])
+        if status:
+            tag = _format_vlm_tag(status, exp)
+            if tag:
+                label = f"{label} | {tag}"
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
         ty = max(th + 6, y1)
-        cv2.rectangle(canvas, (x1, ty - th - 6), (min(w - 1, x1 + tw + 8), ty), (106, 235, 172), -1)
+        cv2.rectangle(canvas, (x1, ty - th - 6), (min(w - 1, x1 + tw + 8), ty), color, -1)
         cv2.putText(canvas, label, (x1 + 4, ty - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (10, 17, 27), 2, cv2.LINE_AA)
     return canvas
 

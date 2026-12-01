@@ -54,7 +54,11 @@ def create_app(state_store, bridge, frame_buffer, *, allow_vest_simulation: bool
     }
     placeholders = {
         name: make_placeholder_jpeg(title, "Waiting for camera")
-        for name, title in (("realsense", "RealSense Eye-in-Hand"), ("webcam", "Store Webcam"))
+        for name, title in (
+            ("realsense", "RealSense Eye-in-Hand"),
+            ("realsense_customer", "RealSense Store Camera"),
+            ("webcam", "Store Webcam"),
+        )
     }
     active_remote_token = {"value": None}
     vest_simulation_lock = asyncio.Lock()
@@ -181,7 +185,7 @@ def create_app(state_store, bridge, frame_buffer, *, allow_vest_simulation: bool
     @app.post("/api/remote/verify")
     async def verify(request: Request):
         body = await read_object(request)
-        key, enabled = body.get("admin_key"), body.get("enable_remote")
+        key, enabled = body.get("admin_key", ""), body.get("enable_remote")
         if not isinstance(key, str) or type(enabled) is not bool:
             raise HTTPException(422, "관리자 키와 원격 모드 설정을 확인하세요.")
         granted, reason = await asyncio.to_thread(bridge.verify_remote_key, key, enabled)

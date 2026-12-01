@@ -471,3 +471,47 @@ def test_parse_vest_boxes_and_draw_overlay():
     decoded = decode(jpeg)
     assert decoded.shape == (64, 64, 3)
     assert decoded.sum() > 0
+
+
+def test_yolo_vlm_overlay_and_customer_realsense_ui(dashboard):
+    client, *_ = dashboard
+    html = client.get("/").text
+    assert 'id="customer-realsense"' in html
+    assert 'src="/stream/realsense_customer"' in html
+    assert 'id="admin-key"' not in html
+
+    yolo_raw = json.dumps({
+        "detections": [
+            {"class_name": "pepero_almond_front", "conf": 0.95, "bbox_px": [10, 10, 110, 110]},
+            {"class_name": "vest", "conf": 0.99, "bbox_px": [0, 0, 20, 20]},
+        ]
+    })
+    vlm_raw = json.dumps({
+        "products": [
+            {
+                "yolo_class": "pepero_almond_front",
+                "bbox_px": [12, 12, 108, 108],
+                "status": "Expired",
+                "expiration_raw": "2024.06.03",
+                "disposal_reason": "expired:2024.06.03",
+            }
+        ]
+    })
+    yolo_boxes = core.parse_yolo_boxes(yolo_raw)
+    vlm_boxes = core.parse_vlm_boxes(vlm_raw)
+    assert len(yolo_boxes) == 1 and yolo_boxes[0]["class_name"] == "pepero_almond_front"
+    merged = core.merge_yolo_and_vlm_boxes(yolo_boxes, vlm_boxes)
+    assert merged[0]["status"] == "Expired" and merged[0]["expiration_raw"] == "2024.06.03"
+
+    blank = np.zeros((160, 240, 3), dtype=np.uint8)
+    cust_jpeg = core.ros_image_to_jpeg(240, 160, "bgr8", blank.tobytes(), boxes=yolo_boxes)
+    admin_jpeg = core.ros_image_to_jpeg(240, 160, "bgr8", blank.tobytes(), boxes=merged)
+    assert cust_jpeg and admin_jpeg and cust_jpeg != admin_jpeg
+
+
+def test_remote_verify_allows_keyless_toggle(dashboard):
+    client, _, bridge, *_ = dashboard
+    resp = client.post("/api/remote/verify", json={"enable_remote": True})
+    assert resp.status_code == 200
+    assert resp.json()["granted"] is True
+    bridge.verify_remote_key.assert_called_once_with("", True)

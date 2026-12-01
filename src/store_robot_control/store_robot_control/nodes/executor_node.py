@@ -1104,6 +1104,11 @@ class ExecutorNode(Node):
                     bx -= 9.5
                     by -= 6.0
                     bz -= 30.0
+                elif grasp.category == "product_back":
+                    # 미상 뒷면 상품도 실측 베이스 X 편차(-9.5mm)를 적용해 Flip Zone 이송 파지 정확도를 확보합니다.
+                    bx -= 9.5
+                    by -= 15.0
+                    bz -= 25.0
                 else:
                     # 입고상자 바닥 높이 상품은 3D 핸드아이 편차(-27.5, -27.0, -25.0mm)를 보정합니다.
                     bx -= 27.5
@@ -1657,6 +1662,43 @@ class ExecutorNode(Node):
                 self._transit_to_6d, handle, hover_6d, 25.0, 25.0,
             )
 
+    def _nudge_from_wall(self, handle, goal):
+        """입고상자 벽에 붙어 핑거 공간이 부족한 상품을 상면 마찰 드래그로 상자 중앙 쪽으로 끌어온다."""
+        tx, ty, tz, _ = (float(goal["target_pose"][i]) for i in range(4))
+        dx, dy = float(goal["dest_pose"][0]), float(goal["dest_pose"][1])
+        cat = str(goal.get("product_category") or "").strip().lower()
+        if cat == "pepero_almond":
+            sx, sy = tx - 9.5, ty - 6.0
+            contact_z = max(-135.0, tz - 35.0)
+        elif cat in ("drink", "drink_lying", "drink_standing"):
+            sx, sy = tx - 9.5, ty - 27.0
+            contact_z = max(-95.0, tz - 33.0)
+        else:
+            sx, sy = tx - 9.5, ty - 15.0
+            contact_z = max(-125.0, tz - 35.0)
+        ex = dx - 9.5
+        ey = dy - (6.0 if cat == "pepero_almond" else (27.0 if cat.startswith("drink") else 15.0))
+        contact_z = max(self._guard.z_min_at(sx, sy), self._guard.z_min_at(ex, ey), contact_z)
+        transit_z = min(self._guard.bounds["z_max"], max(contact_z + 150.0, 110.0))
+
+        above_start = self._checked_pose([sx, sy, transit_z, 0.0])
+        touch_start = self._checked_pose([sx, sy, contact_z, 0.0])
+        touch_end = self._checked_pose([ex, ey, contact_z, 0.0])
+        above_end = self._checked_pose([ex, ey, transit_z, 0.0])
+        self.get_logger().info(
+            f"[WALL_NUDGE] cat={cat} [{sx:.1f},{sy:.1f}] -> [{ex:.1f},{ey:.1f}] z={contact_z:.1f}"
+        )
+        slow_vel, slow_acc = min(self._velocity, 15.0), min(self._acceleration, 15.0)
+        steps = [
+            ("close_compact", self._gripper.open_mm, (25.0, 20.0)),
+            ("approach", self._approach, (handle, above_start)),
+            ("descend", self._move_linear, (touch_start, slow_vel, slow_acc)),
+            ("drag_inward", self._move_linear, (touch_end, slow_vel, slow_acc)),
+            ("retreat", self._move_linear, (above_end,)),
+        ]
+        for idx, (stage, cmd, args) in enumerate(steps, 1):
+            self._step(handle, stage, idx, len(steps), cmd, *args)
+
     def _execute_task(self, handle):
         started = monotonic()
         request = handle.request
@@ -1702,6 +1744,8 @@ class ExecutorNode(Node):
                 self._align_display_product(handle, goal)
             elif action == "closeup_inspect":
                 self._closeup_inspect(handle, goal)
+            elif action == "nudge_from_wall":
+                self._nudge_from_wall(handle, goal)
             elif action in TRANSFER_ACTIONS or action == "reorient":
                 try:
                     grasp = self._grasp.plan_grasp(

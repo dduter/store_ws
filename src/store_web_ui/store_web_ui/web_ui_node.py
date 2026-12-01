@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
@@ -14,7 +15,16 @@ from std_msgs.msg import Bool, String
 from store_interfaces.msg import NodeHealth
 from store_interfaces.srv import VerifyRemoteKey
 
-from .core.state_store import FrameBuffer, StateStore, parse_vest_boxes, parse_vest_payload, ros_image_to_jpeg
+from .core.state_store import (
+    FrameBuffer,
+    StateStore,
+    merge_yolo_and_vlm_boxes,
+    parse_vest_boxes,
+    parse_vest_payload,
+    parse_vlm_boxes,
+    parse_yolo_boxes,
+    ros_image_to_jpeg,
+)
 from .server import create_app
 
 
@@ -44,7 +54,11 @@ class WebUiNode(Node):
         self._frames = FrameBuffer()
         self._vest_boxes = []
         self._vest_boxes_at = 0.0
-        self._last_granted_key = ""
+        self._yolo_boxes = []
+        self._yolo_boxes_at = 0.0
+        self._vlm_boxes = []
+        self._vlm_boxes_at = 0.0
+        self._last_granted_key = os.environ.get("REMOTE_ADMIN_KEY", "")
         self._shutdown = Event()
         self._callbacks = ReentrantCallbackGroup()
         self._text_pub = self.create_publisher(String, "/store/text_cmd", 10)
@@ -64,6 +78,8 @@ class WebUiNode(Node):
         for kind, topic, handler, qos in (
             (String, "/store/ui_snapshot", lambda msg: self._state.update_snapshot(msg.data), 10),
             (String, "/store/vision/vest_detected", self._on_vest_detected, 10),
+            (String, "/store/yolo_detections", self._on_yolo_detections, 10),
+            (String, "/store/vlm_inspection_debug", self._on_vlm_debug, 10),
             (NodeHealth, "/store/node_health", self._on_health, 10),
             (String, "/store/mode/state", lambda msg: self._state.set_mode(msg.data), 10),
             (Bool, "/store/mode/remote_override",
@@ -124,7 +140,28 @@ class WebUiNode(Node):
         })
 
     def _on_image(self, name, msg):
-        boxes = self._vest_boxes if (name == "webcam" and (monotonic() - self._vest_boxes_at) <= 1.5) else None
+        now = monotonic()
+        if name == "realsense":
+            yolo_boxes = self._yolo_boxes if (now - self._yolo_boxes_at) <= 2.0 else []
+            customer_jpeg = ros_image_to_jpeg(
+                msg.width, msg.height, msg.encoding, msg.data, self._max_width,
+                self._jpeg_quality, step=msg.step, boxes=yolo_boxes or None,
+            )
+            if customer_jpeg is not None:
+                self._frames.update("realsense_customer", customer_jpeg)
+            vlm_active = bool(self._vlm_boxes) and (now - self._vlm_boxes_at) <= 45.0
+            if vlm_active:
+                admin_boxes = merge_yolo_and_vlm_boxes(yolo_boxes, self._vlm_boxes)
+                admin_jpeg = ros_image_to_jpeg(
+                    msg.width, msg.height, msg.encoding, msg.data, self._max_width,
+                    self._jpeg_quality, step=msg.step, boxes=admin_boxes or None,
+                )
+                if admin_jpeg is not None:
+                    self._frames.update("realsense", admin_jpeg)
+            elif customer_jpeg is not None:
+                self._frames.update("realsense", customer_jpeg)
+            return
+        boxes = self._vest_boxes if (name == "webcam" and (now - self._vest_boxes_at) <= 1.5) else None
         jpeg = ros_image_to_jpeg(
             msg.width, msg.height, msg.encoding, msg.data, self._max_width,
             self._jpeg_quality, step=msg.step, boxes=boxes,
@@ -136,6 +173,16 @@ class WebUiNode(Node):
         self._state.update_vest_detection(*parse_vest_payload(msg.data))
         self._vest_boxes = parse_vest_boxes(msg.data)
         self._vest_boxes_at = monotonic()
+
+    def _on_yolo_detections(self, msg):
+        self._yolo_boxes = parse_yolo_boxes(msg.data)
+        self._yolo_boxes_at = monotonic()
+
+    def _on_vlm_debug(self, msg):
+        boxes = parse_vlm_boxes(msg.data)
+        if boxes:
+            self._vlm_boxes = boxes
+            self._vlm_boxes_at = monotonic()
 
     def publish_ptt_trigger(self):
         self._ptt_pub.publish(Bool(data=True))
@@ -182,9 +229,10 @@ class WebUiNode(Node):
     def verify_remote_key(self, admin_key, enable_remote):
         if not self._verify_client.service_is_ready():
             return False, "원격 키 검증 서비스가 준비되지 않았습니다."
+        effective_key = admin_key or self._last_granted_key or os.environ.get("REMOTE_ADMIN_KEY", "")
         try:
             future = self._verify_client.call_async(
-                VerifyRemoteKey.Request(admin_key=admin_key, enable_remote=enable_remote),
+                VerifyRemoteKey.Request(admin_key=effective_key, enable_remote=enable_remote),
             )
             completed = Event()
             future.add_done_callback(lambda _: completed.set())
@@ -195,14 +243,15 @@ class WebUiNode(Node):
             response = future.result()
         except Exception:
             return False, "원격 키 검증 서비스 호출에 실패했습니다."
-        if response.granted:
-            self._last_granted_key = admin_key if enable_remote else ""
-        return response.granted, response.reason.replace(admin_key, "****") if admin_key else response.reason
+        if response.granted and effective_key:
+            self._last_granted_key = effective_key
+        return response.granted, response.reason.replace(effective_key, "****") if effective_key else response.reason
 
     def deactivate_remote(self):
-        if not self._last_granted_key:
+        effective_key = self._last_granted_key or os.environ.get("REMOTE_ADMIN_KEY", "")
+        if not effective_key:
             return False, "저장된 원격 인증 키가 없습니다."
-        return self.verify_remote_key(self._last_granted_key, False)
+        return self.verify_remote_key(effective_key, False)
 
 
 def main(args=None):

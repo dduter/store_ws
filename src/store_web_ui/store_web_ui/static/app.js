@@ -10,21 +10,23 @@ let remoteEnabled = false;
 let remoteToken = sessionStorage.getItem("remoteToken") || null;
 let previousMode;
 let adminUnlocked = sessionStorage.getItem("adminUnlocked") === "1";
-let manualAuthOpen = false;
+let manualLocked = false;
 let lastVestDetected = false;
-let vestLatched = false;
 const requestedView = new URLSearchParams(location.search).get("view");
 const viewNames = ["customer", "admin"];
 
 function syncAdminGate(vestDetected = lastVestDetected) {
   lastVestDetected = Boolean(vestDetected);
-  if (lastVestDetected) vestLatched = true;
+  if (lastVestDetected && !manualLocked && !adminUnlocked) {
+    adminUnlocked = true;
+    sessionStorage.setItem("adminUnlocked", "1");
+  }
   byId("admin-gate").hidden = adminUnlocked;
   byId("admin-workspace").hidden = !adminUnlocked;
-  byId("gate-auth-box").hidden = adminUnlocked || !(vestLatched || manualAuthOpen);
-  byId("gate-auth-hint").textContent = vestLatched
-    ? "형광조끼가 인식되었습니다. 관리자 비밀번호를 입력하세요."
-    : "관리자 비밀번호를 입력하면 관리자 페이지로 이동합니다.";
+  byId("gate-auth-box").hidden = adminUnlocked;
+  byId("gate-auth-hint").textContent = lastVestDetected
+    ? "형광조끼가 인식되었습니다. 바로 입장할 수 있습니다."
+    : "비밀번호 없이 바로 관리자 페이지에 입장할 수 있습니다.";
 }
 
 function element(tag, value, className) {
@@ -230,7 +232,12 @@ function render(state) {
   }
   byId("controls").disabled = !remoteEnabled || !remoteToken || state.emergency_stop;
   for (const [name, camera] of Object.entries(state.cameras)) {
-    setBadge(name, camera.live ? `${camera.fps.toFixed(1)} FPS` : "대기", camera.live ? "ok" : "");
+    const label = camera.live ? `${camera.fps.toFixed(1)} FPS` : "대기";
+    const tone = camera.live ? "ok" : "";
+    setBadge(name, label, tone);
+    if (name === "realsense" && byId("customer-realsense")) {
+      setBadge("customer-realsense", label, tone);
+    }
   }
   renderHealth(state.node_health);
   const nextLog = JSON.stringify([state.agent_log, state.ui_events]);
@@ -336,9 +343,9 @@ for (const [id, stop] of [["estop", true], ["resume", false]]) {
 }
 
 async function submitRemoteVerify(form, inputId, enableRemote, unlockOnGrant = false) {
-  const input = byId(inputId);
-  const admin_key = input.value;
-  input.value = "";
+  const input = inputId ? byId(inputId) : null;
+  const admin_key = input ? input.value : "";
+  if (input) input.value = "";
   if (!enableRemote) {
     stopJog();
     if (typeof stopHandCam === "function") stopHandCam(true);
@@ -353,9 +360,8 @@ async function submitRemoteVerify(form, inputId, enableRemote, unlockOnGrant = f
       else sessionStorage.removeItem("remoteToken");
       if (unlockOnGrant && enableRemote) {
         adminUnlocked = true;
+        manualLocked = false;
         sessionStorage.setItem("adminUnlocked", "1");
-        manualAuthOpen = false;
-        vestLatched = false;
         syncAdminGate();
       }
     }
@@ -370,20 +376,25 @@ async function submitRemoteVerify(form, inputId, enableRemote, unlockOnGrant = f
   finally { buttons.forEach((button) => { button.disabled = false; }); }
 }
 
+function enterAdminWorkspace() {
+  adminUnlocked = true;
+  manualLocked = false;
+  sessionStorage.setItem("adminUnlocked", "1");
+  syncAdminGate();
+}
+
 byId("remote-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  submitRemoteVerify(event.currentTarget, "admin-key", event.submitter?.value !== "off", false);
+  submitRemoteVerify(event.currentTarget, null, event.submitter?.value !== "off", false);
 });
 
 byId("gate-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  submitRemoteVerify(event.currentTarget, "gate-admin-key", true, true);
+  enterAdminWorkspace();
 });
 
 byId("gate-manual-toggle").addEventListener("click", () => {
-  manualAuthOpen = !manualAuthOpen;
-  syncAdminGate();
-  if (manualAuthOpen) byId("gate-admin-key").focus();
+  enterAdminWorkspace();
 });
 
 byId("admin-lock").addEventListener("click", async () => {
@@ -395,8 +406,7 @@ byId("admin-lock").addEventListener("click", async () => {
     } catch {}
   }
   adminUnlocked = false;
-  manualAuthOpen = false;
-  vestLatched = false;
+  manualLocked = true;
   remoteToken = null;
   sessionStorage.removeItem("adminUnlocked");
   sessionStorage.removeItem("remoteToken");

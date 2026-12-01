@@ -101,13 +101,25 @@ class SymbolicPlanner:
             ]
 
         if subgoal.goal_type in ("in_container", "on_tier_slot"):
-            if subgoal.goal_type == "on_tier_slot" and prod.is_drink and (
+            if subgoal.goal_type == "on_tier_slot" and (
                 prod.is_backside or prod.status == "NeedsReorientation"
             ):
                 return self._candidate_actions(state, Subgoal(goal_type="front_facing", track_id=prod.track_id), domain)
             dest = subgoal.target or ""
-            # 입고 상자 2층 물품을 빼내면 아래 1층이 새로 드러날 수 있으므로 재스캔 표시
-            rescan = (prod.location == "inbound_box" and prod.depth_layer == 2)
+            # 입고 상자 2층 물품이거나 실기(Flip Zone 설정)에서 인접 혼재 상품(<=160mm)이 있으면 꺼낸 뒤 재스캔한다.
+            has_nearby_inbound = (
+                domain.flip_zone_pose is not None
+                and prod.location == "inbound_box"
+                and prod.pose_valid
+                and any(
+                    other.track_id != prod.track_id
+                    and other.location == "inbound_box"
+                    and other.pose_valid
+                    and ((other.pose[0] - prod.pose[0]) ** 2 + (other.pose[1] - prod.pose[1]) ** 2) ** 0.5 <= 160.0
+                    for other in state.products
+                )
+            )
+            rescan = (prod.location == "inbound_box" and (prod.depth_layer == 2 or has_nearby_inbound))
             return [
                 SymbolicAction(
                     action_type="pick_place",
@@ -128,13 +140,14 @@ class SymbolicPlanner:
                 )
             ]
             # 고정 Flip Zone이 설정된 경우 pick_place(-> flip_zone, rz=0°) 선행 후보 추가
+            # 입고상자 뒷면 상품은 종류와 무관하게 Flip Zone 이동 직후 재스캔해 안착 자세로 뒤집는다.
             if domain.flip_zone_pose is not None and prod.location != "flip_zone":
                 candidates.append(
                     SymbolicAction(
                         action_type="pick_place",
                         track_id=prod.track_id,
                         dest_id="flip_zone",
-                        needs_rescan=prod.is_drink and prod.location == "inbound_box",
+                        needs_rescan=(prod.location == "inbound_box"),
                         reason=f"고정 Flip Zone 이동(rz=0°) 후 뒤집기 ({prod.track_id})",
                     )
                 )

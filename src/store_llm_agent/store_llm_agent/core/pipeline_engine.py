@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import hypot
+from math import cos, hypot, radians, sin
 from pathlib import Path
 from typing import Any, Callable
 
@@ -21,7 +21,12 @@ from store_llm_agent.core.llm_parser import LLMParser, OrderConditions
 from store_llm_agent.core.mode_fsm import ModeFSM
 from store_llm_agent.core.scene_explorer import SceneExplorer
 from store_llm_agent.core.symbolic_planner import SymbolicPlanner
-from store_llm_agent.core.task_formalizer import Subgoal, TaskFormalizer, TaskSpec
+from store_llm_agent.core.task_formalizer import (
+    Subgoal,
+    TaskFormalizer,
+    TaskSpec,
+    compute_recommended_tier_mapping,
+)
 
 ScanCallback = Callable[[str, bool], tuple[bool, str, list[Any], list[Any]]]
 ExecuteCallback = Callable[[RobotActionStep], tuple[bool, str]]
@@ -409,6 +414,178 @@ class StorePipelineEngine:
         if updated:
             self.kg.sync_from_scan(self._last_products, self._last_containers, observed_zone="inspect")
         return updated
+
+    def _prioritize_inbound_subgoals(
+        self,
+        trace: PipelineTrace,
+        subgoals: list[Subgoal],
+        world_state: Any,
+    ) -> list[Subgoal]:
+        """입고상자에 여러 상품이 섞여 있을 때 2층(적층) → 높은 Z → 핑거·벽·인접 여유 큰 순으로 우선 추출한다."""
+        if len(subgoals) <= 1:
+            return subgoals
+        inbound_prods = [p for p in world_state.products if p.location == "inbound_box" and p.pose_valid]
+        if len(inbound_prods) <= 1:
+            return subgoals
+
+        bounds = self.domain.zone_bounds.get("inbound_box", {})
+        xr = bounds.get("x_range", [36.1, 425.7])
+        yr = bounds.get("y_range", [-631.4, -341.3])
+        x_lo, x_hi = (float(xr[0]), float(xr[1])) if len(xr) >= 2 else (36.1, 425.7)
+        y_lo, y_hi = (float(yr[0]), float(yr[1])) if len(yr) >= 2 else (-631.4, -341.3)
+
+        def extraction_score(sg: Subgoal, orig_idx: int) -> tuple[int, int, int, float, int]:
+            prod = world_state.get_product(sg.track_id) if sg.track_id else None
+            if prod is None or prod.location != "inbound_box" or not prod.pose_valid:
+                # 이미 flip_zone/buffer에 있는 상품은 입고상자 상품보다 먼저 마무리한다.
+                return (3, 0, 0, 9999.0, -orig_idx)
+            px, py, pz, prz = prod.pose
+            # 1) 인접 상품까지의 최소 XY 거리 (클수록 다른 상품을 덜 건드리고 안전하게 빼낼 수 있음)
+            min_neighbor = min(
+                (
+                    hypot(px - other.pose[0], py - other.pose[1])
+                    for other in inbound_prods
+                    if other.track_id != prod.track_id
+                ),
+                default=300.0,
+            )
+            # 2) 그리퍼 양 핑거 열림 축(±55mm) 기준 입고상자 벽면 여유
+            jaw_half = 55.0
+            rad = radians(prz)
+            wx, wy = cos(rad), sin(rad)
+            wall_margin = 999.0
+            for sign in (-1.0, 1.0):
+                fx, fy = px + sign * jaw_half * wx, py + sign * jaw_half * wy
+                wall_margin = min(wall_margin, fx - x_lo, x_hi - fx, fy - y_lo, y_hi - fy)
+            clearance = min(min_neighbor, wall_margin + 90.0)
+            z_bin = int(round(pz / 15.0))
+            return (int(prod.depth_layer), z_bin, 1 if wall_margin >= 0.0 else 0, round(clearance, 1), -orig_idx)
+
+        ranked = sorted(
+            enumerate(subgoals),
+            key=lambda item: extraction_score(item[1], item[0]),
+            reverse=True,
+        )
+        ordered = [sg for _, sg in ranked]
+        summary = ", ".join(
+            f"{sg.track_id}(L{world_state.get_product(sg.track_id).depth_layer},"
+            f"Z={world_state.get_product(sg.track_id).pose[2]:.0f})"
+            if sg.track_id and world_state.get_product(sg.track_id) and world_state.get_product(sg.track_id).pose_valid
+            else str(sg.track_id)
+            for sg in ordered
+        )
+        self._log(trace, f"[INBOUND_ORDER] 혼재 추출 우선순위: {summary}")
+        return ordered
+
+    def _resolve_flip_target_slot(
+        self,
+        product: Any,
+        catalog: list[dict[str, Any]],
+        parsed: OrderConditions,
+        preferred_slot: str | None,
+        world_state: Any,
+    ) -> str | None:
+        """Flip Zone에서 앞면 확인된 상품의 목표 진열대 빈 슬롯을 결정한다."""
+        tier_names = sorted({s.rsplit("_", 1)[0] for s in self.domain.all_tier_slot_ids})
+        tier_mapping = compute_recommended_tier_mapping(
+            catalog=catalog,
+            sort_by=parsed.sort_by,
+            sort_order=parsed.sort_order,
+            tier_names=tier_names,
+        )
+        if self.domain.flip_zone_pose is not None and "tier_2" in tier_mapping:
+            drink_names = {c["name"] for c in catalog if c.get("robot_category") == "bottle" and c.get("name")}
+            drink_tier = next((t for t, name in tier_mapping.items() if name in drink_names), None)
+            if drink_tier:
+                tier_mapping["tier_2"], tier_mapping[drink_tier] = tier_mapping[drink_tier], tier_mapping["tier_2"]
+
+        target_tier = next((t for t, name in tier_mapping.items() if name and name == product.name), None)
+        if target_tier is None:
+            if product.is_drink:
+                target_tier = "tier_2"
+            elif product.robot_product_key == "postick":
+                target_tier = "tier_1"
+            elif product.robot_product_key == "pepero_almond":
+                target_tier = "tier_3"
+
+        candidates = [preferred_slot, *self.domain.all_tier_slot_ids]
+        if target_tier:
+            slot = next(
+                (s for s in candidates if s and s.startswith(f"{target_tier}_") and s not in world_state.occupied_slots),
+                None,
+            )
+            if slot is not None:
+                return slot
+        return next((s for s in candidates if s and s not in world_state.occupied_slots), None)
+
+    def _maybe_nudge_wall_item(
+        self,
+        trace: PipelineTrace,
+        subgoals: list[Subgoal],
+        world_state: Any,
+        nudge_counts: dict[tuple[str, int, int], int],
+    ) -> bool:
+        """최우선 입고 상품이 상자 벽에 밀착돼 핑거 여유가 없으면 중앙으로 끌어온 뒤 재스캔하도록 True를 반환한다."""
+        if not subgoals or self.domain.flip_zone_pose is None:
+            return False
+        sg = subgoals[0]
+        if not sg.track_id:
+            return False
+        prod = world_state.get_product(sg.track_id)
+        if prod is None or prod.location != "inbound_box" or not prod.pose_valid:
+            return False
+
+        bounds = self.domain.zone_bounds.get("inbound_box", {})
+        xr = bounds.get("x_range", [36.1, 425.7])
+        yr = bounds.get("y_range", [-631.4, -341.3])
+        if len(xr) < 2 or len(yr) < 2:
+            return False
+        x_lo, x_hi = float(xr[0]), float(xr[1])
+        y_lo, y_hi = float(yr[0]), float(yr[1])
+
+        px, py, pz, prz = prod.pose
+        # 실측 베이스 X/Y 편차를 반영해 실제 그리퍼 양 핑거 위치와 상자 벽 간격을 확인한다.
+        rx, ry = px - 9.5, py - (6.0 if prod.robot_product_key == "pepero_almond" else 15.0)
+        jaw_half = 56.0 if prod.robot_product_key == "pepero_almond" else (48.0 if prod.is_drink else 40.0)
+        rad = radians(prz)
+        wx, wy = cos(rad), sin(rad)
+        wall_margin = 999.0
+        for sign in (-1.0, 1.0):
+            fx, fy = rx + sign * jaw_half * wx, ry + sign * jaw_half * wy
+            wall_margin = min(wall_margin, fx - x_lo, x_hi - fx, fy - y_lo, y_hi - fy)
+        if wall_margin >= 5.0:
+            return False
+
+        key = (str(prod.yolo_class), int(round(px / 40.0)), int(round(py / 40.0)))
+        if nudge_counts.get(key, 0) >= 1:
+            return False
+        nudge_counts[key] = 1
+
+        cx, cy = (x_lo + x_hi) / 2.0, (y_lo + y_hi) / 2.0
+        vx, vy = cx - px, cy - py
+        norm = hypot(vx, vy)
+        if norm < 10.0:
+            return False
+        pull_mm = min(55.0, norm)
+        dest_x = max(x_lo + 85.0, min(x_hi - 85.0, px + pull_mm * vx / norm))
+        dest_y = max(y_lo + 85.0, min(y_hi - 85.0, py + pull_mm * vy / norm))
+        step = RobotActionStep(
+            action_type="nudge_from_wall",
+            track_id=prod.track_id,
+            product_category=prod.execution_category,
+            target_pose=[px, py, pz, prz],
+            dest_pose=[dest_x, dest_y, pz, prz],
+            reason=f"{prod.name or prod.track_id} 벽 밀착(여유 {wall_margin:.0f}mm) 해소 → 상자 중앙으로 끌어오기",
+        )
+        ok, err = self._run_step(trace, step)
+        if not ok:
+            self._log(trace, f"[WALL_NUDGE_SKIP] {prod.track_id} 끌어오기 생략 ({err})")
+            return False
+        self._log(
+            trace,
+            f"[WALL_NUDGE] {prod.track_id} ({px:.0f},{py:.0f}) -> ({dest_x:.0f},{dest_y:.0f}) 후 재스캔",
+        )
+        return True
 
     def handle_command(self, text: str, source: str = "text") -> PipelineTrace:
         """자연어 명령을 받아 권한 확인 → 1차 파싱 → STOREPLAN 폐루프 실행을 수행한다."""
@@ -909,14 +1086,16 @@ class StorePipelineEngine:
         moved = False
         exceeded_loops = True
         skip_next_scan_pose = False
-        staged_drink = False
-        staged_drink_rolled = False
+        staged_flip = False
+        staged_flip_done = False
+        staged_flip_recentered = False
         staged_slot = None
         resume_inbound = False
         closeup_cache: dict[tuple[str, int, int], tuple[str, str, str]] = {}
+        nudge_counts: dict[tuple[str, int, int], int] = {}
 
         for cycle_idx in range(1, self.max_rescan_loops + 1):
-            scan_zone = "flip_zone" if staged_drink else zone
+            scan_zone = "flip_zone" if staged_flip else zone
             # 입고(inbound) 단계에서는 VLM 없이 좌표/앞뒤만 즉시 스캔하고, 후속 inspect 단계에서 VLM 일괄 검수
             # camera_orbit_scan(drink_standing reorient) 직후에는 로봇이 90° 측면 촬영 자세이므로 scan_pose 이동 생략
             ok, _, _ = self._scan_and_sync(
@@ -965,8 +1144,8 @@ class StorePipelineEngine:
                             buffer_stack=buffer_stack,
                         )
             flip_products = [p for p in world_state.products if p.location == "flip_zone"]
-            if staged_drink and (len(flip_products) != 1 or not flip_products[0].is_drink):
-                trace.message = "Flip Zone 재스캔에서 토마토주스 한 병의 파지 좌표를 확인하지 못했습니다."
+            if staged_flip and not flip_products:
+                trace.message = "Flip Zone 재스캔에서 뒤집기 대상 상품의 좌표를 확인하지 못했습니다."
                 return trace
             cycle_info: dict[str, Any] = {
                 "cycle": cycle_idx,
@@ -985,7 +1164,7 @@ class StorePipelineEngine:
             }
 
             explorer_ctx: dict[str, Any] | None = None
-            if self.scene_explorer is not None and not staged_drink:
+            if self.scene_explorer is not None and not staged_flip:
                 try:
                     exp_res = self.scene_explorer.explore(parsed, self.kg)
                     explorer_ctx = exp_res.to_prompt_dict()
@@ -999,22 +1178,58 @@ class StorePipelineEngine:
                     self._log(trace, f"[SCENE_EXPLORER_WARN] {exc}")
 
             try:
-                if staged_drink:
+                if staged_flip:
                     product = flip_products[0]
                     if product.is_backside or product.status == "NeedsReorientation":
-                        if staged_drink_rolled:
-                            trace.message = "Flip Zone에서 토마토주스를 뒤집은 뒤에도 앞면을 확인하지 못했습니다."
+                        if staged_flip_done:
+                            trace.message = f"Flip Zone에서 '{product.name or product.track_id}'을(를) 뒤집은 뒤에도 앞면을 확인하지 못했습니다."
                             return trace
-                        subgoal = Subgoal(goal_type="front_facing", track_id=product.track_id)
+                        # Flip Zone 재스캔 결과 안착 위치가 뒤집기 중심에서 45mm 초과 밀렸거나 20° 초과 틀어졌으면
+                        # 재스캔 좌표 기준으로 1회 정중앙 재정렬 후 뒤집는다.
+                        fz_pose = self.domain.flip_zone_pose
+                        if fz_pose is not None and product.pose_valid and not staged_flip_recentered:
+                            dist_fz = hypot(product.pose[0] - fz_pose[0], product.pose[1] - fz_pose[1])
+                            yaw_skew = abs(((product.pose[3] + 90.0) % 180.0) - 90.0)
+                            if dist_fz > 45.0 or (not product.is_drink and yaw_skew > 20.0):
+                                staged_flip_recentered = True
+                                recenter_step = RobotActionStep(
+                                    action_type="pick_place",
+                                    track_id=product.track_id,
+                                    product_category=product.execution_category,
+                                    target_pose=list(product.pose),
+                                    dest_pose=[fz_pose[0], fz_pose[1], fz_pose[2], 0.0],
+                                    reason=(
+                                        f"Flip Zone 재스캔 기준 정중앙 재정렬 "
+                                        f"(편차 {dist_fz:.0f}mm, {yaw_skew:.0f}°)"
+                                    ),
+                                )
+                                ok_rc, err_rc = self._run_step(trace, recenter_step)
+                                if ok_rc:
+                                    self._log(
+                                        trace,
+                                        f"[FLIP_RECENTER] {product.track_id} 재정렬 완료 → Flip Zone 재스캔",
+                                    )
+                                    trace.cycles.append(cycle_info)
+                                    continue
+                                self._log(trace, f"[FLIP_RECENTER_SKIP] 재정렬 생략 후 바로 뒤집기 ({err_rc})")
+                        subgoal = Subgoal(
+                            goal_type="front_facing",
+                            track_id=product.track_id,
+                            reason=f"Flip Zone 안착 자세로 '{product.name or product.track_id}' 180° 뒤집기",
+                        )
                     else:
-                        slot = next((
-                            slot_id for slot_id in (staged_slot, *self.domain.all_tier_slot_ids)
-                            if slot_id and slot_id.startswith("tier_2_") and slot_id not in world_state.occupied_slots
-                        ), None)
+                        slot = self._resolve_flip_target_slot(
+                            product, snap["catalog"], parsed, staged_slot, world_state,
+                        )
                         if slot is None:
-                            trace.message = "토마토주스를 진열할 빈 2단 슬롯이 없습니다."
+                            trace.message = f"'{product.name or product.track_id}'을(를) 진열할 빈 진열대 슬롯이 없습니다."
                             return trace
-                        subgoal = Subgoal(goal_type="on_tier_slot", track_id=product.track_id, target=slot)
+                        subgoal = Subgoal(
+                            goal_type="on_tier_slot",
+                            track_id=product.track_id,
+                            target=slot,
+                            reason=f"뒤집기 완료된 '{product.name or product.track_id}'을(를) {slot}에 진열",
+                        )
                     task_spec, sanitize_warnings = TaskSpec(intent="inbound", subgoals=[subgoal]), []
                 elif explorer_ctx is not None:
                     task_spec, sanitize_warnings = self.formalizer.formalize(
@@ -1029,6 +1244,18 @@ class StorePipelineEngine:
                 self._log(trace, f"[FORMALIZE_ERR] {exc}")
                 trace.cycles.append(cycle_info)
                 return trace
+
+            if zone == "inbound" and not staged_flip and task_spec.subgoals:
+                ordered_subgoals = self._prioritize_inbound_subgoals(trace, task_spec.subgoals, world_state)
+                if self._maybe_nudge_wall_item(trace, ordered_subgoals, world_state, nudge_counts):
+                    trace.cycles.append(cycle_info)
+                    continue
+                task_spec = TaskSpec(
+                    intent=task_spec.intent,
+                    subgoals=ordered_subgoals,
+                    reasoning=task_spec.reasoning,
+                    unfulfillable_reason=task_spec.unfulfillable_reason,
+                )
 
             cycle_info["reasoning"] = task_spec.reasoning
             cycle_info["subgoals"] = [
@@ -1135,7 +1362,7 @@ class StorePipelineEngine:
 
             cur_state = world_state
             rescan_for_retry = False
-            staged_drink_placed = False
+            staged_flip_placed = False
             for step, sym_act in zip(plan.actions, plan.symbolic_actions):
                 step_ok, step_err = self._run_step(trace, step)
                 if not step_ok:
@@ -1162,8 +1389,8 @@ class StorePipelineEngine:
                 elif sym_act.action_type == "pick_place" and sym_act.dest_id == "checkout":
                     checkout_fulfilled += 1
                 elif sym_act.action_type == "reorient":
-                    if staged_drink:
-                        staged_drink_rolled = True
+                    if staged_flip:
+                        staged_flip_done = True
                     reorient_counts[sym_act.track_id] = reorient_counts.get(sym_act.track_id, 0) + 1
                     if step.product_category == "drink_standing":
                         skip_next_scan_pose = True
@@ -1174,10 +1401,11 @@ class StorePipelineEngine:
                     and prod and prod.is_drink and not self._align_tier_2_drink(trace, step)
                 ):
                     return trace
-                if zone == "inbound" and sym_act.action_type == "pick_place" and prod and prod.is_drink:
+                if zone == "inbound" and sym_act.action_type == "pick_place" and prod:
                     if sym_act.dest_id == "flip_zone" and sym_act.needs_rescan:
-                        staged_drink = True
-                        staged_drink_rolled = False
+                        staged_flip = True
+                        staged_flip_done = False
+                        staged_flip_recentered = False
                         staged_slot = next((
                             sg.target for sg in task_spec.subgoals
                             if sg.track_id == prod.track_id and sg.goal_type == "on_tier_slot"
@@ -1186,9 +1414,9 @@ class StorePipelineEngine:
                             p.location == "inbound_box" and p.track_id != prod.track_id
                             for p in cur_state.products
                         )
-                    elif staged_drink and prod.location == "flip_zone":
-                        staged_drink = False
-                        staged_drink_placed = True
+                    elif staged_flip and prod.location == "flip_zone":
+                        staged_flip = False
+                        staged_flip_placed = True
 
                 cur_state = self.domain.apply(cur_state, sym_act)
                 moved_prod = cur_state.get_product(sym_act.track_id)
@@ -1200,7 +1428,7 @@ class StorePipelineEngine:
                     )
                 buffer_stack = list(cur_state.buffer_stack)
 
-            if rescan_for_retry or plan.needs_rescan or (staged_drink_placed and resume_inbound):
+            if rescan_for_retry or plan.needs_rescan or (staged_flip_placed and resume_inbound):
                 continue
 
             exceeded_loops = False
