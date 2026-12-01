@@ -86,6 +86,16 @@ def ensure_tool_and_tcp(api, tool_name: str, tcp_name: str):
 
 def linear_j6_delta(current, target):
     # 하향 ZYZ 자세에서는 rz - rx가 공구의 유효 회전각입니다.
+    # 플립존의 +Y 방향 눕힘은 수직 자세와 같은 ZYZ 평면에서 공구를 기울입니다.
+    current_down = abs(abs(current[4]) - 180.0) < 1e-6
+    target_down = abs(abs(target[4]) - 180.0) < 1e-6
+    if current_down != target_down:
+        down, tilted = (current, target) if current_down else (target, current)
+        if (
+            tilted[3] == 90.0 and 90.0 <= tilted[4] < 180.0
+            and abs((down[5] - down[3] - tilted[5] + tilted[3] + 180.0) % 360.0 - 180.0) < 1e-6
+        ):
+            return 0.0
     current_rz = current[5] - current[3] if abs(abs(current[4]) - 180.0) < 5.0 else current[5]
     target_rz = target[5] - target[3] if abs(abs(target[4]) - 180.0) < 5.0 else target[5]
     return (target_rz - current_rz + 180.0) % 360.0 - 180.0
@@ -166,17 +176,22 @@ class DoosanRobotInterface:
             return self._joints.copy()
         return self._six_values(self._api.get_current_posj(), "get_current_posj")
 
-    def predict_linear_j6(self, pose):
-        joints = self.get_current_joints()
+    def predict_linear_j6(self, pose, *, reference_joints=None):
+        joints = self.get_current_joints() if reference_joints is None else reference_joints
+        return joints[5], self.predict_linear_joints(pose, reference_joints=joints)[5]
+
+    def predict_linear_joints(self, pose, *, reference_joints):
         if self._dry_run:
-            return joints[5], joints[5] + linear_j6_delta(self._pose, pose)
-        # 현재 관절 해 공간의 역기구학 결과로 목표 J6를 확인합니다.
-        solution = self._api.get_solution_space(self._posj(joints))
+            predicted = list(reference_joints)
+            predicted[5] += linear_j6_delta(self._pose, pose)
+            return predicted
+        # 직선 이동은 기준 관절의 해 공간에서 목표 관절을 예측합니다.
+        solution = self._api.get_solution_space(self._posj(reference_joints))
         if not isinstance(solution, int) or not 0 <= solution <= 7:
             raise RuntimeError("Doosan 관절 해 공간을 읽지 못했습니다.")
         target_joints = self._api.ikin(self._posx(pose), solution, ref=self._api.DR_BASE)
         try:
-            return joints[5], self._six_values(target_joints, "ikin")[5]
+            return self._six_values(target_joints, "ikin")
         except (RuntimeError, ValueError, TypeError) as exc:
             raise MotionUnreachableError("목표 자세의 역기구학 해를 구하지 못했습니다.") from exc
 

@@ -124,7 +124,7 @@ def test_measured_product_overrides(planner):
         postick.pick_yaw_offset_deg,
         postick.pick_transit_z_mm,
         postick.place_z_offset_mm,
-    ) == (75.0, -114.0, -45.0, 260.0, 95.0)
+    ) == (65.0, -100.0, -45.0, 310.0, 95.0)
 
     # 확정 YOLO 클래스명 별칭 호환 확인
     assert planner.plan_grasp("pepero_almond_front") == pepero

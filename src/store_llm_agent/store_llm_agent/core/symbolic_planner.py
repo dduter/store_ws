@@ -85,7 +85,26 @@ class SymbolicPlanner:
         if prod is None:
             return []
 
+        if (
+            subgoal.goal_type in ("on_tier_slot", "front_facing")
+            and prod.is_standing_inbound_drink
+            and domain.flip_zone_pose is not None
+        ):
+            return [
+                SymbolicAction(
+                    action_type="pick_place",
+                    track_id=prod.track_id,
+                    dest_id="flip_zone",
+                    needs_rescan=True,
+                    reason=f"세운 음료를 Flip Zone에서 눕히기 ({prod.track_id})",
+                )
+            ]
+
         if subgoal.goal_type in ("in_container", "on_tier_slot"):
+            if subgoal.goal_type == "on_tier_slot" and prod.is_drink and (
+                prod.is_backside or prod.status == "NeedsReorientation"
+            ):
+                return self._candidate_actions(state, Subgoal(goal_type="front_facing", track_id=prod.track_id), domain)
             dest = subgoal.target or ""
             # 입고 상자 2층 물품을 빼내면 아래 1층이 새로 드러날 수 있으므로 재스캔 표시
             rescan = (prod.location == "inbound_box" and prod.depth_layer == 2)
@@ -115,7 +134,7 @@ class SymbolicPlanner:
                         action_type="pick_place",
                         track_id=prod.track_id,
                         dest_id="flip_zone",
-                        needs_rescan=False,
+                        needs_rescan=prod.is_drink and prod.location == "inbound_box",
                         reason=f"고정 Flip Zone 이동(rz=0°) 후 뒤집기 ({prod.track_id})",
                     )
                 )
@@ -203,7 +222,9 @@ class SymbolicPlanner:
                     continue
                 next_state = domain.apply(cur_state, cand)
                 next_path = [*path, cand]
-                if is_subgoal_satisfied(next_state, subgoal):
+                if is_subgoal_satisfied(next_state, subgoal) or (
+                    cand.needs_rescan and cand.dest_id == "flip_zone"
+                ):
                     return next_path
                 if next_state not in visited:
                     visited.add(next_state)

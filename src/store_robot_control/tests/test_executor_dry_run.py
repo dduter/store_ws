@@ -1,6 +1,6 @@
 import json
 import sys
-from math import hypot
+from math import cos, hypot, radians, sin
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -327,14 +327,14 @@ def test_postick_front_pick_place_offsets(node, tmp_path, monkeypatch):
     monkeypatch.setattr(node._guard, "safe_transit_z_mm", 220.0)
     goal = GoalHandle("pick_place", category="postick_front")
     assert run_goal(node, goal).success
-    above_target = [425.0, -94.0, 260.0, -45.0]
-    above_destination = [495.0, -314.0, 260.0, -45.0]
+    above_target = [405.0, -65.0, 310.0, -45.0]
+    above_destination = [485.0, -300.0, 310.0, -45.0]
     assert poses == [
         above_target,
-        [425.0, -94.0, 25.0, -45.0],
+        [405.0, -65.0, 15.0, -45.0],
         above_target,
         above_destination,
-        [495.0, -314.0, 135.0, -45.0],
+        [485.0, -300.0, 135.0, -45.0],
         above_destination,
     ]
 
@@ -356,9 +356,9 @@ def test_postick_front_pick_place_offsets(node, tmp_path, monkeypatch):
         assert result.error_code == "OUT_OF_REACH"
         assert result.stopped_for_safety
 
-        # 투하 높이(180 + 95 = 275)가 상품 이동 높이(260)를 초과하면 파지 전에 거부합니다.
+        # 투하 높이(220 + 95 = 315)가 상품 이동 높이(310)를 초과하면 파지 전에 거부합니다.
         result = run_goal(mock, GoalHandle(
-            "pick_place", destination=[420.0, -200.0, 180.0, 0.0], category="postick_front",
+            "pick_place", destination=[420.0, -200.0, 220.0, 0.0], category="postick_front",
         ))
         assert not result.success
         assert result.error_code == "OUT_OF_REACH"
@@ -389,14 +389,14 @@ def test_postick_front_rejects_dest_j6_and_preserves_transit_z_before_grasp(node
         destination=[420.0, -200.0, 115.0, 0.0], category="postick_front",
     ))
     assert ok_mid.success
-    assert poses[3][2] == 260.0
+    assert poses[3][2] == 310.0
     assert poses[4][2] == 210.0
 
-    # [P2] 투하 높이(180 + 95 = 275)가 상품 이동 높이(260)를 초과하면 파지 전에 거부합니다.
+    # [P2] 투하 높이(220 + 95 = 315)가 상품 이동 높이(310)를 초과하면 파지 전에 거부합니다.
     gripped.clear()
     too_high = run_goal(node, GoalHandle(
         "pick_place", target=[350.0, 20.0, 40.0, 0.0],
-        destination=[420.0, -200.0, 180.0, 0.0], category="postick_front",
+        destination=[420.0, -200.0, 220.0, 0.0], category="postick_front",
     ))
     assert not too_high.success
     assert too_high.error_code == "OUT_OF_REACH"
@@ -417,15 +417,25 @@ def test_pepero_uses_separate_pick_force_for_transfer_and_reorient(node, monkeyp
 
 def test_postick_symmetric_180_yaw_fallback_avoids_j6_limit(node, monkeypatch):
     # 실기에서 J1 회전으로 +135° 목적지가 J6 +163°를 초과하면 -45° 등가 각도로 자동 전환하고,
-    # 실제 접근·이송(260 mm)·투하(135 mm) 자세를 동일한 predict_linear_j6 기준으로 검증합니다.
+    # 접근·관절 이송(260 mm)·투하(135 mm)에서 대체 각도가 적용되는지 검증합니다.
     monkeypatch.setattr(node, "_dry_run", False)
     checked_z = []
 
-    def fake_predict(pose):
+    def fake_predict(pose, *, reference_joints=None):
         checked_z.append(pose[2])
         return (0.0, 163.4 if pose[5] > 90.0 else -16.6)
 
+    def predict_joints(pose, *, reference_joints):
+        return [*reference_joints[:5], fake_predict(pose)[1]]
+
+    def solve_transit(pose, reference, **_constraints):
+        joints = predict_joints(pose, reference_joints=reference)
+        return joints if node._guard.check_j6_limit(joints[5]) else None
+
     monkeypatch.setattr(node._robot, "predict_linear_j6", fake_predict)
+    monkeypatch.setattr(node._robot, "predict_linear_joints", predict_joints)
+    monkeypatch.setattr(node._robot, "solve_continuous_ik", solve_transit)
+    monkeypatch.setattr(node, "_check_joint_path_fkin", Mock())
     poses = []
     orig_move = node._robot.move_linear_4d
     monkeypatch.setattr(
@@ -437,7 +447,7 @@ def test_postick_symmetric_180_yaw_fallback_avoids_j6_limit(node, monkeypatch):
     ))
     assert result.success
     assert all(pose[3] == pytest.approx(-45.0) for pose in poses)
-    assert 260.0 in checked_z and 135.0 in checked_z
+    assert 310.0 in checked_z and 135.0 in checked_z
     assert 40.0 not in checked_z
 
 
@@ -460,9 +470,9 @@ def test_outer_high_transit_drop_uses_25deg_outward_tilt(node, zoned_workspace, 
     assert len(poses_6d) == 6
     assert all(pose[4] == pytest.approx(180.0) for pose in poses_6d[:3])
     tilted = poses_6d[3:]
-    assert [pose[2] for pose in tilted] == [260.0, 210.0, 260.0]
+    assert [pose[2] for pose in tilted] == [310.0, 210.0, 310.0]
     assert all(pose[4] == pytest.approx(155.0) for pose in tilted)
-    assert all(pose[0] == pytest.approx(534.4) and pose[1] == pytest.approx(-443.4) for pose in tilted)
+    assert all(pose[0] == pytest.approx(524.4) and pose[1] == pytest.approx(-429.4) for pose in tilted)
 
     # [P1] 쇼핑백 외곽 좌표(X < 450, 낮은 투하)는 반경이 595mm 이상이어도 기존 수직(ry=180°)을 유지합니다.
     poses_6d.clear()
@@ -1481,12 +1491,12 @@ def test_pick_place_after_scan_inbound_pose_unwinds_j6(node, target_rz, monkeypa
     ))
     assert pick_res.success, pick_res.error_code
     assert abs(node._robot.get_current_joints()[5]) <= 150.0
-    assert poses[0] == pytest.approx([231.35, -486.09, -129.22, -target_rz])
+    assert poses[0] == pytest.approx([249.35, -465.09, -134.22, -target_rz])
     assert grips == [(84.0, 10.0)]
 
 
 def test_postick_inbound_selects_inner_corner_and_equivalent_dest_rz(node, monkeypatch):
-    # 실기 로그 재현: scan_inbound_pose 직후 postick target=[238.45, -472.77, -51.93, -40.94] -> 안쪽 코너 + 등가 dest rz(+135°)
+    # 바깥 코너가 이송 반경을 넘으면 배치에도 반대 코너를 적용한다.
     from store_robot_control.nodes.mock_robot import find_config_dir
 
     node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
@@ -1498,15 +1508,16 @@ def test_postick_inbound_selects_inner_corner_and_equivalent_dest_rz(node, monke
     assert run_goal(node, GoalHandle("scan_inbound_pose")).success
     pick_res = run_goal(node, GoalHandle(
         "pick_place",
-        target=[238.45, -472.77, -51.93, -40.94],
-        destination=[275.1, 0.1, 15.0, 0.0],
+        target=[238.45, -472.77, -51.93, 40.94],
+        destination=[275.1, 0.1, 15.0, -90.0],
         category="postick",
     ))
     assert pick_res.success, pick_res.error_code
-    # poses[0]은 scan_inbound_pose에서 Z=260 수직 상승, poses[1]이 실제 파지 하강점(안쪽 코너 +175.94°)
+    # poses[0]은 scan_inbound_pose에서 Z=260 수직 상승, poses[1]이 실제 파지 하강점(안쪽 코너 +94.06°)
     assert hypot(poses[1][0], poses[1][1]) < 610.0
-    assert poses[1][3] == pytest.approx(175.94)
-    assert pick_res.final_pose[3] == pytest.approx(135.0)
+    assert poses[1][3] == pytest.approx(94.06)
+    assert pick_res.final_pose[:2] == pytest.approx([175.1, -64.9])
+    assert pick_res.final_pose[3] == pytest.approx(45.0)
 
 
 @pytest.mark.parametrize(("source_z", "expected_pick_z"), [(51.31, 55.0), (64.0, 59.0)])
@@ -1516,17 +1527,19 @@ def test_standing_drink_pick_inbound_to_flip_zone(node, monkeypatch, source_z, e
     node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
     assert run_goal(node, GoalHandle("scan_inbound_pose")).success
 
-    poses = {}
-    linear_move = Mock(wraps=node._move_linear)
-    monkeypatch.setattr(node, "_move_linear", linear_move)
-    soft_place = Mock()
-    monkeypatch.setattr(node._robot, "soft_place_linear_4d", soft_place)
+    from store_robot_control.hardware.dsr_interface import _zyz_matrix
+
+    steps = []
+    grip = Mock(wraps=node._gripper.move_mm)
+    release = Mock(wraps=node._gripper.open_mm)
+    monkeypatch.setattr(node._gripper, "move_mm", grip)
+    monkeypatch.setattr(node._gripper, "open_mm", release)
     original_step = node._step
 
     def record_step(handle, stage, index, total, command, *args):
-        if stage in ("descend", "lift", "transit", "place"):
-            poses[stage] = list(args[-1])
-        return original_step(handle, stage, index, total, command, *args)
+        result = original_step(handle, stage, index, total, command, *args)
+        steps.append((stage, node._robot.get_current_pose_6d()))
+        return result
 
     monkeypatch.setattr(node, "_step", record_step)
     result = run_goal(node, GoalHandle(
@@ -1537,13 +1550,467 @@ def test_standing_drink_pick_inbound_to_flip_zone(node, monkeypatch, source_z, e
     ))
 
     assert result.success, result.error_code
+    poses = dict(steps)
     assert poses["descend"][:3] == pytest.approx([232.13, -505.55, expected_pick_z])
-    assert poses["lift"][2] == pytest.approx(260.0)
-    assert poses["transit"][2] == pytest.approx(260.0)
-    assert poses["place"][2] == pytest.approx(15.0 + 160.0)
-    assert linear_move.call_args_list[-2].args[0] == poses["place"]
-    assert linear_move.call_args_list[-1].args[0][2] == pytest.approx(260.0)
-    soft_place.assert_not_called()
+    assert poses["lift"][2] == pytest.approx(240.0)
+    assert poses["transit"][2] == pytest.approx(240.0)
+    assert [stage for stage, _ in steps[6:15]] == [
+        "place", "release_standing", "lift_above_bottle", "side_clearance", "side_descend",
+        "orient_side", "side_grip", "grasp_body", "lift_body",
+    ]
+    assert poses["place"] == pytest.approx([275.1, 0.1, 175.0, 0.0, 180.0, 0.0])
+    assert poses["release_standing"] == poses["place"]
+    assert poses["lift_above_bottle"] == pytest.approx([275.1, 0.1, 250.0, 0.0, 180.0, 0.0])
+    assert poses["side_clearance"] == pytest.approx([275.1, -134.9, 250.0, 0.0, 180.0, 0.0])
+    assert poses["side_descend"] == pytest.approx([275.1, -134.9, 130.0, 0.0, 180.0, 0.0])
+    assert poses["orient_side"][:3] == pytest.approx(poses["side_descend"][:3])
+    assert poses["side_grip"][:3] == pytest.approx([275.1, 0.1, 130.0])
+    assert poses["side_grip"][3:] == poses["orient_side"][3:]
+    assert poses["grasp_body"] == poses["side_grip"]
+    assert [row[2] for row in _zyz_matrix(*poses["side_grip"][3:])] == pytest.approx([0, 1, 0])
+    assert grip.call_args_list == [call(20.0, 40.0), call(60.0, 40.0)]
+    assert release.call_args_list[-2:] == [call(95.0, 40.0), call(95.0, 40.0)]
+
+    assert poses["lift_body"] == pytest.approx([275.1, 0.1, 132.0, *poses["grasp_body"][3:]])
+    lay_poses = [pose for stage, pose in steps if stage == "lay_down"]
+    assert len(lay_poses) == 6
+    for tilt, pose in zip(range(0, 91, 15), [poses["lift_body"], *lay_poses]):
+        angle = radians(tilt)
+        rotation = _zyz_matrix(*pose[3:])
+        assert [row[0] for row in rotation] == pytest.approx([-1, 0, 0])
+        assert [row[2] for row in rotation] == pytest.approx([0, cos(angle), -sin(angle)])
+        assert pose[:2] == pytest.approx([275.1, 0.1 + 30.0 * sin(angle)])
+        assert node._guard.validate_pose([*pose[:3], pose[5]]).ok
+
+    # TCP 높이와 피치각의 선형 보간 구간에서 병의 원형 단면까지 검사합니다.
+    lay_path = [poses["lift_body"], *lay_poses]
+    for tilt, (first, second) in enumerate(zip(lay_path, lay_path[1:])):
+        for sample in range(101):
+            fraction = sample / 100
+            tcp_z = first[2] + fraction * (second[2] - first[2])
+            angle = radians(15 * (tilt + fraction))
+            assert tcp_z - 115.0 * cos(angle) - 31.5 * sin(angle) >= 15.0 - 1e-9
+    assert lay_poses[-1] == pytest.approx([275.1, 30.1, 48.5, 0, 180, 0])
+    assert [stage for stage, _ in steps[-3:]] == ["lay_down", "release", "retreat"]
+    assert poses["release"] == lay_poses[-1]
+    assert poses["retreat"] == pytest.approx([275.1, 30.1, 240.0, 0, 180, 0])
+    assert node._guard.check_j6_limit(node._robot.get_current_joints()[5])
+
+
+@pytest.mark.parametrize(("side_j6", "alternate_j6", "expected_code"), [
+    (169.0, None, "OK"),
+    (171.0, None, "J6_LIMIT_VIOLATION"),
+    (None, None, "OUT_OF_REACH"),
+    (171.0, -31.0, "OK"),
+    (None, -31.0, "OK"),
+])
+def test_standing_drink_orients_side_with_checked_joint_move(
+    node, monkeypatch, side_j6, alternate_j6, expected_code,
+):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    monkeypatch.setattr(node, "_dry_run", False)
+    robot = node._robot
+    side_descend = [275.1, -134.9, 130.0, 0.0, 180.0, 0.0]
+    side = [275.1, -134.9, 130.0, 90.0, 90.0, 90.0]
+    alternate_side = [*side[:5], -90.0]
+    chosen_side = alternate_side if alternate_j6 is not None else side
+    predicted_descend = [10.0, 20.0, 30.0, 40.0, 0.0, 50.0]
+    actual_descend = [11.0, 20.0, 30.0, 40.0, 0.0, 51.0]
+    oriented = [11.0, 20.0, 30.0, 40.0, 127.45, alternate_j6 if alternate_j6 is not None else side_j6]
+    linear_poses = []
+    predict = robot.predict_linear_joints
+    linear = robot.move_linear_6d
+
+    def predict_joints(pose, *, reference_joints):
+        assert pose not in (side, alternate_side)
+        if pose == side_descend:
+            return predicted_descend
+        if pose == [chosen_side[0], 0.1, *chosen_side[2:]]:
+            assert reference_joints == oriented
+            return oriented
+        if alternate_j6 is not None and reference_joints == oriented:
+            # 모의 IK가 대체 자세의 관절 해를 후속 직선 구간으로 이어갑니다.
+            return oriented.copy()
+        return predict(pose, reference_joints=reference_joints)
+
+    def move_linear(pose, *args):
+        assert pose not in (side, alternate_side)
+        linear_poses.append(pose)
+        linear(pose, *args)
+        if pose == side_descend:
+            robot._joints = actual_descend.copy()
+
+    monkeypatch.setattr(robot, "predict_linear_joints", predict_joints)
+    monkeypatch.setattr(robot, "predict_linear_j6", lambda pose: (robot.get_current_joints()[5], 0.0))
+    monkeypatch.setattr(robot, "move_linear_6d", move_linear)
+    monkeypatch.setattr(node, "_approach_joint_target", Mock(return_value=None))
+    events = Mock()
+
+    def solve(pose, reference, **constraints):
+        if constraints.get("preserve_wrist_direction"):
+            return reference.copy()
+        assert pose[:3] == pytest.approx(side[:3])
+        j6 = side_j6 if pose[5] == 90.0 else alternate_j6
+        return [*oriented[:5], j6] if j6 is not None else None
+
+    events.solve.side_effect = solve
+    events.move.side_effect = robot.move_joint
+    events.verify.side_effect = robot.verify_cartesian_arrival
+    monkeypatch.setattr(robot, "solve_continuous_ik", events.solve)
+    monkeypatch.setattr(node, "_check_joint_path_fkin", events.check)
+    monkeypatch.setattr(robot, "move_joint", events.move)
+    monkeypatch.setattr(robot, "verify_cartesian_arrival", events.verify)
+
+    result = run_goal(node, GoalHandle(
+        "pick_place", target=[237.13, -491.55, 51.31, 0.0],
+        destination=[275.1, 0.1, 15.0, 0.0], category="drink_standing",
+    ))
+
+    constraints = dict(
+        max_joint_deltas=(160.0, 120.0, 120.0, 180.0, 140.0, 300.0),
+        max_j3_abs=134.0, max_j5_abs=130.0, j6_limits=(-170.0, 170.0), max_j2_abs=92.0,
+    )
+    side_calls = [args for args in events.solve.call_args_list if "max_j5_abs" in args.kwargs]
+    assert side_calls[0] == call(side, predicted_descend, **constraints)
+    assert result.error_code == expected_code
+    if expected_code != "OK":
+        events.move.assert_not_called()
+        return
+    assert result.success, result.error_code
+    assert events.mock_calls[-4:] == [
+        call.solve(chosen_side, actual_descend, **constraints),
+        call.check(actual_descend, oriented),
+        call.move(oriented, 25.0, 25.0, simulated_pose=chosen_side),
+        call.verify(chosen_side),
+    ]
+
+    if alternate_j6 is not None:
+        from store_vision.core.coordinate_math import pose_6d_to_matrix
+
+        assert side_calls[1] == call(alternate_side, predicted_descend, **constraints)
+        executed_pitch = linear_poses[-8:-1]
+        assert len(executed_pitch) == 7
+        assert executed_pitch[0][3:] == alternate_side[3:]
+        assert executed_pitch[-1][2] == pytest.approx(48.5)
+        for tilt, pose in zip(range(0, 91, 15), executed_pitch):
+            rotation = pose_6d_to_matrix(pose)[:3, :3]
+            assert rotation[:, 0] == pytest.approx([1, 0, 0])
+            assert rotation[:, 2] == pytest.approx([0, cos(radians(tilt)), -sin(radians(tilt))])
+
+
+@pytest.mark.parametrize("category", ["drink", "drink_lying", "drink_standing"])
+@pytest.mark.parametrize("x, y", [(655.0, 9.8), (645.0, -126.8)])
+@pytest.mark.parametrize("source_z, pick_z", [(-57.02, -103.0), (-45.0, -93.0)])
+def test_lying_drink_from_inbound_box_to_tier_2(node, monkeypatch, category, x, y, source_z, pick_z):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    assert run_goal(node, GoalHandle("scan_inbound_pose")).success
+    grip = Mock(wraps=node._gripper.move_mm)
+    release = Mock(wraps=node._gripper.open_mm)
+    monkeypatch.setattr(node._gripper, "move_mm", grip)
+    monkeypatch.setattr(node._gripper, "open_mm", release)
+    poses = {}
+    original_step = node._step
+
+    def record_step(handle, stage, index, total, command, *args):
+        result = original_step(handle, stage, index, total, command, *args)
+        poses[stage] = node._robot.get_current_pose_6d()
+        return result
+
+    monkeypatch.setattr(node, "_step", record_step)
+    result = run_goal(node, GoalHandle(
+        "pick_place", target=[249.57, -466.57, source_z, 0.0],
+        destination=[x, y, 120.0, 90.0], category=category,
+    ))
+
+    assert result.success, result.error_code
+    assert poses["descend"][2] == pytest.approx(pick_z)
+    assert poses["transit"] == pytest.approx([x, y, 180.0, 0.0, 180.0, 90.0])
+    assert poses["place"] == pytest.approx([x, y, 127.0, 0.0, 180.0, 90.0])
+    assert poses["retreat"] == poses["transit"]
+    assert poses["release"] == poses["place"]
+    assert not any(stage.startswith("push_") for stage in poses)
+    assert grip.call_args_list == [call(47.0, 28.0)]
+    assert release.call_args_list == [call(95.0, 28.0), call(95.0, 28.0)]
+
+
+@pytest.mark.parametrize(("observation", "push_y", "repick"), [
+    ([652.0, 21.0, 151.0, -85.0], 9.8, (652.0, 21.0, 90.0)),
+    ([650.0, 9.8, 151.0, -55.0], 9.8, (650.0, 9.8, 55.0)),
+    ([690.0, 60.0, 151.0, -90.0], 9.8, (665.0, 44.8, 90.0)),
+    ([], 9.8, None),
+    ([652.0, 21.0, 151.0, float("nan")], 9.8, None),
+])
+def test_align_drink_from_scan_pose(node, monkeypatch, observation, push_y, repick):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    assert run_goal(node, GoalHandle("scan_pose")).success
+    steps = {}
+    original_step = node._step
+
+    def record_step(handle, stage, index, total, command, *args):
+        result = original_step(handle, stage, index, total, command, *args)
+        steps[stage] = (node._robot.get_current_pose_6d(), command, args)
+        return result
+
+    monkeypatch.setattr(node, "_step", record_step)
+    joint = Mock(wraps=node._robot.move_joint)
+    fk = Mock(wraps=node._check_joint_path_fkin)
+    monkeypatch.setattr(node._robot, "move_joint", joint)
+    monkeypatch.setattr(node, "_check_joint_path_fkin", fk)
+    result = run_goal(node, GoalHandle(
+        "align_drink", target=observation,
+        destination=[655.0, 9.8, 120.0, 90.0], category="drink_lying",
+    ))
+
+    assert result.success, result.error_code
+    joint.assert_called_once()
+    fk.assert_called_once()
+    assert max(joint.call_args.args[1:]) <= 15.0
+    first_stage = "repick_pre" if repick else "push_pre"
+    assert steps[first_stage][1] == node._transit_to_6d
+    assert joint.call_args.kwargs["simulated_pose"] == steps[first_stage][0]
+    push_stages = ["push_pre", "push_close", "push_down", "push_forward", "push_retreat", "push_open"]
+    assert list(steps)[-6:] == push_stages
+    assert steps["push_close"][2] == (0.0, 20.0)
+    assert steps["push_open"][2] == (95.0, 20.0)
+
+    for stage, x, z in [
+        ("push_pre", 490.0, 180.0),
+        ("push_down", 490.0, 145.0),
+        ("push_forward", 570.0, 145.0),
+        ("push_retreat", 570.0, 180.0),
+    ]:
+        assert steps[stage][0] == pytest.approx([x, push_y, z, 0.0, 180.0, 90.0])
+
+    if repick:
+        x, y, rz = repick
+        assert list(steps)[:-6] == [
+            "repick_pre", "repick_open", "repick_down", "repick_grip", "repick_lift",
+            "replace_pre", "replace_down", "replace_release", "replace_retreat",
+        ]
+        assert steps["repick_down"][0] == pytest.approx([x, y, 127.0, 0.0, 180.0, rz])
+        assert steps["repick_pre"][0] == pytest.approx([x, y, 180.0, 0.0, 180.0, rz])
+        assert steps["repick_lift"][0] == pytest.approx([x, y, 147.0, 0.0, 180.0, rz])
+        assert steps["replace_down"][0] == pytest.approx([655.0, 9.8, 127.0, 0.0, 180.0, 90.0])
+        assert steps["replace_pre"][0] == pytest.approx([655.0, 9.8, 147.0, 0.0, 180.0, 90.0])
+        assert steps["replace_retreat"][0] == pytest.approx([655.0, 9.8, 180.0, 0.0, 180.0, 90.0])
+        assert steps["repick_open"][2] == steps["replace_release"][2] == (95.0, 28.0)
+        assert steps["repick_grip"][2] == (47.0, 28.0)
+    else:
+        assert list(steps) == push_stages
+
+    for _, command, args in steps.values():
+        if command == node._move_linear_6d:
+            assert max(args[-2:]) <= 20.0
+
+
+@pytest.mark.parametrize("paired_reachable", [True, False])
+def test_lying_drink_j6_fallback_pairs_yaw(node, monkeypatch, paired_reachable):
+    from store_robot_control.nodes import executor_node
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    assert run_goal(node, GoalHandle("scan_inbound_pose")).success
+    candidates = []
+    linear_delta = executor_node.linear_j6_delta
+
+    def record_delta(current, target):
+        if current[0] < 300.0 and target[0] == 655.0:
+            candidates.append((current[5], target[5]))
+        return linear_delta(current, target)
+
+    def approach_joints(pose, current, reference):
+        j6 = -90.0 if pose[5] == -180.0 and paired_reachable else 160.0
+        return [*reference[:5], j6]
+
+    steps = {}
+    original_step = node._step
+
+    def record_step(handle, stage, index, total, command, *args):
+        result = original_step(handle, stage, index, total, command, *args)
+        steps[stage] = node._robot.get_current_pose_6d()
+        return result
+
+    monkeypatch.setattr(executor_node, "linear_j6_delta", record_delta)
+    monkeypatch.setattr(node, "_approach_joint_target", approach_joints)
+    monkeypatch.setattr(node, "_step", record_step)
+    result = run_goal(node, GoalHandle(
+        "pick_place", target=[249.57, -466.57, -57.02, 0.0],
+        destination=[655.0, 9.8, 120.0, 90.0], category="drink",
+    ))
+
+    assert candidates == [(0.0, 90.0), (-180.0, -90.0)]
+    if not paired_reachable:
+        assert not result.success
+        assert result.error_code == "J6_LIMIT_VIOLATION"
+        assert not steps
+        return
+    assert result.success, result.error_code
+    assert steps["descend"][5] == -180.0
+    assert steps["place"][5] == -90.0
+    assert list(steps)[-1] == "retreat"
+    assert not any(stage.startswith("push_") for stage in steps)
+
+
+@pytest.mark.parametrize(
+    ("category", "target_rz", "dest_rz", "pick_yaw", "place_yaw"),
+    [("postick", 45.0, -90.0, 0.0, -135.0), ("pepero_almond", 30.0, 180.0, -30.0, 180.0)],
+)
+def test_package_j6_fallback_pairs_yaw(node, monkeypatch, category, target_rz, dest_rz, pick_yaw, place_yaw):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+
+    attempts, moves = [], {}
+    alt_pick = (pick_yaw + 360.0) % 360.0 - 180.0
+    alt_place = (place_yaw + 360.0) % 360.0 - 180.0
+    original_step = node._step
+
+    def approach_joints(pose, current, reference):
+        attempts.append(pose[5])
+        return [*reference[:5], 0.0 if pose[5] == alt_pick else 175.0]
+
+    def record_step(handle, stage, index, total, command, *args):
+        moves[stage] = args
+        return original_step(handle, stage, index, total, command, *args)
+
+    monkeypatch.setattr(node, "_approach_joint_target", approach_joints)
+    monkeypatch.setattr(node, "_step", record_step)
+    result = run_goal(node, GoalHandle(
+        "pick_place", target=[220.0, -370.0, 40.0, target_rz],
+        destination=[425.0, 100.0, 15.0, dest_rz], category=category,
+    ))
+
+    assert result.success, result.error_code
+    assert attempts[:2] == [pick_yaw, alt_pick]
+    assert moves["descend"][0][3] == alt_pick
+    assert result.final_pose[3] == alt_place
+    assert (alt_place - alt_pick) % 360.0 == (place_yaw - pick_yaw) % 360.0
+
+
+def test_inbound_drink_transit_uses_joint_move(node, monkeypatch):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    robot = node._robot
+    start = [-65.52, 27.84, 52.03, 0.16, 100.13, 108.45]
+    end = [0.69, 11.07, 97.55, -0.06, 71.38, -0.07]
+    destination = [638.0, 9.8, 180.0, 0.0, 180.0, -90.0]
+    events = Mock()
+
+    def linear(pose, *_args):
+        if pose == destination:
+            events.verify.assert_called_once_with(destination)
+        if pose[:3] == [233.1, -502.0, 180.0]:
+            robot._joints = start.copy()
+
+    def predict(pose, *, reference_joints):
+        assert pose != destination
+        return reference_joints if pose[0] == 638.0 else start.copy()
+
+    monkeypatch.setattr(node, "_dry_run", False)
+    monkeypatch.setattr(node, "_approach_joint_target", Mock(return_value=None))
+    monkeypatch.setattr(robot, "predict_linear_joints", predict)
+    monkeypatch.setattr(robot, "predict_linear_j6", lambda pose: (0.0, 0.0))
+    monkeypatch.setattr(robot, "move_linear_6d", linear)
+    events.solve.return_value = end
+    monkeypatch.setattr(robot, "solve_continuous_ik", events.solve)
+    monkeypatch.setattr(node, "_check_joint_path_fkin", events.check)
+    monkeypatch.setattr(robot, "move_joint", events.move)
+    monkeypatch.setattr(robot, "verify_cartesian_arrival", events.verify)
+
+    result = run_goal(node, GoalHandle(
+        "pick_place", target=[233.1, -502.0, -57.02, 174.3],
+        destination=[638.0, 9.8, 120.0, -90.0], category="drink_lying",
+    ))
+
+    assert result.success, result.error_code
+    solve = call.solve(
+        destination, start,
+        max_joint_deltas=(160.0, 120.0, 120.0, 160.0, 140.0, 300.0),
+        max_j3_abs=134.0, j6_limits=(-170.0, 170.0), max_j2_abs=92.0,
+        preserve_wrist_direction=True,
+    )
+    assert events.mock_calls == [
+        solve, solve, call.check(start, end),
+        call.move(end, 25.0, 25.0, simulated_pose=destination),
+        call.verify(destination),
+    ]
+
+
+def test_transfer_precheck_uses_unwound_approach_joints(node, monkeypatch):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    assert run_goal(node, GoalHandle("scan_inbound_pose")).success
+    assert node._robot.get_current_joints()[5] == pytest.approx(145.73, abs=0.01)
+
+    monkeypatch.setattr(node, "_dry_run", False)
+    unwound = [-37.0, -7.0, 104.0, -19.0, 74.0, -117.98]
+    solve = Mock(return_value=unwound)
+    monkeypatch.setattr(node._robot, "solve_continuous_ik", solve)
+    monkeypatch.setattr(node, "_check_joint_path_fkin", Mock())
+    references = []
+
+    def predict(pose, *, reference_joints=None):
+        ref = node._robot.get_current_joints() if reference_joints is None else reference_joints
+        references.append(ref[5])
+        return ref[5], 163.0 if ref[5] > 140.0 else unwound[5]
+
+    def predict_joints(pose, *, reference_joints):
+        return [*reference_joints[:5], predict(pose, reference_joints=reference_joints)[1]]
+
+    monkeypatch.setattr(node._robot, "predict_linear_j6", predict)
+    monkeypatch.setattr(node._robot, "predict_linear_joints", predict_joints)
+    result = run_goal(node, GoalHandle(
+        "pick_place", target=[249.57, -466.57, -57.02, 0.0],
+        destination=[638.0, 9.8, 120.0, 90.0], category="drink_lying",
+    ))
+
+    assert result.success, result.error_code
+    assert solve.call_count == 4
+    assert solve.call_args_list[0].args[1][5] == pytest.approx(145.73, abs=0.01)
+    assert references and references == pytest.approx([-117.98] * len(references))
+
+
+def test_standing_drink_tries_quarter_turn_if_initial_approach_has_no_solution(node, monkeypatch):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    assert run_goal(node, GoalHandle("scan_inbound_pose")).success
+    monkeypatch.setattr(node, "_dry_run", False)
+    monkeypatch.setattr(node, "_check_joint_path_fkin", Mock())
+    unwound = [-37.0, -7.0, 104.0, -19.0, 74.0, -117.98]
+
+    def solve(pose, reference, **constraints):
+        if constraints["max_joint_deltas"][3] == 160.0:
+            return reference.copy()
+        return unwound if pose[5] == -90.0 or pose[3:] == [90.0, 90.0, 90.0] else None
+
+    solve_mock = Mock(side_effect=solve)
+    monkeypatch.setattr(node._robot, "solve_continuous_ik", solve_mock)
+    predict = node._robot.predict_linear_joints
+
+    def predict_joints(pose, *, reference_joints):
+        if reference_joints == unwound:
+            return unwound.copy()
+        return predict(pose, reference_joints=reference_joints)
+
+    monkeypatch.setattr(node._robot, "predict_linear_joints", predict_joints)
+    result = run_goal(node, GoalHandle(
+        "pick_place", target=[237.13, -491.55, 51.31, 0.0],
+        destination=[275.1, 0.1, 15.0, 0.0], category="drink_standing",
+    ))
+
+    assert result.success, result.error_code
+    assert solve_mock.call_args_list[0].args[0][5] == 0.0
+    approach_calls = [args for args in solve_mock.call_args_list if args.kwargs["max_joint_deltas"][3] == 120.0]
+    assert approach_calls[-1].args[0][5] == -90.0
 
 
 @pytest.mark.parametrize(("category", "target"), [

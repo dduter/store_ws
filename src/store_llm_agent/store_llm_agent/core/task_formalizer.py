@@ -46,13 +46,18 @@ Symbolic Planner가 실행할 목표 상태(Subgoal) 리스트(TaskSpec)를 정�
   * 뒷면·2층까지 모두 확인한 뒤에도 어떤 상품/대체품도 찾을 수 없으면 subgoals=[]로 두고 unfulfillable_reason에 사유를 적는다.
 - intent in ("inspect", "dispose"):
   * 불량 상품(status가 Expired/MarkerContaminated/Unreadable/Unjudgeable인 앞면 상품, 또는 is_backside==true 이면서 reorient_count>=1인 뒷면 상품)에 대해서만 in_container(track_id, "disposal")를 생성한다.
+  * 단, 사용자의 원문 명령(order_conditions.raw_text)이 특정 불량 유형이나 특정 상품만 지정한 경우 반드시 해당 조건만 선별해 폐기한다:
+    - "유통기한 지난/만료된 상품만" 지정 시: status == "Expired" 인 상품만 disposal 생성 (MarkerContaminated는 폐기하지 않고 유지).
+    - "오염된/마커/얼룩 상품만" 지정 시: status == "MarkerContaminated" 인 상품만 disposal 생성 (Expired는 폐기하지 않고 유지).
+    - 특정 상품명(예: "빼빼로만", "포스틱만")까지 함께 지정한 경우 해당 상품만 폐기한다.
+    - 유형 제한 없이 "진열대 검수", "전체 검수", "불량품 폐기" 등을 요청한 경우에만 모든 불량 상품(Expired/MarkerContaminated/Unreadable/Unjudgeable)을 폐기한다.
   * is_backside==true 이고 reorient_count < 1인 뒷면 상품은 front_facing(track_id)로 뒤쪽에 배치한다.
   * buffer_stack에 상품이 있고 그 상품이 Normal 앞면으로 확인되었다면 폐기하지 말고 buffer_empty만 추가해 원래 자리로 복원한다.
 - intent == "inbound":
   * 매장 취급 상품은 3종(포스틱·아몬드 빼빼로·토마토주스) × 각 최대 3개 = 총 9개이며, 3단 진열대의 각 단(tier_1, tier_2, tier_3, 단당 3슬롯)에 동일 종끼리 모아서 진열한다.
   * payload에 제공된 recommended_tier_mapping(예: {"tier_1": "포스틱", "tier_2": "토마토주스", "tier_3": "아몬드 빼빼로"})을 반드시 그대로 따른다. 임의로 단 순서를 바꾸지 마라.
-  * 이미 자신의 목표 단(예: tier_1_* / tier_2_* / tier_3_*)에 올바르게 진열된 상품은 절대 다시 옮기지 마라! 아직 inbound_box나 buffer_*에 남아 있는 상품만 해당 단의 free_tier_slots에 on_tier_slot으로 배치한다.
-  * inbound_box에 있는 앞면 Normal 상품은 depth_layer==2이더라도 unblock_layer를 쓰지 말고 바로 목표 단에 on_tier_slot으로 진열한다(2층 상품을 진열대로 옮기면 아래 1층 상품이 자동으로 노출된다). 앞면(is_backside==false) 상품은 status가 Expired/MarkerContaminated/Unreadable/Unjudgeable이어도 폐기하지 말고 그대로 on_tier_slot으로 진열한다(선 전체 진열 → 후 일괄 검수: 불량 판별과 폐기는 진열 완료 후 별도 검수 단계에서 수행한다). 뒷면 상품은 front_facing 후 진열하며, 뒷면 상품도 inbound 단계에서는 폐기하지 않는다.
+  * 이미 자신의 목표 단(예: tier_1_* / tier_2_* / tier_3_*)에 올바르게 진열된 상품은 절대 다시 옮기지 마라! 아직 inbound_box, flip_zone, buffer_*에 남아 있는 상품만 해당 단의 free_tier_slots에 on_tier_slot으로 배치한다.
+  * inbound_box에 있는 앞면 Normal 상품은 depth_layer==2이더라도 unblock_layer를 쓰지 말고 바로 목표 단에 on_tier_slot으로 진열한다(2층 상품을 진열대로 옮기면 아래 1층 상품이 자동으로 노출된다). 앞면(is_backside==false) 상품은 status가 Expired/MarkerContaminated/Unreadable/Unjudgeable이어도 폐기하지 말고 그대로 on_tier_slot으로 진열한다(선 전체 진열 → 후 일괄 검수: 불량 판별과 폐기는 진열 완료 후 별도 검수 단계에서 수행한다). 뒷면 상품은 front_facing 후 진열하며, 뒷면 상품도 inbound 단계에서는 폐기하지 않는다. flip_zone에 있는 입고 상품의 뒤집기 또는 진열을 다른 입고 상품보다 우선한다.
   * unblock_layer와 buffer_empty는 전체 입고 정리가 아니라 특정 단일 상품만 꺼내야 할 때(목표가 안 보이고 다른 상품이 2층을 가릴 때)만 사용한다. 전체 입고 정리 중에는 buffer_*에 있는 Normal 상품도 buffer_empty로 되돌리지 말고 목표 단에 on_tier_slot으로 진열한다.
 - reasoning과 모든 subgoal의 reason은 반드시 간결한 한국어로만 작성한다 (영어 문장 금지).
 """
@@ -131,6 +136,9 @@ def sanitize_task_spec(
     warnings: list[str] = []
     valid_track_ids = {p.track_id for p in world_state.products}
     valid_tier_slots = set(domain.all_tier_slot_ids)
+    fixed_drink_tier = domain.flip_zone_pose is not None and any(
+        slot.startswith("tier_2_") for slot in valid_tier_slots
+    )
     used_tier_slots = set(s for s in world_state.occupied_slots if s.startswith("tier_"))
     sanitized_subgoals: list[Subgoal] = []
 
@@ -157,9 +165,12 @@ def sanitize_task_spec(
             if target_slot not in valid_tier_slots:
                 warnings.append(f"유효하지 않은 진열 슬롯 '{target_slot}' 서브골 제거")
                 continue
-            if target_slot in used_tier_slots:
-                # 같은 단(tier_k) 내 빈 슬롯으로 자동 보정
-                tier_prefix = target_slot.rsplit("_", 1)[0] + "_"
+            product = world_state.get_product(sg.track_id)
+            tier_prefix = target_slot.rsplit("_", 1)[0] + "_"
+            if fixed_drink_tier and spec.intent == "inbound" and product.is_drink:
+                tier_prefix = "tier_2_"
+            if target_slot in used_tier_slots or not target_slot.startswith(tier_prefix):
+                # 지정 단 내의 빈 슬롯으로 보정합니다.
                 replacement = next(
                     (
                         s for s in domain.all_tier_slot_ids
@@ -170,7 +181,7 @@ def sanitize_task_spec(
                 if replacement is None:
                     warnings.append(f"진열 단 '{tier_prefix[:-1]}'에 빈 슬롯이 없어 '{sg.track_id}' 서브골 제거")
                     continue
-                warnings.append(f"중복 슬롯 '{target_slot}' → '{replacement}' 자동 보정")
+                warnings.append(f"진열 슬롯 '{target_slot}' → '{replacement}' 자동 보정")
                 target_slot = replacement
             used_tier_slots.add(target_slot)
             sanitized_subgoals.append(
@@ -242,12 +253,18 @@ class TaskFormalizer:
             payload["scene_explorer_evidence"] = explorer_context
         if parsed.intent == "inbound":
             tier_names = sorted({s.rsplit("_", 1)[0] for s in domain.all_tier_slot_ids})
-            payload["recommended_tier_mapping"] = compute_recommended_tier_mapping(
+            tier_mapping = compute_recommended_tier_mapping(
                 catalog=catalog,
                 sort_by=parsed.sort_by,
                 sort_order=parsed.sort_order,
                 tier_names=tier_names,
             )
+            if domain.flip_zone_pose is not None and "tier_2" in tier_mapping:
+                drink_names = {c["name"] for c in catalog if c.get("robot_category") == "bottle" and c.get("name")}
+                drink_tier = next((tier for tier, name in tier_mapping.items() if name in drink_names), None)
+                if drink_tier:
+                    tier_mapping["tier_2"], tier_mapping[drink_tier] = tier_mapping[drink_tier], tier_mapping["tier_2"]
+            payload["recommended_tier_mapping"] = tier_mapping
         completion = self.client.beta.chat.completions.parse(
             model=self.model,
             messages=[

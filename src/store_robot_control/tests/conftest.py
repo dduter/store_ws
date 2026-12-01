@@ -38,6 +38,7 @@ TEST_WORKSPACE = {
         "reorient_lift_z_mm": 220.0,
     },
     "zones": {
+        "flip_zone": [275.1, 0.1, 15.0, 0.0],
         "display_area": {"x_range": [250.0, 580.0], "y_range": [-200.0, 200.0]},
         "inbound_box": {"x_range": [250.0, 450.0], "y_range": [200.0, 380.0]},
         "buffer_slots": [[300.0, -280.0, 40.0, 0.0]],

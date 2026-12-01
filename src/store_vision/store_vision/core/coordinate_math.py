@@ -57,20 +57,33 @@ def normalize_rz_deg(angle_deg: float) -> float:
     return 90.0 - ((90.0 - angle) % 180.0)
 
 
+def normalize_rz_360_deg(angle_deg: float) -> float:
+    """방향이 있는 회전 각도를 (-180, 180] 범위로 정규화한다."""
+    angle = float(angle_deg)
+    if not np.isfinite(angle):
+        raise ValueError('회전 각도는 유한해야 합니다.')
+    return 180.0 - ((180.0 - angle) % 360.0)
+
+
 def camera_yaw_to_base_rz(
     yaw_deg: float,
     t_base2gripper: np.ndarray,
     t_gripper2camera: np.ndarray,
+    *,
+    directed: bool = False,
 ) -> float:
-    """카메라 이미지 평면의 파지 각도(deg)를 로봇 베이스 XY 평면의 rz (-90, 90]로 변환한다."""
+    """카메라 파지 각도를 베이스 XY 평면으로 변환하고, directed이면 360° 방향을 유지한다."""
+    normalize = normalize_rz_360_deg if directed else normalize_rz_deg
     rad = np.deg2rad(float(yaw_deg))
     if not np.isfinite(rad):
         raise ValueError('회전 각도는 유한해야 합니다.')
     r_base2cam = (t_base2gripper @ t_gripper2camera)[:3, :3]
     axis_base = r_base2cam @ np.array([np.cos(rad), np.sin(rad), 0.0], dtype=np.float64)
     if np.hypot(axis_base[0], axis_base[1]) < 1e-6:
-        return normalize_rz_deg(yaw_deg)
-    return round(normalize_rz_deg(float(np.rad2deg(np.arctan2(axis_base[1], axis_base[0])))), 2)
+        return normalize(yaw_deg)
+    base_yaw = float(np.rad2deg(np.arctan2(axis_base[1], axis_base[0])))
+    rz = round(normalize(base_yaw), 2)
+    return 180.0 if directed and rz == -180.0 else rz
 
 
 def is_valid_se3_matrix(matrix: np.ndarray) -> bool:

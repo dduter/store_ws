@@ -2010,3 +2010,36 @@
   - `pytest -q src/store_vision/tests/test_vision_core.py`: **88 passed in 0.76s**.
   - `git diff --check` 통과.
 - **남은 TODO**: 없음.
+
+
+## [2026-12-01 17:14] `yong` 브랜치 로봇 제어·비전·LLM·캘리브레이션 병합 (`--no-commit`)
+
+- **목적 / 배경**: `yong` 브랜치(`dfb1df8`)의 로봇 제어(`executor_node`, `dsr_interface`, `safety_guard`, `mock_robot`), 설정(`workspace_zones.yaml`, `products_catalog.yaml`), 런치(`store_bot.launch.py`), 비전(`coordinate_math`, `perception_node`), LLM(`action_domain`, `symbolic_planner`, `task_formalizer`, `pipeline_engine`, `orchestrator`) 변경사항을 현재 로컬 워크스페이스에 취합함.
+- **담당 역할**: Antigravity 직접 병합·충돌 해결 및 전체 패키지 단위 테스트 검증 (`codex exec review --uncommitted`는 bubblewrap user namespace 제한으로 미실행).
+- **변경 파일 및 핵심 내용**:
+  - `git merge --no-commit --no-ff yong` 수행 및 `git diff --check` 통과.
+  - [orchestrator.py](file:///home/ms-04/store_ws/src/store_llm_agent/store_llm_agent/nodes/orchestrator.py): 로컬의 `enable_tts`와 `yong`의 `inbound_flip_zone_trial`, `employee_timeout_sec` 파라미터를 모두 유지하도록 수동 병합.
+  - [perception_node.py](file:///home/ms-04/store_ws/src/store_vision/store_vision/nodes/perception_node.py): 로컬의 `_color_frames` 다중 프레임 오염 탐지 버퍼와 `yong`의 `_color_seq` / `_frame_ready` 동기화, `_handle_closeup_scan`, 360° 방향성 파지를 모두 유지하도록 수동 병합.
+  - [pipeline_engine.py](file:///home/ms-04/store_ws/src/store_llm_agent/store_llm_agent/core/pipeline_engine.py), [products_catalog.yaml](file:///home/ms-04/store_ws/config/products_catalog.yaml): 로컬의 수량 `0` 주문 철회 및 `담배` 명칭과 `yong`의 `staged_drink` / `closeup_inspect` / `pepero_almond` 파라미터가 함께 보존됨을 확인.
+- **테스트 / 리뷰 결과**:
+  - `store_llm_agent` + `store_web_ui` (`pytest src/store_llm_agent/tests src/store_web_ui/tests -q`): **99 passed** (0 failed).
+  - `store_vision` (`pytest src/store_vision/tests -q`): **103 passed, 10 failed** (`yong`에서 추가한 `get_logger().info()`, `debug_canvas=debug_img` 인자, `display_align_scan` 분기와 기존 `SimpleNamespace`/mock 단언 불일치).
+  - `store_robot_control` (`pytest src/store_robot_control/tests -q`): **369 passed, 17 failed** (`yong`의 `products_catalog.yaml` `pick_transit_z_mm: 310.0` 등 파라미터 변경 및 `_solve_side_orientation` 변경이 기존 `test_grasp_planner.py`, `test_executor_dry_run.py` 단언에 미반영).
+  - `codex exec review --uncommitted`: Codex 샌드박스(`bubblewrap` user namespace) 오류로 미완료.
+- **남은 TODO**:
+  - `store_vision` 10건 및 `store_robot_control` 17건 테스트 불일치 정리 여부 결정 및 수정.
+  - `colcon build` 및 머지 커밋 생성.
+
+
+## [2026-12-01 17:26] `yong` 병합 테스트 정합성 수정, `colcon build` 및 머지 커밋 완료
+
+- **목적 / 배경**: `yong` 병합 직후 발생한 `store_vision`(10건) 및 `store_robot_control`(17건) 테스트 불일치를 로봇 제어·비전 최신 동작에 맞춰 정리하고 전체 테스트 및 ROS2 빌드를 검증함.
+- **담당 역할**: Antigravity 직접 수정, 테스트 검증, `colcon build`, 머지 커밋 수행.
+- **변경 파일 및 핵심 내용**:
+  - [perception_node.py](file:///home/ms-04/store_ws/src/store_vision/store_vision/nodes/perception_node.py): `_inspect_products()` 내 `logger.info` 호출에 `hasattr(logger, 'info')` 가드 추가.
+  - [test_vision_core.py](file:///home/ms-04/store_ws/src/store_vision/tests/test_vision_core.py): `test_perception_node_scan_split_stages` mock에 `_refine_pose_from_depth_silhouette` 바인딩 추가 및 `debug_canvas=None` kwarg 단언 반영.
+  - [test_grasp_planner.py](file:///home/ms-04/store_ws/src/store_robot_control/tests/test_grasp_planner.py), [test_executor_dry_run.py](file:///home/ms-04/store_ws/src/store_robot_control/tests/test_executor_dry_run.py): `postick` `pick_transit_z_mm: 310.0`·오프셋(`55/-85`, `65/-100`), `pepero_almond` 입고 보정(`[249.35, -465.09, -134.22]`), `j6_limits=(-170.0, 170.0)` 기준 단언 업데이트.
+- **테스트 / 리뷰 결과**:
+  - 전체 4개 패키지 `pytest`: **598 passed in 48.66s** (0 failed).
+  - `colcon build --symlink-install`: **7 packages finished [4.02s]**.
+- **남은 TODO**: 없음.

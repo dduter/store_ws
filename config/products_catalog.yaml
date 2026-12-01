@@ -155,11 +155,11 @@ products:
     open_width_mm: 70.0
     grasp_width_mm: 0.0
     grasp_force_n: 18.0
-    grasp_depth_offset_mm: 15.0
-    pick_offset_x_mm: 75.0
-    pick_offset_y_mm: -114.0
+    grasp_depth_offset_mm: 25.0
+    pick_offset_x_mm: 65.0
+    pick_offset_y_mm: -100.0
     pick_yaw_offset_deg: -45.0
-    pick_transit_z_mm: 260.0
+    pick_transit_z_mm: 310.0
     place_z_offset_mm: 95.0
   # 토마토주스 500ml PET (Ø63 × 208mm, 530~550g)
   drink:

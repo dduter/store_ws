@@ -72,8 +72,8 @@ def test_bfs_inbound_3tier_places_front_items_then_splits_on_reorient() -> None:
     assert plan.safety_stop is False
     assert plan.needs_rescan is True  # 4-A: reorient 직후 즉시 분할
     assert [a.action_type for a in plan.actions] == ["pick_place", "pick_place", "reorient"]
-    assert plan.actions[0].dest_pose == [445.5, -6.2, 15.0, 0.0]   # tier_1_0
-    assert plan.actions[1].dest_pose == [663.0, 9.8, 120.0, 0.0]   # tier_2_0
+    assert plan.actions[0].dest_pose == [445.5, -6.2, 15.0, -90.0]   # tier_1_0
+    assert plan.actions[1].dest_pose == [655.0, 9.8, 120.0, 90.0]    # tier_2_0
     assert plan.actions[2].track_id == "t3"
 
 
