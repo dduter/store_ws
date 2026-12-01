@@ -1943,3 +1943,15 @@
   - `pytest src/store_vision/tests/test_vision_core.py -q`: **87 passed in 0.64s**.
   - 현재 PC에 D435i USB 장치가 연결되어 있지 않아 실기 스트림 확인은 연결 후 진행 필요.
 - **남은 TODO**: D435i 연결 후 `1280×720` 실기 프레임 및 Stage 2(오염·유통기한) 판독 확인.
+
+
+## [2026-12-01 12:42] `VlmInspector` 프롬프트에 검정 스티커(`black/dark sticker or tape patch`) 오염 판정 추가
+
+- **목적 / 배경**: 현장 오염 표기를 유성 매직에서 검정 스티커로 변경함에 따라, 1차 `ContaminationDetector` 통과 후 2차 GPT-4o VLM 판정에서도 검정 스티커를 `is_contaminated: true`로 일관되게 판정하도록 프롬프트를 보완함.
+- **담당 역할**: Antigravity 직접 수정·빌드·테스트·푸시.
+- **변경 파일 및 핵심 내용**:
+  - [vision_vlm.py](file:///home/ms-04/store_ws/src/store_vision/store_vision/core/vision_vlm.py): `_SYSTEM_PROMPT`의 `is_contaminated` 판정 조건에 `attached black/dark sticker or tape patch` 추가.
+- **테스트 / 리뷰 결과**:
+  - `colcon build --packages-select store_vision --symlink-install` 성공.
+  - `pytest src/store_vision/tests/test_vision_core.py -q`: **87 passed in 0.63s**.
+- **남은 TODO**: 실물 검정 스티커 부착 상품으로 D435i 실기 검수 확인.

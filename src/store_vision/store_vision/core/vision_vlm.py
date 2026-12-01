@@ -17,8 +17,8 @@ _SYSTEM_PROMPT = (
     'expiration date is readable, otherwise ""), '
     '"is_contaminated" (boolean: true if there is ANY black marker pen ink, '
     'dark scribble/hatching—even with glossy light reflection over dark or colorful '
-    'snack packaging—marker-crossed-out area, or handwritten "오염" marking on the '
-    'package or label; otherwise false), and '
+    'snack packaging—marker-crossed-out area, attached black/dark sticker or tape patch, '
+    'or handwritten "오염" marking on the package or label; otherwise false), and '
     '"contamination_reason" (short string like "black_marker_stain" if contaminated, '
     'otherwise "").'
 )
