@@ -23,6 +23,7 @@ from store_llm_agent.core.kg_manager import KGManager
 from store_llm_agent.core.llm_parser import LLMParser
 from store_llm_agent.core.mode_fsm import ModeFSM
 from store_llm_agent.core.paths import find_workspace_root
+from store_llm_agent.core.voice_tts import SpeechTTS
 from store_llm_agent.core.pipeline_engine import (
     StorePipelineEngine,
     load_buffer_slots,
@@ -82,6 +83,7 @@ class OrchestratorNode(Node):
         self.declare_parameter("action_timeout_sec", 90.0)
         self.declare_parameter("enable_front_scan", True)
         self.declare_parameter("run_vlm_inspection", True)
+        self.declare_parameter("enable_tts", True)
 
         ont_path = self.get_parameter("ontology_path").get_parameter_value().string_value
         cat_path = self.get_parameter("catalog_path").get_parameter_value().string_value
@@ -89,6 +91,8 @@ class OrchestratorNode(Node):
         self._scan_timeout = self.get_parameter("scan_timeout_sec").get_parameter_value().double_value
         self._action_timeout = self.get_parameter("action_timeout_sec").get_parameter_value().double_value
         self._run_vlm_inspection = self.get_parameter("run_vlm_inspection").get_parameter_value().bool_value
+        self._enable_tts = self.get_parameter("enable_tts").get_parameter_value().bool_value
+        self._tts = SpeechTTS() if self._enable_tts else None
 
         self._kg = KGManager()
         self._kg.load_initial_graph(ont_path, cat_path, zones_yaml=zones_path)
@@ -234,6 +238,8 @@ class OrchestratorNode(Node):
             self.get_logger().info(
                 f"명령 처리 종료: success={trace.success}, actions={[a.action_type for a in trace.executed_actions]}, msg={trace.message}"
             )
+            if self._tts is not None and trace.message:
+                self._tts.speak_async(trace.message)
             self._publish_mode()
             self._publish_ui_snapshot()
         finally:
