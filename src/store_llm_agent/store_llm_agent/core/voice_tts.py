@@ -1,9 +1,15 @@
-"""OpenAI TTS(tts-1) 기반 음성 안내 출력 모듈."""
+"""음성 안내(TTS) 출력 모듈.
+
+합성 우선순위: Edge 신경망 음성(기본) → gTTS 폴백.
+OpenAI TTS는 프로젝트 권한이 있을 때만 `TTS_BACKEND=openai`로 선택해 사용한다.
+"""
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import threading
@@ -12,9 +18,21 @@ from typing import Any
 from dotenv import load_dotenv
 from openai import OpenAI
 
+DEFAULT_EDGE_VOICE = "ko-KR-SunHiNeural"
+DEFAULT_SPEED = 1.1
+
+# 한국어 Edge 음성: ko-KR-SunHiNeural(여), ko-KR-InJoonNeural(남), ko-KR-HyunsuMultilingualNeural(남)
+_SYMBOLS_TO_SPACE = re.compile(r"->|=>|[_→←↑↓➔➜⇒⇐▶◀•·*#`|\\/<>\[\]{}^=~\"“”]")
+
+
+def clean_text(text: str) -> str:
+    """TTS가 기호를 읽지 않도록 밑줄·화살표 등 특수문자를 공백으로 바꾸고 공백을 정리한다."""
+    cleaned = _SYMBOLS_TO_SPACE.sub(" ", text or "")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
 
 class SpeechTTS:
-    """텍스트 대사를 OpenAI TTS로 합성해 스피커로 재생한다."""
+    """텍스트 대사를 합성해 스피커로 재생한다."""
 
     def __init__(
         self,
@@ -22,6 +40,8 @@ class SpeechTTS:
         model: str = "tts-1",
         voice: str = "nova",
         env_path: str | Path | None = None,
+        edge_voice: str | None = None,
+        speed: float = DEFAULT_SPEED,
     ) -> None:
         if env_path is not None:
             load_dotenv(dotenv_path=str(env_path))
@@ -35,6 +55,8 @@ class SpeechTTS:
         self._client = client
         self.model = model
         self.voice = voice
+        self.edge_voice = edge_voice or os.environ.get("TTS_VOICE") or DEFAULT_EDGE_VOICE
+        self.speed = speed
         self._lock = threading.Lock()
 
     @property
@@ -44,8 +66,8 @@ class SpeechTTS:
         return self._client
 
     def synthesize_to_file(self, text: str, out_path: str | Path) -> Path:
-        """텍스트를 WAV 파일로 합성해 저장한다."""
-        cleaned = (text or "").strip()
+        """OpenAI TTS로 텍스트를 WAV 파일로 합성해 저장한다. (OpenAI TTS 권한 필요)"""
+        cleaned = clean_text(text)
         if not cleaned:
             raise ValueError("TTS로 변환할 텍스트가 비어 있습니다.")
 
@@ -59,70 +81,97 @@ class SpeechTTS:
         response.stream_to_file(str(target))
         return target
 
+    def _synthesize_edge(self, text: str, out_path: str) -> None:
+        import edge_tts
+
+        asyncio.run(edge_tts.Communicate(text, self.edge_voice).save(out_path))
+
+    @staticmethod
+    def _synthesize_gtts(text: str, out_path: str) -> None:
+        from gtts import gTTS
+
+        gTTS(text=text, lang="ko").save(out_path)
+
     def speak(self, text: str) -> bool:
-        """텍스트를 합성해 시스템 스피커로 동기 재생한다. OpenAI tts-1 실패 시 gTTS로 폴백한다."""
-        cleaned = (text or "").strip()
+        """기호를 제거한 텍스트를 합성해 스피커로 동기 재생한다."""
+        cleaned = clean_text(text)
         if not cleaned:
             return False
 
-        tmp_wav: str | None = None
-        tmp_mp3: str | None = None
+        paths: list[str] = []
+
+        def _tmp(suffix: str) -> str:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                paths.append(tmp.name)
+                return tmp.name
+
         try:
+            if os.environ.get("TTS_BACKEND", "").lower() == "openai":
+                try:
+                    wav = _tmp(".wav")
+                    self.synthesize_to_file(cleaned, wav)
+                    self._play_audio(wav, self.speed)
+                    return True
+                except Exception:
+                    pass
             try:
-                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                    tmp_wav = tmp.name
-                self.synthesize_to_file(cleaned, tmp_wav)
-                self._play_audio(tmp_wav)
+                mp3 = _tmp(".mp3")
+                self._synthesize_edge(cleaned, mp3)
+                self._play_audio(mp3, self.speed)
                 return True
             except Exception:
-                from gtts import gTTS
-
-                with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
-                    tmp_mp3 = tmp.name
-                gTTS(text=cleaned, lang="ko").save(tmp_mp3)
-                self._play_audio(tmp_mp3)
+                mp3 = _tmp(".mp3")
+                self._synthesize_gtts(cleaned, mp3)
+                self._play_audio(mp3, self.speed)
                 return True
         finally:
-            for p in (tmp_wav, tmp_mp3):
-                if p and os.path.exists(p):
+            for p in paths:
+                if os.path.exists(p):
                     os.remove(p)
 
     def speak_async(self, text: str) -> None:
         """ROS 2 콜백을 블로킹하지 않도록 백그라운드 스레드에서 순차 재생한다."""
-        cleaned = (text or "").strip()
-        if not cleaned:
+        if not clean_text(text):
             return
 
         def _worker() -> None:
             with self._lock:
                 try:
-                    self.speak(cleaned)
+                    self.speak(text)
                 except Exception:
                     pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
     @staticmethod
-    def _play_audio(audio_path: str | Path) -> None:
-        """WAV/MP3 파일을 ffplay, sounddevice, paplay, aplay 순으로 재생한다."""
+    def _play_audio(audio_path: str | Path, speed: float = 1.0) -> None:
+        """ffplay(배속 적용) → sounddevice(WAV) → paplay → aplay 순으로 재생한다."""
         path_str = str(audio_path)
+        try:
+            subprocess.run(
+                [
+                    "ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
+                    "-af", f"atempo={speed}", path_str,
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            return
+        except Exception:
+            pass
+
         if path_str.endswith(".wav"):
             try:
                 import sounddevice as sd
                 import scipy.io.wavfile as wav
 
                 samplerate, data = wav.read(path_str)
-                sd.play(data, samplerate)
+                sd.play(data, int(samplerate * speed))
                 sd.wait()
                 return
             except Exception:
                 pass
 
-        for cmd in (
-            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path_str],
-            ["paplay", path_str],
-            ["aplay", path_str],
-        ):
+        for cmd in (["paplay", path_str], ["aplay", path_str]):
             try:
                 subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return

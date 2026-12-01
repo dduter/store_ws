@@ -5,7 +5,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from store_llm_agent.core.voice_tts import SpeechTTS
+from store_llm_agent.core.voice_tts import SpeechTTS, clean_text
+
+
+def test_clean_text_removes_symbols_underscores_and_arrows() -> None:
+    raw = "pepero_almond → 결제통 -> 이동 ⇒ 완료 (재고=3) *주의*"
+    cleaned = clean_text(raw)
+    for symbol in ("_", "→", "->", "⇒", "=", "*"):
+        assert symbol not in cleaned
+    assert cleaned == "pepero almond 결제통 이동 완료 (재고 3) 주의"
+    assert clean_text("  ")== ""
 
 
 def test_speech_tts_synthesize_to_file(tmp_path: Path) -> None:
