@@ -196,6 +196,13 @@ def create_app(state_store, bridge, frame_buffer, *, allow_vest_simulation: bool
     async def deactivate_remote(request: Request):
         expected = active_remote_token["value"]
         provided = request.headers.get("x-remote-token", "")
+        if not provided:
+            try:
+                body = await request.json()
+                if isinstance(body, dict) and isinstance(body.get("token"), str):
+                    provided = body["token"]
+            except (ValueError, RuntimeError):
+                provided = ""
         if not expected or not secrets.compare_digest(expected, provided):
             raise HTTPException(403, "웹 원격 조작 권한이 없습니다.")
         granted, reason = await asyncio.to_thread(bridge.deactivate_remote)

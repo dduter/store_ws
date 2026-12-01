@@ -7,24 +7,38 @@ const statusColors = {OK: "ok", WARN: "warn", ERROR: "error", STALE: "", NORMAL:
 let toastTimer, jogTimer, gripperTimer, pointer, inFlight, gripperInFlight, pendingStop, graphKey, logKey, inventoryKey;
 let gripperGen = 0;
 let remoteEnabled = false;
-let remoteToken = sessionStorage.getItem("remoteToken") || null;
+let remoteToken = null;
 let previousMode;
-let adminUnlocked = sessionStorage.getItem("adminUnlocked") === "1";
+let adminUnlocked = false;
 let manualAuthOpen = false;
 let lastVestDetected = false;
 let vestLatched = false;
+let suppressCustomerAutoFollow = false;
+let handCamStarting = false;
+let adminSubMode = "store";
+let vestHoldUntil = 0;
+let vestHoldTimer;
 const requestedView = new URLSearchParams(location.search).get("view");
 const viewNames = ["customer", "admin"];
 
 function syncAdminGate(vestDetected = lastVestDetected) {
   lastVestDetected = Boolean(vestDetected);
-  if (lastVestDetected) vestLatched = true;
+  if (lastVestDetected) {
+    vestHoldUntil = Date.now() + 3000;
+    vestLatched = true;
+    clearTimeout(vestHoldTimer);
+    vestHoldTimer = setTimeout(() => {
+      if (!lastVestDetected) syncAdminGate(false);
+    }, 3050);
+  } else {
+    vestLatched = Date.now() < vestHoldUntil;
+  }
   byId("admin-gate").hidden = adminUnlocked;
   byId("admin-workspace").hidden = !adminUnlocked;
-  byId("gate-auth-box").hidden = adminUnlocked || !(vestLatched || manualAuthOpen);
-  byId("gate-auth-hint").textContent = vestLatched
-    ? "형광조끼가 인식되었습니다. 관리자 비밀번호를 입력하세요."
-    : "관리자 비밀번호를 입력하면 관리자 페이지로 이동합니다.";
+  const vestAuthBox = byId("vest-auth-box");
+  if (vestAuthBox) vestAuthBox.hidden = adminUnlocked || !vestLatched;
+  byId("gate-auth-box").hidden = adminUnlocked;
+  byId("gate-auth-hint").textContent = "관리자 비밀번호를 입력하면 원격 손 제어 화면으로 바로 이동합니다.";
 }
 
 function element(tag, value, className) {
@@ -89,6 +103,8 @@ function renderTable(id, rows, keys) {
 }
 
 function renderHealth(nodes) {
+  const host = byId("health");
+  if (!host) return;
   const cards = Object.values(nodes).sort((a, b) => a.node_name.localeCompare(b.node_name)).map((node) => {
     const state = node.stale ? "STALE" : !node.alive ? "ERROR" : node.state;
     const card = element("article");
@@ -97,7 +113,7 @@ function renderHealth(nodes) {
     card.append(heading, element("p", node.message || "—"), element("p", `수신 후 ${node.age_sec.toFixed(1)}초`));
     return card;
   });
-  byId("health").replaceChildren(...(cards.length ? cards : [element("p", "하트비트 수신 대기", "empty")]));
+  host.replaceChildren(...(cards.length ? cards : [element("p", "하트비트 수신 대기", "empty")]));
 }
 
 function svgElement(tag, attributes, label) {
@@ -109,6 +125,7 @@ function svgElement(tag, attributes, label) {
 
 function renderGraph(graph) {
   const stats = byId("kg-stats");
+  if (!stats || !byId("graph")) return;
   stats.replaceChildren(...Object.entries({
     catalog_count: "카탈로그", instance_count: "상품 인스턴스",
     container_count: "컨테이너", owlrl_triples: "OWL RL 트리플",
@@ -161,8 +178,36 @@ function renderGraph(graph) {
   byId("graph").replaceChildren(svg);
 }
 
+async function lockAdminGate(stayOnAdmin = false) {
+  if (typeof stopHandCam === "function") stopHandCam(true);
+  if (typeof stopJog === "function") stopJog();
+  if (stayOnAdmin) suppressCustomerAutoFollow = true;
+  if (remoteToken) {
+    const tokenToDeactivate = remoteToken;
+    remoteToken = null;
+    try {
+      await post("/api/remote/deactivate", {}, false, {"X-Remote-Token": tokenToDeactivate});
+    } catch {}
+  }
+  adminUnlocked = false;
+  manualAuthOpen = false;
+  vestLatched = false;
+  lastVestDetected = false;
+  vestHoldUntil = 0;
+  clearTimeout(vestHoldTimer);
+  if (byId("gate-admin-key")) byId("gate-admin-key").value = "";
+  if (byId("vest-gate-admin-key")) byId("vest-gate-admin-key").value = "";
+  sessionStorage.removeItem("adminUnlocked");
+  sessionStorage.removeItem("remoteToken");
+  if (typeof selectAdminMode === "function") selectAdminMode("store");
+  syncAdminGate(false);
+  if (stayOnAdmin) selectView("admin");
+}
+
 function selectView(name) {
-  if (name === "customer" && !byId("view-admin").hidden) stopJog();
+  if (name === "customer" && (!byId("view-admin").hidden || adminUnlocked)) {
+    lockAdminGate(false);
+  }
   for (const view of viewNames) {
     byId(`view-${view}`).hidden = view !== name;
     byId(`${view}-view-tab`).setAttribute("aria-pressed", String(view === name));
@@ -184,7 +229,8 @@ function renderVest(vest, allowSimulation = true) {
   setBadge("vest-status", vest.live ? `형광조끼: ${status} · ${source}` : "형광조끼: 미연결",
     !vest.live ? "" : vest.detected ? "ok" : "info");
   for (const id of ["simulate-employee", "simulate-customer"]) {
-    byId(id).hidden = !allowSimulation;
+    const el = byId(id);
+    if (el) el.hidden = !allowSimulation;
   }
 }
 
@@ -201,17 +247,24 @@ function renderCustomerInventory(inventory) {
 }
 
 function render(state) {
-  if (requestedView !== "kiosk" && previousMode !== state.mode && byId("auto-follow").checked) {
-    if (state.mode === "CUSTOMER") selectView("customer");
-    if (state.mode === "EMPLOYEE" || state.mode === "REMOTE") selectView("admin");
+  if (requestedView !== "kiosk" && previousMode !== undefined && previousMode !== state.mode && byId("auto-follow").checked) {
+    if (state.mode === "CUSTOMER") {
+      if (suppressCustomerAutoFollow) {
+        suppressCustomerAutoFollow = false;
+        selectView("admin");
+      } else {
+        selectView("customer");
+      }
+    }
+    if (state.mode === "EMPLOYEE" || state.mode === "REMOTE") {
+      suppressCustomerAutoFollow = false;
+      selectView("admin");
+    }
   }
   previousMode = state.mode;
   renderRemoteRequest(state.remote_request);
   renderVest(state.vest_status, state.allow_vest_simulation !== false);
-  const vestOrEmployee = Boolean(
-    state.vest_status?.detected || state.mode === "EMPLOYEE" || state.mode === "REMOTE",
-  );
-  syncAdminGate(vestOrEmployee);
+  syncAdminGate(Boolean(state.vest_status?.detected));
   remoteEnabled = state.remote_override;
   if (!remoteEnabled) {
     remoteToken = null;
@@ -229,6 +282,13 @@ function render(state) {
     if (typeof stopHandCam === "function") stopHandCam(false);
   }
   byId("controls").disabled = !remoteEnabled || !remoteToken || state.emergency_stop;
+  if (adminUnlocked && adminSubMode === "remote" && remoteEnabled && remoteToken && !state.emergency_stop && !handCamActive && !handCamStarting) {
+    setTimeout(() => {
+      if (adminUnlocked && adminSubMode === "remote" && remoteEnabled && remoteToken && !byId("controls").disabled && !handCamActive && !handCamStarting) {
+        startHandCam();
+      }
+    }, 250);
+  }
   for (const [name, camera] of Object.entries(state.cameras)) {
     setBadge(name, camera.live ? `${camera.fps.toFixed(1)} FPS` : "대기", camera.live ? "ok" : "");
   }
@@ -236,7 +296,17 @@ function render(state) {
   const nextLog = JSON.stringify([state.agent_log, state.ui_events]);
   if (nextLog !== logKey) {
     logKey = nextLog;
-    byId("customer-progress").textContent = state.agent_log.at(-1) || "주문을 기다리고 있습니다.";
+    const latestProgress = state.agent_log.at(-1) || "주문을 기다리고 있습니다.";
+    byId("customer-progress").textContent = latestProgress;
+    const stepsEl = byId("kiosk-steps");
+    if (stepsEl) {
+      const done = /완료|수령|전달했습니다/.test(latestProgress);
+      const active = state.agent_log.length > 0 && !/대기/.test(latestProgress);
+      const current = done ? "done" : (active || state.remote_request?.active) ? "pickup" : "select";
+      for (const item of stepsEl.querySelectorAll("li")) {
+        item.classList.toggle("active", item.dataset.step === current);
+      }
+    }
     renderFeed("agent-log", [...state.agent_log].reverse());
     renderFeed("events", [...state.ui_events].reverse().map((entry) =>
       `${new Date(entry.time).toLocaleTimeString("ko-KR")} · ${entry.message}`));
@@ -293,7 +363,9 @@ for (const button of document.querySelectorAll("[data-order]")) {
 }
 
 function bindAction(id, path, body, success) {
-  byId(id).addEventListener("click", async (event) => {
+  const target = byId(id);
+  if (!target) return;
+  target.addEventListener("click", async (event) => {
     const button = event.currentTarget;
     button.disabled = true;
     button.dataset.pending = "true";
@@ -335,7 +407,7 @@ for (const [id, stop] of [["estop", true], ["resume", false]]) {
   });
 }
 
-async function submitRemoteVerify(form, inputId, enableRemote, unlockOnGrant = false) {
+async function submitRemoteVerify(form, inputId, enableRemote, unlockTarget = "") {
   const input = byId(inputId);
   const admin_key = input.value;
   input.value = "";
@@ -351,11 +423,12 @@ async function submitRemoteVerify(form, inputId, enableRemote, unlockOnGrant = f
       remoteToken = enableRemote ? (response.remote_token || null) : null;
       if (remoteToken) sessionStorage.setItem("remoteToken", remoteToken);
       else sessionStorage.removeItem("remoteToken");
-      if (unlockOnGrant && enableRemote) {
+      if (unlockTarget && enableRemote) {
         adminUnlocked = true;
         sessionStorage.setItem("adminUnlocked", "1");
         manualAuthOpen = false;
         vestLatched = false;
+        selectAdminMode(unlockTarget);
         syncAdminGate();
       }
     }
@@ -370,14 +443,25 @@ async function submitRemoteVerify(form, inputId, enableRemote, unlockOnGrant = f
   finally { buttons.forEach((button) => { button.disabled = false; }); }
 }
 
-byId("remote-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  submitRemoteVerify(event.currentTarget, "admin-key", event.submitter?.value !== "off", false);
-});
+const remoteForm = byId("remote-form");
+if (remoteForm) {
+  remoteForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitRemoteVerify(event.currentTarget, "admin-key", event.submitter?.value !== "off", false);
+  });
+}
+
+const vestGateForm = byId("vest-gate-form");
+if (vestGateForm) {
+  vestGateForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitRemoteVerify(event.currentTarget, "vest-gate-admin-key", true, "store");
+  });
+}
 
 byId("gate-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  submitRemoteVerify(event.currentTarget, "gate-admin-key", true, true);
+  submitRemoteVerify(event.currentTarget, "gate-admin-key", true, "remote");
 });
 
 byId("gate-manual-toggle").addEventListener("click", () => {
@@ -386,22 +470,40 @@ byId("gate-manual-toggle").addEventListener("click", () => {
   if (manualAuthOpen) byId("gate-admin-key").focus();
 });
 
-byId("admin-lock").addEventListener("click", async () => {
-  if (typeof stopHandCam === "function") stopHandCam(true);
-  stopJog();
-  if (remoteToken) {
-    try {
-      await post("/api/remote/deactivate", {}, false, {"X-Remote-Token": remoteToken});
-    } catch {}
+function selectAdminMode(mode) {
+  adminSubMode = mode === "remote" ? "remote" : "store";
+  for (const name of ["store", "remote"]) {
+    const panel = byId(`admin-mode-${name}`);
+    const tab = byId(`admin-mode-${name}-tab`);
+    const active = name === adminSubMode;
+    if (panel) panel.hidden = !active;
+    if (tab) {
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+    }
   }
-  adminUnlocked = false;
-  manualAuthOpen = false;
-  vestLatched = false;
-  remoteToken = null;
-  sessionStorage.removeItem("adminUnlocked");
-  sessionStorage.removeItem("remoteToken");
-  syncAdminGate();
-});
+  if (adminSubMode === "store") {
+    stopJog();
+    if (typeof stopHandCam === "function") stopHandCam(true);
+  } else if (adminUnlocked && remoteEnabled && remoteToken && !byId("controls").disabled && !handCamActive && !handCamStarting) {
+    startHandCam();
+  }
+}
+
+for (const name of ["store", "remote"]) {
+  const tab = byId(`admin-mode-${name}-tab`);
+  if (tab) tab.addEventListener("click", () => selectAdminMode(name));
+}
+
+const openRemoteFromRequest = byId("open-remote-from-request");
+if (openRemoteFromRequest) {
+  openRemoteFromRequest.addEventListener("click", () => {
+    selectView("admin");
+    selectAdminMode("remote");
+  });
+}
+
+byId("admin-lock").addEventListener("click", () => lockAdminGate(true));
 
 const hand = (command) => post(
   "/api/remote/hand_cmd", command, true,
@@ -497,7 +599,10 @@ for (const [id, gripper_closed] of [["open", false], ["close", true]]) {
   });
 }
 
-const tabs = ["inventory", "disposal"];
+const kioskToAdmin = byId("kiosk-to-admin");
+if (kioskToAdmin) kioskToAdmin.addEventListener("click", () => selectView("admin"));
+
+const tabs = ["inventory", "disposal", "commands"];
 function selectTab(name) {
   for (const tab of tabs) {
     byId(tab).hidden = tab !== name;
@@ -511,7 +616,12 @@ for (const [index, name] of tabs.entries()) {
   tab.addEventListener("keydown", (event) => {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
-    const next = tabs[event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : 1 - index];
+    const delta = event.key === "ArrowRight" ? 1 : -1;
+    const next = tabs[
+      event.key === "Home" ? 0
+      : event.key === "End" ? tabs.length - 1
+      : (index + delta + tabs.length) % tabs.length
+    ];
     selectTab(next);
     byId(`${next}-tab`).focus();
   });
@@ -613,11 +723,11 @@ function computeHandCommand(mirroredLandmarks, width, height, prevGripperClosed)
   let gripperClosed = prevGripperClosed;
   let mode = "XY";
 
-  if (extended === 1 || extended === 2) {
+  if (extended === 2) {
     dz = -edgePanAxis(cy, zMargin, maxCmdPx);
     mode = "Z";
   } else {
-    gripperClosed = extended === 0;
+    gripperClosed = extended === 0 ? true : extended >= 3 ? false : prevGripperClosed;
     dx = edgePanAxis(cx, edgeMargin, maxCmdPx);
     dy = -edgePanAxis(cy, edgeMargin, maxCmdPx);
   }
@@ -745,21 +855,36 @@ function stopHandCam(sendStop = true) {
   if (byId("hand-telemetry")) byId("hand-telemetry").textContent = "대기 중";
 }
 
+async function openWebcamWithRetry() {
+  const constraints = {video: {width: 640, height: 480, facingMode: "user"}, audio: false};
+  try {
+    return await navigator.mediaDevices.getUserMedia(constraints);
+  } catch (error) {
+    if (error?.name === "NotReadableError" || error?.name === "AbortError") {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    }
+    throw error;
+  }
+}
+
 async function startHandCam() {
+  if (handCamActive || handCamStarting) return;
   if (byId("controls").disabled || !remoteToken) {
-    toast("먼저 관리자 키로 원격 모드를 활성화하세요.", true);
     return;
   }
   if (!navigator.mediaDevices?.getUserMedia) {
     toast("브라우저에서 웹캠을 사용할 수 없습니다 (localhost 또는 HTTPS 필요).", true);
     return;
   }
+  handCamStarting = true;
   setBadge("hand-cam-status", "모델 로딩 중", "warn");
-  byId("hand-cam-toggle").disabled = true;
+  const toggle = byId("hand-cam-toggle");
+  if (toggle) toggle.disabled = true;
   try {
     const [landmarker, stream] = await Promise.all([
       ensureHandLandmarker(),
-      navigator.mediaDevices.getUserMedia({video: {width: 640, height: 480, facingMode: "user"}, audio: false}),
+      openWebcamWithRetry(),
     ]);
     if (byId("controls").disabled || !remoteToken) {
       for (const track of stream.getTracks()) track.stop();
@@ -779,7 +904,8 @@ async function startHandCam() {
     openHandWebSocket();
 
     byId("hand-stage").hidden = false;
-    byId("hand-cam-toggle").textContent = "⏹️ 웹캠 손 제어 중지";
+    const toggleBtn = byId("hand-cam-toggle");
+    if (toggleBtn) toggleBtn.textContent = "⏹️ 웹캠 손 제어 중지";
     setBadge("hand-cam-status", "실행 중", "ok");
 
     const canvas = byId("hand-canvas");
@@ -843,14 +969,19 @@ async function startHandCam() {
     stopHandCam(false);
     toast(error.message || "웹캠 손 제어를 시작하지 못했습니다.", true);
   } finally {
-    byId("hand-cam-toggle").disabled = false;
+    handCamStarting = false;
+    const toggleBtn = byId("hand-cam-toggle");
+    if (toggleBtn) toggleBtn.disabled = false;
   }
 }
 
-byId("hand-cam-toggle").addEventListener("click", () => {
-  if (handCamActive) stopHandCam(true);
-  else startHandCam();
-});
+const handCamToggleBtn = byId("hand-cam-toggle");
+if (handCamToggleBtn) {
+  handCamToggleBtn.addEventListener("click", () => {
+    if (handCamActive) stopHandCam(true);
+    else startHandCam();
+  });
+}
 
 if (requestedView === "kiosk") {
   selectView("customer");
@@ -858,7 +989,17 @@ if (requestedView === "kiosk") {
   if (switcher) switcher.hidden = true;
 } else if (requestedView === "admin") {
   selectView("admin");
+} else {
+  selectView("customer");
 }
 syncAdminGate(false);
+
+window.addEventListener("pagehide", () => {
+  if (remoteToken && navigator.sendBeacon) {
+    const payload = new Blob([JSON.stringify({token: remoteToken})], {type: "application/json"});
+    navigator.sendBeacon("/api/remote/deactivate", payload);
+    remoteToken = null;
+  }
+});
 
 connect();
