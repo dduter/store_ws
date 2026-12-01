@@ -17,7 +17,7 @@ SAMPLE_RATE = 16000
 FRAME_SIZE = 1280
 DEFAULT_MODEL_PATH = find_workspace_root(__file__) / "config" / "voice" / "hello_rokey_8332_32.tflite"
 DEFAULT_STT_PROMPT = (
-    "포스틱, 아몬드 빼빼로, 토마토주스, 병음료, 모형 담배, 농심, 롯데, 웅진식품, "
+    "포스틱, 아몬드 빼빼로, 토마토주스, 병음료, 담배, 한 갑, 두 갑, 갑, 농심, 롯데, 웅진식품, "
     "3단 진열대, 단맛 낮은 순, 단맛 높은 순, 매대 검수, 유통기한, 폐기통, 결제통"
 )
 
@@ -77,9 +77,11 @@ class WakeWordDetector:
             self._stream = None
 
     def resume(self) -> None:
-        """모델 재로드 없이 오디오 입력 스트림을 다시 연다."""
+        """모델 재로드 없이 내부 버퍼를 초기화하고 오디오 입력 스트림을 다시 연다."""
         if self._stream is not None:
             return
+        if self._model is not None and hasattr(self._model, "reset"):
+            self._model.reset()
         import sounddevice as sd
 
         self._stream = sd.InputStream(

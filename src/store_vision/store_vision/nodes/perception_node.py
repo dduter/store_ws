@@ -1,6 +1,8 @@
 import json
 import os
+import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Condition, Event, Lock
 
@@ -56,6 +58,7 @@ class PerceptionNode(Node):
             ('camera_info_topic', '/camera/color/camera_info'),
             ('vlm_enabled', True), ('vlm_model', 'gpt-4o'), ('vlm_timeout_sec', 12.0),
             ('vlm_max_workers', 4), ('vlm_roi_pad_ratio', 0.05),
+            ('contam_window_sec', 1.0), ('contam_min_hits', 2),
             ('d435i_vest_estop_enabled', True), ('d435i_vest_conf_threshold', 0.70),
             ('layer_gap_mm', 25.0), ('heartbeat_period_sec', 2.0),
             ('fx', 615.0), ('fy', 615.0), ('cx', 320.0), ('cy', 240.0),
@@ -81,6 +84,8 @@ class PerceptionNode(Node):
         self._vlm_timeout = param('vlm_timeout_sec').value
         self._vlm_max_workers = param('vlm_max_workers').value
         self._vlm_roi_pad_ratio = param('vlm_roi_pad_ratio').value
+        self._contam_window_sec = float(param('contam_window_sec').value)
+        self._contam_min_hits = int(param('contam_min_hits').value)
         self.vlm_inspector = VlmInspector(
             model=self._vlm_model, timeout_sec=self._vlm_timeout
         )
@@ -97,6 +102,7 @@ class PerceptionNode(Node):
         self._latest_detections: list[dict] = []
         self._latest_depth: np.ndarray | None = None
         self._latest_color: np.ndarray | None = None
+        self._color_frames: deque[tuple[float, np.ndarray]] = deque(maxlen=60)
         self._color_seq = 0
         self._has_camera_info = False
         self._io_group = ReentrantCallbackGroup()
@@ -217,8 +223,11 @@ class PerceptionNode(Node):
         except (ValueError, KeyError) as exc:
             self.get_logger().warning(f'컬러 프레임 변환 실패. {exc}')
             return
+        now_mono = time.monotonic()
         with self._lock:
             self._latest_color = color
+            if hasattr(self, '_color_frames'):
+                self._color_frames.append((now_mono, color))
             self._color_seq = getattr(self, '_color_seq', 0) + 1
             if hasattr(self, '_frame_ready'):
                 self._frame_ready.notify_all()
@@ -956,47 +965,152 @@ class PerceptionNode(Node):
         # 평행 그리퍼의 파지 각도는 실루엣의 장축에 수직이다.
         return u_ref, v_ref, round(normalize_rz_deg(major_angle + 90.0), 2)
 
+    def _collect_contam_frames(
+        self, fallback_color: np.ndarray, window_sec: float = 1.0, max_samples: int = 5
+    ) -> list[np.ndarray]:
+        """최소 window_sec 구간에 걸쳐 누적된 다중 컬러 프레임을 균등 샘플링해 반환한다."""
+        color_frames = getattr(self, '_color_frames', None)
+        lock = getattr(self, '_lock', None)
+        if color_frames is None or lock is None:
+            return [fallback_color]
+
+        def _recent() -> list[tuple[float, np.ndarray]]:
+            cutoff = time.monotonic() - max(1.5, window_sec * 1.5)
+            return [(ts, img) for ts, img in color_frames if ts >= cutoff]
+
+        deadline = time.monotonic() + max(0.0, window_sec)
+        while True:
+            with lock:
+                recent = _recent()
+            if not recent:
+                return [fallback_color]
+            span = recent[-1][0] - recent[0][0]
+            if len(recent) >= 2 and (span >= window_sec or time.monotonic() >= deadline):
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+
+        if len(recent) <= max_samples:
+            return [img for _, img in recent]
+        indices = np.linspace(0, len(recent) - 1, num=max_samples, dtype=int)
+        return [recent[i][1] for i in indices]
+
     def _inspect_products(
         self, products: list[DetectedProduct], color: np.ndarray, front_indices: list[int]
     ) -> None:
         contam_detector = getattr(self, 'contam_detector', None)
         ocr_reader = getattr(self, 'ocr_reader', None)
-        vlm_tasks: list[tuple[int, np.ndarray, str]] = []
+        has_live_buffer = bool(getattr(self, '_color_frames', None))
+        window_sec = float(getattr(self, '_contam_window_sec', 1.0))
+        min_hits_cfg = int(getattr(self, '_contam_min_hits', 2))
 
-        for prod_idx in front_indices:
-            roi = crop_roi_bgr(
+        rois = {
+            prod_idx: crop_roi_bgr(
                 color,
                 products[prod_idx].bbox_px,
                 pad_ratio=self._vlm_roi_pad_ratio,
             )
+            for prod_idx in front_indices
+        }
 
-            # 1차: 로컬 마커 오염 검사 먼저 수행 (오염 의심 시 OCR 생략 후 바로 VLM)
-            contam_suspect = False
-            if contam_detector is not None and roi.size > 0:
-                contam_res = contam_detector.inspect(roi, products[prod_idx].yolo_class)
-                contam_suspect = bool(contam_res.is_contaminated or contam_res.score >= 0.004)
-            if contam_suspect:
-                vlm_tasks.append((prod_idx, roi, products[prod_idx].product_name))
-                continue
+        vlm_tasks: list[tuple[int, np.ndarray, str]] = []
+        confirmed_contam_indices: set[int] = set()
 
-            # 2차: 오염 미의심 시 OCR로 A4 라벨 날짜 판독
-            ocr_res = ocr_reader.read_roi(roi) if ocr_reader is not None else {'dates': [], 'label_boxes': []}
-            ocr_dates = ocr_res.get('dates') or []
-            if ocr_dates:
-                chosen_date = str(ocr_dates[0]).strip()
-                status, disposal_reason = resolve_vlm_status(
-                    is_backside=False,
-                    expiration_raw=chosen_date,
-                    is_contaminated=False,
+        if has_live_buffer:
+            # 다중 프레임(최소 1초) 오염 검사와 OCR 판독을 병렬로 동시 실행 (오염 우선순위 최상위)
+            with ThreadPoolExecutor(max_workers=max(1, min(len(front_indices), 4))) as ocr_pool:
+                ocr_futures = (
+                    {
+                        prod_idx: ocr_pool.submit(ocr_reader.read_roi, rois[prod_idx])
+                        for prod_idx in front_indices
+                    }
+                    if ocr_reader is not None
+                    else {}
                 )
-                products[prod_idx].expiration_raw = chosen_date
-                products[prod_idx].status = status
-                products[prod_idx].disposal_reason = disposal_reason
-                continue
+                frames = self._collect_contam_frames(color, window_sec=window_sec, max_samples=5)
+                min_hits = min(min_hits_cfg, len(frames))
 
-            # 3차: OCR 미인식 시 라벨 확대 합성 크롭으로 VLM Fallback
-            vlm_img = build_vlm_composite(roi, ocr_res.get('label_boxes') or [])
-            vlm_tasks.append((prod_idx, vlm_img, products[prod_idx].product_name))
+                for prod_idx in front_indices:
+                    suspect_hits = 0
+                    confirmed_hits = 0
+                    best_score = -1.0
+                    best_roi = rois[prod_idx]
+
+                    if contam_detector is not None:
+                        for frame in frames:
+                            f_roi = crop_roi_bgr(
+                                frame,
+                                products[prod_idx].bbox_px,
+                                pad_ratio=self._vlm_roi_pad_ratio,
+                            )
+                            if f_roi.size == 0:
+                                continue
+                            res = contam_detector.inspect(f_roi, products[prod_idx].yolo_class)
+                            if res.is_contaminated or res.score >= 0.004:
+                                suspect_hits += 1
+                            if res.is_contaminated:
+                                confirmed_hits += 1
+                            if res.score > best_score:
+                                best_score = res.score
+                                best_roi = f_roi
+
+                    # 오염이 다중 프레임에서 탐지되면 OCR 결과와 무관하게 무조건 오염 우선 처리
+                    if suspect_hits >= min_hits and suspect_hits > 0:
+                        if confirmed_hits >= min_hits and confirmed_hits > 0:
+                            confirmed_contam_indices.add(prod_idx)
+                        vlm_tasks.append((prod_idx, best_roi, products[prod_idx].product_name))
+                        continue
+
+                    ocr_res = (
+                        ocr_futures[prod_idx].result()
+                        if prod_idx in ocr_futures
+                        else {'dates': [], 'label_boxes': []}
+                    )
+                    ocr_dates = ocr_res.get('dates') or []
+                    if ocr_dates:
+                        chosen_date = str(ocr_dates[0]).strip()
+                        status, disposal_reason = resolve_vlm_status(
+                            is_backside=False,
+                            expiration_raw=chosen_date,
+                            is_contaminated=False,
+                        )
+                        products[prod_idx].expiration_raw = chosen_date
+                        products[prod_idx].status = status
+                        products[prod_idx].disposal_reason = disposal_reason
+                        continue
+
+                    vlm_img = build_vlm_composite(rois[prod_idx], ocr_res.get('label_boxes') or [])
+                    vlm_tasks.append((prod_idx, vlm_img, products[prod_idx].product_name))
+        else:
+            for prod_idx in front_indices:
+                roi = rois[prod_idx]
+                contam_suspect = False
+                if contam_detector is not None and roi.size > 0:
+                    contam_res = contam_detector.inspect(roi, products[prod_idx].yolo_class)
+                    contam_suspect = bool(contam_res.is_contaminated or contam_res.score >= 0.004)
+                    if contam_res.is_contaminated:
+                        confirmed_contam_indices.add(prod_idx)
+                if contam_suspect:
+                    vlm_tasks.append((prod_idx, roi, products[prod_idx].product_name))
+                    continue
+
+                ocr_res = ocr_reader.read_roi(roi) if ocr_reader is not None else {'dates': [], 'label_boxes': []}
+                ocr_dates = ocr_res.get('dates') or []
+                if ocr_dates:
+                    chosen_date = str(ocr_dates[0]).strip()
+                    status, disposal_reason = resolve_vlm_status(
+                        is_backside=False,
+                        expiration_raw=chosen_date,
+                        is_contaminated=False,
+                    )
+                    products[prod_idx].expiration_raw = chosen_date
+                    products[prod_idx].status = status
+                    products[prod_idx].disposal_reason = disposal_reason
+                    continue
+
+                vlm_img = build_vlm_composite(roi, ocr_res.get('label_boxes') or [])
+                vlm_tasks.append((prod_idx, vlm_img, products[prod_idx].product_name))
 
         if vlm_tasks:
             for idx_k, (prod_idx, vlm_img, _) in enumerate(vlm_tasks):
@@ -1014,23 +1128,33 @@ class PerceptionNode(Node):
                     vlm_tasks, max_workers=self._vlm_max_workers
                 )
                 for prod_idx, vlm_res in vlm_results.items():
-                    products[prod_idx].expiration_raw = vlm_res.expiration_raw
-                    products[prod_idx].status = vlm_res.status
-                    products[prod_idx].disposal_reason = vlm_res.disposal_reason
+                    if prod_idx in confirmed_contam_indices and vlm_res.status != 'MarkerContaminated':
+                        products[prod_idx].expiration_raw = vlm_res.expiration_raw
+                        products[prod_idx].status = 'MarkerContaminated'
+                        products[prod_idx].disposal_reason = 'multi_frame_contamination_detected'
+                    else:
+                        products[prod_idx].expiration_raw = vlm_res.expiration_raw
+                        products[prod_idx].status = vlm_res.status
+                        products[prod_idx].disposal_reason = vlm_res.disposal_reason
             else:
                 self.get_logger().warning('VLM 호출이 필요하나 OPENAI_API_KEY가 없어 해당 상품을 Unjudgeable로 표시합니다.')
                 for prod_idx, _, _ in vlm_tasks:
-                    products[prod_idx].status = 'Unjudgeable'
+                    if prod_idx in confirmed_contam_indices:
+                        products[prod_idx].status = 'MarkerContaminated'
+                        products[prod_idx].disposal_reason = 'multi_frame_contamination_detected'
+                    else:
+                        products[prod_idx].status = 'Unjudgeable'
 
-        logger = self.get_logger() if hasattr(self, 'get_logger') else None
-        if logger is not None and hasattr(logger, 'info'):
+        if hasattr(self, 'get_logger'):
+            logger = self.get_logger()
             inspect_canvas = color.copy() if (color is not None and color.size) else None
             for p in products:
-                logger.info(
-                    f'[INSPECT] id={p.track_id} cls={p.yolo_class} bbox={list(p.bbox_px)} '
-                    f'status={p.status} exp="{p.expiration_raw}" reason="{p.disposal_reason}" '
-                    f'pose={[round(v, 1) for v in p.pose_3d_base]}'
-                )
+                if logger is not None and hasattr(logger, 'info'):
+                    logger.info(
+                        f'[INSPECT] id={p.track_id} cls={p.yolo_class} bbox={list(p.bbox_px)} '
+                        f'status={p.status} exp="{p.expiration_raw}" reason="{p.disposal_reason}" '
+                        f'pose={[round(v, 1) for v in p.pose_3d_base]}'
+                    )
                 if inspect_canvas is not None and len(p.bbox_px) == 4:
                     x1, y1, x2, y2 = [int(v) for v in p.bbox_px]
                     cv2.rectangle(inspect_canvas, (x1, y1), (x2, y2), (0, 255, 0), 2)

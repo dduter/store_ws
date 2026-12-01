@@ -2,6 +2,49 @@
 
 24시 무인편의점 물류·매장 관리 협동로봇 프로젝트 (Doosan M0609 + OnRobot RG2 + RealSense D435i, ROS 2 Jazzy)
 
+## Current Integration Status & Handoff (AI / Final Merge Guide)
+
+> **기준 시점**: `2026-12-01` (`main` @ `182a771`) — **로봇 제어 파트는 아직 미완료 상태이며, 추가 업데이트 취합 및 실물 검증이 남아 있습니다.**
+
+### 1. 파트별 진행 현황
+- **LLM · 음성 · TTS (`store_llm_agent`, `store_web_ui`) — [완료 / 검증됨]**
+  - `origin/LLM` 기능 통합 완료: `SpeechTTS`(`enable_tts`, 비동기 TTS 출력), `담배` 명칭 및 `갑` 단위 파싱, 수량 `0` 주문 철회(`active_items`), `openWakeWord` 버퍼 리셋 및 캡처 후 쿨다운.
+  - 로봇·비전 연동 로직 통합 완료: 세운 음료 `flip_zone` 경유(`staged_drink`), `closeup_inspect` 루프, `align_tier_2_drink` / `align_tier_3_pepero`, `EMPLOYEE` 모드 `"정리"`/`"입고"` 인텐트 보정.
+- **비전 (`store_vision`) — [완료 / 가상 검증됨]**
+  - D435i 기본 스트림 `1280x720@30fps`, VLM 검은 스티커/테이프 오염 프롬프트 반영.
+  - 다중 프레임(최소 1초, `contam_window_sec`, `contam_min_hits`) 오염 탐지와 OCR(`ThreadPoolExecutor`) 병렬 실행 + 오염 최우선 판정(`MarkerContaminated`) 구현.
+  - `closeup` / `closeup:<cls>` 근접 재스캔(`_handle_closeup_scan`), `fresh_scan` 프레임 동기화(`_color_seq`, `_frame_ready`), 360° 방향성 파지(`normalize_rz_360_deg`, `directed=True`) 통합 완료.
+- **로봇 제어 (`store_robot_control`, `config/`, `store_bringup`) — [진행 중 / 실물 미검증]**
+  - `yong` 브랜치(`dfb1df8`)의 1차 캘리브레이션·모션(`j6 ±170°`, `predict_linear_joints`, `lay_waypoints`, `align_drink`/`align_pepero`, `closeup_inspect`, `scan_pose` 저속 이동, `tier_1/2/3` 실측 좌표)까지 `main`에 취합됨.
+  - **남은 작업**: 로봇 제어 파트의 추가 수정분 최종 취합 및 실물 하드웨어(Doosan M0609 + RG2 + D435i) 검증 미완료.
+
+### 2. 현재 검증 상태 (`main` @ `182a771`)
+- `pytest` (4개 패키지 전체: `store_robot_control`, `store_vision`, `store_llm_agent`, `store_web_ui`): **598 passed**
+- `colcon build --symlink-install`: **7 packages finished**
+- 가상 환경 스모크 테스트 (`ROS_DOMAIN_ID=99`, `use_mock_robot:=true`, `enable_realsense_mock:=true`, `enable_orchestrator:=true`): 노드 기동, `/store/scan_workspace`, `CUSTOMER` 권한 차단(`담배`/`inspect`), `EMPLOYEE` 전환 → `scan_pose` → `home` 정상 동작 확인.
+
+### 3. 향후 로봇 제어 최종 취합 시 AI 주의사항 (절대 덮어쓰기 금지)
+로봇 제어 브랜치/커밋을 추가로 `main`에 병합할 때 아래 4개 파일은 양쪽 고유 변경이 공존하므로 **반드시 수동 병합으로 둘 다 보존**해야 합니다.
+1. `src/store_vision/store_vision/nodes/perception_node.py`
+   - 유지 대상(로컬): `_color_frames`, `contam_window_sec`, `contam_min_hits`, `_collect_contam_frames()`, `_inspect_products()` 내 다중 프레임 오염 + OCR 병렬 + 오염 우선 확정 로직, `hasattr(logger, 'info')` 가드.
+   - 병합 대상(로봇/비전): `_color_seq`, `_frame_ready`, `_handle_closeup_scan()`, `fresh_scan`, 360° 방향성 파지.
+2. `src/store_llm_agent/store_llm_agent/nodes/orchestrator.py`
+   - 유지 대상(LLM): `enable_tts` 파라미터 및 `self._tts.speak_async(trace.message)`.
+   - 병합 대상(로봇): `enable_closeup_inspect`, `inbound_flip_zone_trial`, `employee_timeout_sec`, 수동 조끼 토글, `rclpy.try_shutdown()`.
+3. `src/store_llm_agent/store_llm_agent/core/pipeline_engine.py`
+   - 유지 대상(LLM): `handle_command()` 내 수량 `0` 주문 철회(`active_items`).
+   - 병합 대상(로봇): `staged_drink`, `_run_closeup_reinspect()`, `_align_tier_2_drink()`, `_align_tier_3_pepero()`.
+4. `config/products_catalog.yaml`
+   - 유지 대상(LLM): `ciga` / `cigarette_mock`의 `"담배"` 명칭.
+   - 병합 대상(로봇): 실측 파지·오프셋·이동 높이 파라미터(`postick` `pick_transit_z_mm: 310.0` 등).
+
+### 4. 실물 로봇 테스트 시 필수 확인 체크리스트
+- **실측 좌표·오프셋 검증**: `config/workspace_zones.yaml`(`tier_1/2/3`, `disposal z_min_mm: -150.0`, `j6 ±170°`) 및 `executor_node.py`(`_closeup_inspect`의 `gx=32.75, gy=78.03, gz=-216.29`, 입고/3단 보정치)가 실제 하드웨어 배치와 일치하는지 확인.
+- **실기 시나리오**: `inbound`(세운 주스 `flip_zone` 눕히기 → `tier_2` + `align_drink`, 3단 빼빼로 `align_pepero`, 포스틱 `310mm` 이동) → `inspect`(다중 프레임 오염 우선 판정 + `closeup_inspect` 선반 간섭 여부) → `order`(TTS 발화 + 마이크 ALSA 비간섭).
+- 상세 작업 이력은 `WORKLOG.md`를 참조하세요.
+
+---
+
 ## Workspace Structure
 - `config/`: 중앙 YAML 설정 (`workspace_zones.yaml`, `products_catalog.yaml`, `control_params.yaml`), OWL 2 RL 온톨로지 (`ontology/store_ontology.ttl`), Eye-in-Hand 캘리브레이션 (`calibration/T_gripper2camera.npy`)
 - `src/store_interfaces/`: 공용 ROS 2 인터페이스 계약 (`.msg` 3종, `.srv` 2종, `ExecuteRobotTask.action`)

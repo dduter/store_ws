@@ -91,7 +91,7 @@ def test_measured_product_overrides(planner):
     assert pepero.category == "pepero_almond"
     assert (pepero.open_width_mm, pepero.grasp_width_mm, pepero.grasp_force_n) == (108.0, 84.0, 3.0)
     assert pepero.reorient_mode == "back_tilt_vertical_flip"
-    assert pepero.vertical_edge_offset_mm == 65.0
+    assert pepero.vertical_edge_offset_mm == 70.0
     assert (
         pepero.pick_offset_x_mm,
         pepero.pick_offset_y_mm,
@@ -111,8 +111,8 @@ def test_measured_product_overrides(planner):
     assert postick.vertical_edge_offset_mm == 114.0
     assert postick.vertical_corner_x_offset_mm == 75.0
     assert postick.vertical_back_tilt_deg == 50.0
-    assert postick.vertical_fwd_tilt_deg == 60.0
-    assert postick.vertical_sweep_mm == 180.0
+    assert postick.vertical_fwd_tilt_deg == 50.0
+    assert postick.vertical_sweep_mm == 135.0
     assert postick.vertical_tilt_sign == -1
     assert postick.vertical_fwd_tilt_sign == -1
     assert postick.vertical_lift_delta_mm == 110.0
@@ -124,7 +124,7 @@ def test_measured_product_overrides(planner):
         postick.pick_yaw_offset_deg,
         postick.pick_transit_z_mm,
         postick.place_z_offset_mm,
-    ) == (65.0, -100.0, -45.0, 260.0, 95.0)
+    ) == (65.0, -100.0, -45.0, 310.0, 95.0)
 
     # 확정 YOLO 클래스명 별칭 호환 확인
     assert planner.plan_grasp("pepero_almond_front") == pepero
@@ -183,7 +183,7 @@ def test_product_back_safe_fallback(planner):
     assert (plan.open_width_mm, plan.grasp_width_mm, plan.grasp_force_n) == (108.0, 40.0, 3.0)
     assert plan.grasp_depth_offset_mm == 15.0
     assert plan.reorient_mode == "back_tilt_vertical_flip"
-    assert plan.vertical_edge_offset_mm == 65.0
+    assert plan.vertical_edge_offset_mm == 70.0
 
 @pytest.mark.parametrize("key, category, mode, open_w, grasp_w, force_n, depth", [
     ("drink", "drink", "camera_orbit_scan", 85.0, 20.0, 40.0, 45.0),

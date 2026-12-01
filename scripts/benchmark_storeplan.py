@@ -21,6 +21,7 @@ from store_llm_agent.core.sim_world import (
     run_full_demo_9,
 )
 from store_llm_agent.core.voice_stt import WhisperSTT
+from store_llm_agent.core.voice_tts import SpeechTTS
 
 
 def _run_single_command(
@@ -29,19 +30,27 @@ def _run_single_command(
     source: str,
     employee_mode: bool,
     engine: Any | None = None,
+    tts: SpeechTTS | None = None,
+    async_tts: bool = False,
 ) -> int:
     active_engine = engine if engine is not None else build_live_engine(world, employee_mode=employee_mode)
     trace = active_engine.handle_command(text, source=source)
     print("\n" + "=" * 72)
     print(narrate_trace_korean(trace))
     print("=" * 72 + "\n")
+    if tts is not None and trace.message:
+        if async_tts:
+            tts.speak_async(trace.message)
+        else:
+            tts.speak(trace.message)
     return 0 if trace.success else 1
 
 
-def _run_interactive(initial_preset: str, employee_mode: bool) -> int:
+def _run_interactive(initial_preset: str, employee_mode: bool, enable_tts: bool = True) -> int:
     world = SimWorld()
     world.load_preset(initial_preset)
     stt: WhisperSTT | None = None
+    tts: SpeechTTS | None = SpeechTTS() if enable_tts else None
     emp = employee_mode
     engine = build_live_engine(world, employee_mode=emp)
 
@@ -120,7 +129,15 @@ def _run_interactive(initial_preset: str, employee_mode: bool) -> int:
             text = raw
             source = "text"
 
-        _run_single_command(world, text, source=source, employee_mode=emp, engine=engine)
+        _run_single_command(
+            world,
+            text,
+            source=source,
+            employee_mode=emp,
+            engine=engine,
+            tts=tts,
+            async_tts=True,
+        )
 
 
 def main() -> int:
@@ -142,11 +159,14 @@ def main() -> int:
     )
     parser.add_argument("--demo", action="store_true", help="3종×3개(9개) 입고→진열·검수→판매→품절 연속 풀 시연")
     parser.add_argument("--emp", action="store_true", help="직원 모드(EMPLOYEE)로 시작")
+    parser.add_argument("--no-tts", action="store_true", help="안내문 스피커 TTS 재생 비활성화")
     parser.add_argument("--verbose", action="store_true", help="일괄 벤치마크 시 자연어 논리 흐름까지 모두 출력")
     args = parser.parse_args()
 
+    tts = None if args.no_tts else SpeechTTS()
+
     if args.interactive:
-        return _run_interactive(args.preset, args.emp)
+        return _run_interactive(args.preset, args.emp, enable_tts=not args.no_tts)
 
     if args.voice:
         world = SimWorld()
@@ -165,12 +185,12 @@ def main() -> int:
         if not text:
             print("인식된 음성이 없습니다.")
             return 1
-        return _run_single_command(world, text, source="voice", employee_mode=args.emp)
+        return _run_single_command(world, text, source="voice", employee_mode=args.emp, tts=tts)
 
     if args.text:
         world = SimWorld()
         world.load_preset(args.preset)
-        return _run_single_command(world, args.text, source="text", employee_mode=args.emp)
+        return _run_single_command(world, args.text, source="text", employee_mode=args.emp, tts=tts)
 
     mode = args.mode or "offline"
     rows = run_full_demo_9(mode=mode) if args.demo else run_benchmark(mode=mode)

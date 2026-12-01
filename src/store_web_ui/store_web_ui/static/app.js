@@ -320,7 +320,7 @@ for (const id of ["customer-ptt", "admin-ptt"]) {
   bindAction(id, "/api/voice/ptt", {}, "음성 입력 시작을 요청했습니다.");
 }
 bindAction("cigarette-request", "/api/remote_request", {
-  active: true, item: "모형 담배", message: "고객이 담배 구매를 요청했습니다.", send_text_cmd: true,
+  active: true, item: "담배", message: "고객이 담배 구매를 요청했습니다.", send_text_cmd: true,
 }, "관리자를 호출했습니다.");
 bindAction("complete-request", "/api/remote_request", {active: false}, "요청을 처리했습니다.");
 bindAction("simulate-employee", "/api/vest_simulate", {detected: true}, "직원 모드 전환을 요청했습니다.");

@@ -136,7 +136,7 @@ def create_app(state_store, bridge, frame_buffer, *, allow_vest_simulation: bool
     async def remote_request(request: Request):
         body = await read_object(request)
         active = body.get("active")
-        item = body.get("item", "모형 담배")
+        item = body.get("item", "담배")
         message = body.get("message", "")
         send_text_cmd = body.get("send_text_cmd", False)
         if (type(active) is not bool or type(send_text_cmd) is not bool

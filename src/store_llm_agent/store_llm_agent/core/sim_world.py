@@ -36,7 +36,7 @@ PRODUCT_COLORS_RGB: dict[str, tuple[float, float, float]] = {
     "postick_front": (0.18, 0.48, 0.92),        # 파랑 (포스틱)
     "pepero_almond_front": (0.20, 0.72, 0.35),  # 초록 (아몬드 빼빼로)
     "drink_front": (0.35, 0.78, 0.90),          # 하늘 (토마토주스)
-    "ciga": (0.90, 0.90, 0.92),                 # 하양 (모형 담배)
+    "ciga": (0.90, 0.90, 0.92),                 # 하양 (담배)
     "product_back": (0.52, 0.52, 0.56),         # 회색 (뒷면)
 }
 
@@ -228,7 +228,7 @@ class SimWorld:
                            depth_layer=2),
                 SimProduct("ex4", "아몬드 빼빼로", "pepero_almond_front", "paper_box", [350.0, 260.0, 45.0, 0.0],
                            hidden_under="ex3"),
-                SimProduct("ex5", "모형 담배", "ciga", "ciga", [300.0, 150.0, 40.0, 0.0]),
+                SimProduct("ex5", "담배", "ciga", "ciga", [300.0, 150.0, 40.0, 0.0]),
             ]
         else:
             raise ValueError(f"알 수 없는 프리셋입니다: {preset_name}")
@@ -360,7 +360,7 @@ class SimWorld:
         if prod is None:
             return False, "GRASP_FAIL", None
 
-        if step.action_type in ("pick_place", "move_to_buffer", "restore_from_buffer", "align_drink", "align_pepero"):
+        if step.action_type in ("pick_place", "move_to_buffer", "restore_from_buffer", "align_drink", "align_pepero", "nudge_from_wall"):
             prod.pose_mm = [float(v) for v in step.dest_pose[:4]]
             prod.depth_layer = 1
             self._reveal_if_unblocked(prod.track_id)
@@ -745,15 +745,18 @@ def run_benchmark(
             TaskSpec(
                 intent="inbound",
                 subgoals=[
+                    Subgoal(goal_type="on_tier_slot", track_id="in5", target="tier_2_1"),
                     Subgoal(goal_type="on_tier_slot", track_id="in1", target="tier_1_0"),
                     Subgoal(goal_type="on_tier_slot", track_id="in2", target="tier_2_0"),
                     Subgoal(goal_type="on_tier_slot", track_id="in4", target="tier_1_1"),
-                    Subgoal(goal_type="on_tier_slot", track_id="in5", target="tier_2_1"),
                 ],
             ),
             TaskSpec(
                 intent="inbound",
                 subgoals=[
+                    Subgoal(goal_type="on_tier_slot", track_id="in1", target="tier_1_0"),
+                    Subgoal(goal_type="on_tier_slot", track_id="in2", target="tier_2_0"),
+                    Subgoal(goal_type="on_tier_slot", track_id="in4", target="tier_1_1"),
                     Subgoal(goal_type="on_tier_slot", track_id="in6", target="tier_3_0"),
                     Subgoal(goal_type="front_facing", track_id="in3"),
                 ],
@@ -779,11 +782,11 @@ def run_benchmark(
 
     # 4. 담배 원격 인증 자동 차단
     _run_case(
-        "4. 모형 담배 원격 인증 차단",
+        "4. 담배 원격 인증 차단",
         "all_exceptions",
         False,
-        "모형 담배 하나 줘",
-        OrderConditions(intent="order", items=[ItemCondition(name="모형 담배", quantity=1)]),
+        "담배 하나 줘",
+        OrderConditions(intent="order", items=[ItemCondition(name="담배", quantity=1)]),
         [TaskSpec(intent="order")],
         lambda tr, _w: (not tr.allowed and len(tr.executed_actions) == 0, tr.message),
     )

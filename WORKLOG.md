@@ -1930,3 +1930,116 @@
   - `source /home/ms-04/store_ws/install/setup.bash && pytest /home/ms-04/store_ws/src/store_vision/tests/test_vision_core.py -q`: **87 passed in 0.67s**.
   - `cd /home/ms-04/store_ws/src/store_robot_control && pytest tests/test_grasp_planner.py -q`: **36 passed in 0.27s**.
 - **남은 TODO**: 없음.
+
+
+## [2026-12-01 12:25] `realsense_node` D435i 기본 스트림 해상도 `1280×720` 상향
+
+- **목적 / 배경**: 높은 `scan_pose_cartesian`(`Z ≈ 489.2 mm`)에서 D435i `640×480` 해상도로 인해 유통기한 라벨·오염 선 판독률이 떨어지는 문제를 개선하기 위해 기본 해상도를 `1280×720 @ 30fps`로 상향하고 ROS 2 파라미터로 조정 가능하게 변경함.
+- **담당 역할**: Antigravity 직접 수정·빌드·단위 테스트 검증.
+- **변경 파일 및 핵심 내용**:
+  - [realsense_node.py](file:///home/ms-04/store_ws/src/store_vision/store_vision/nodes/realsense_node.py): `color_width`/`depth_width` (`1280`), `color_height`/`depth_height` (`720`), `stream_fps` (`30`) 파라미터 선언 및 `_init_realsense()`에 반영.
+- **테스트 / 리뷰 결과**:
+  - `colcon build --packages-select store_vision --symlink-install` 성공.
+  - `pytest src/store_vision/tests/test_vision_core.py -q`: **87 passed in 0.64s**.
+  - 현재 PC에 D435i USB 장치가 연결되어 있지 않아 실기 스트림 확인은 연결 후 진행 필요.
+- **남은 TODO**: D435i 연결 후 `1280×720` 실기 프레임 및 Stage 2(오염·유통기한) 판독 확인.
+
+
+## [2026-12-01 12:42] `VlmInspector` 프롬프트에 검정 스티커(`black/dark sticker or tape patch`) 오염 판정 추가
+
+- **목적 / 배경**: 현장 오염 표기를 유성 매직에서 검정 스티커로 변경함에 따라, 1차 `ContaminationDetector` 통과 후 2차 GPT-4o VLM 판정에서도 검정 스티커를 `is_contaminated: true`로 일관되게 판정하도록 프롬프트를 보완함.
+- **담당 역할**: Antigravity 직접 수정·빌드·테스트·푸시.
+- **변경 파일 및 핵심 내용**:
+  - [vision_vlm.py](file:///home/ms-04/store_ws/src/store_vision/store_vision/core/vision_vlm.py): `_SYSTEM_PROMPT`의 `is_contaminated` 판정 조건에 `attached black/dark sticker or tape patch` 추가.
+- **테스트 / 리뷰 결과**:
+  - `colcon build --packages-select store_vision --symlink-install` 성공.
+  - `pytest src/store_vision/tests/test_vision_core.py -q`: **87 passed in 0.63s**.
+- **남은 TODO**: 실물 검정 스티커 부착 상품으로 D435i 실기 검수 확인.
+
+
+
+## [2026-12-01 15:40] `origin/LLM` (`12180aa`) 로컬 `main` 병합 및 `"담배"` 명칭 통일
+
+- **목적 / 배경**: `origin/LLM`의 신규 TTS(`voice_tts.py`), `"담배"`/`"갑"` 단위 파싱, 주문 취소 처리 변경사항을 로컬 `main`에 병합하고, `products_catalog.yaml`의 실측 물리값(`57.0 mm`, `3.0 N`, `60×90×2.2 mm`)을 보존하면서 `store_web_ui`까지 `"담배"` 명칭으로 일관되게 통일함.
+- **담당 역할**: Antigravity 단독 병합·충돌 해결·UI 통일·빌드/테스트 검증.
+- **변경 파일 및 핵심 내용**:
+  - `origin/LLM` (`12180aa`) 병합: `voice_tts.py`, `test_voice_tts.py`, `orchestrator.py`(`enable_tts`), `benchmark_storeplan.py`, `llm_parser.py`, `pipeline_engine.py`, `sim_world.py`, `voice_stt.py`, `TEST_SCENARIOS.txt` 및 LLM 테스트 3종 반영.
+  - [products_catalog.yaml](file:///home/ms-04/store_ws/config/products_catalog.yaml): `ciga`/`cigarette_mock`의 `display_name`/`name`을 `"담배"`로 변경하고 로컬 `main`의 실측 파지(`57.0 mm`, `3.0 N`)·치수(`60×90×2.2 mm`) 유지.
+  - [app.js](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/static/app.js), [index.html](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/static/index.html), [server.py](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/server.py), [test_web_ui.py](file:///home/ms-04/store_ws/src/store_web_ui/tests/test_web_ui.py): 잔존 `"모형 담배"` 참조를 `"담배"`로 통일.
+- **테스트 / 리뷰 결과**:
+  - `colcon build --symlink-install --packages-select store_interfaces store_llm_agent store_robot_control store_vision store_web_ui store_bringup`: 6개 패키지 빌드 성공 (`3.86s`).
+  - `pytest -q src/store_llm_agent/tests src/store_vision/tests src/store_robot_control/tests src/store_web_ui/tests`: **542 passed in 45.13s**.
+  - `node --check src/store_web_ui/store_web_ui/static/app.js` 및 `git diff --check` 통과.
+- **남은 TODO**: `orchestrator` TTS(`edge-tts` / `gTTS`) 사용 시 해당 Python 패키지 설치 필요 (`enable_tts:=false`로 비활성화 가능).
+
+
+## [2026-12-01 16:01] `benchmark_storeplan.py` 대화형 모드(`--interactive`) 비동기 TTS 전환
+
+- **목적 / 배경**: `--interactive` 모드에서 응답마다 동기 `tts.speak()`가 재생 완료까지 입력 프롬프트를 블로킹하던 문제를 해결해 TTS 재생과 동시에 다음 입력을 받을 수 있도록 개선함.
+- **담당 역할**: Antigravity 직접 수정 및 문법 검증.
+- **변경 파일 및 핵심 내용**:
+  - [benchmark_storeplan.py](file:///home/ms-04/store_ws/scripts/benchmark_storeplan.py): `_run_interactive()`의 `_run_single_command()` 호출에 `async_tts=True` 전달.
+- **테스트 / 리뷰 결과**:
+  - `python3 -m py_compile scripts/benchmark_storeplan.py` 및 `git diff --check` 통과.
+- **남은 TODO**: 없음.
+
+
+## [2026-12-01 16:37] `voice_node` / `WakeWordDetector` 녹음 후 호출어 연속 재감지 버그 수정
+
+- **목적 / 배경**: `voice_node`에서 호출어(`hello_rokey`) 감지 후 `pause()` → STT 녹음 → `resume()` 시 `openWakeWord` 모델 내부 롤링 버퍼가 초기화되지 않아 즉시 호출어가 재감지되는 현상을 수정함.
+- **담당 역할**: Antigravity 직접 수정 및 단위 테스트 검증.
+- **변경 파일 및 핵심 내용**:
+  - [voice_stt.py](file:///home/ms-04/store_ws/src/store_llm_agent/store_llm_agent/core/voice_stt.py): `WakeWordDetector.resume()`에서 스트림 재개 전 `self._model.reset()` 호출로 내부 예측 버퍼 초기화.
+  - [voice_node.py](file:///home/ms-04/store_ws/src/store_llm_agent/store_llm_agent/nodes/voice_node.py): `_wakeword_loop()`에서 캡처 완료 후 1.0초 쿨다운(`time.sleep(1.0)`) 추가.
+  - [test_voice_stt.py](file:///home/ms-04/store_ws/src/store_llm_agent/tests/test_voice_stt.py): `test_wakeword_detector_resume_resets_model_buffer` 회귀 테스트 추가.
+- **테스트 / 리뷰 결과**:
+  - `pytest -q src/store_llm_agent/tests/test_voice_stt.py`: **4 passed** (`git diff --check` 통과).
+- **남은 TODO**: 없음.
+
+
+## [2026-12-01 17:05] `perception_node` 다중 프레임(최소 1초) 오염 우선 판정 및 OCR 병렬 처리
+
+- **목적 / 배경**: 단일 프레임 로컬 오염 점수가 `0.004` 미만인 순간에 OCR이 날짜를 먼저 읽어 오염 검사를 건너뛰는 문제를 해결하고, 최소 1초(`contam_window_sec=1.0`) 구간의 여러 프레임(`contam_min_hits=2`)을 확인하면서 OCR은 병렬로 진행하되 오염이 탐지되면 OCR 결과와 무관하게 무조건 오염(`MarkerContaminated`)으로 우선 처리하도록 개선함.
+- **담당 역할**: Antigravity 직접 설계·구현 및 단위 테스트 검증.
+- **변경 파일 및 핵심 내용**:
+  - [perception_node.py](file:///home/ms-04/store_ws/src/store_vision/store_vision/nodes/perception_node.py):
+    - `on_color()`에서 `(time.monotonic(), color)`를 `self._color_frames`에 버퍼링하고 `_collect_contam_frames()`로 최소 1초 구간의 다중 프레임을 균등 샘플링.
+    - `_inspect_products()`에서 `ThreadPoolExecutor`로 OCR을 병렬 실행하는 동시에 다중 프레임 오염 검사를 수행하고, `suspect_hits >= min_hits` 시 OCR 결과를 폐기하고 오염/VLM 판정을 최우선 적용(`confirmed_contam_indices`는 무조건 `MarkerContaminated` 확정).
+  - [test_vision_core.py](file:///home/ms-04/store_ws/src/store_vision/tests/test_vision_core.py): `test_perception_node_multiframe_parallel_contam_priority` 추가 (다중 프레임 오염 시 OCR 정상 날짜 무시 + 1프레임 일시 오탐 필터링 검증).
+- **테스트 / 리뷰 결과**:
+  - `pytest -q src/store_vision/tests/test_vision_core.py`: **88 passed in 0.76s**.
+  - `git diff --check` 통과.
+- **남은 TODO**: 없음.
+
+
+## [2026-12-01 17:14] `yong` 브랜치 로봇 제어·비전·LLM·캘리브레이션 병합 (`--no-commit`)
+
+- **목적 / 배경**: `yong` 브랜치(`dfb1df8`)의 로봇 제어(`executor_node`, `dsr_interface`, `safety_guard`, `mock_robot`), 설정(`workspace_zones.yaml`, `products_catalog.yaml`), 런치(`store_bot.launch.py`), 비전(`coordinate_math`, `perception_node`), LLM(`action_domain`, `symbolic_planner`, `task_formalizer`, `pipeline_engine`, `orchestrator`) 변경사항을 현재 로컬 워크스페이스에 취합함.
+- **담당 역할**: Antigravity 직접 병합·충돌 해결 및 전체 패키지 단위 테스트 검증 (`codex exec review --uncommitted`는 bubblewrap user namespace 제한으로 미실행).
+- **변경 파일 및 핵심 내용**:
+  - `git merge --no-commit --no-ff yong` 수행 및 `git diff --check` 통과.
+  - [orchestrator.py](file:///home/ms-04/store_ws/src/store_llm_agent/store_llm_agent/nodes/orchestrator.py): 로컬의 `enable_tts`와 `yong`의 `inbound_flip_zone_trial`, `employee_timeout_sec` 파라미터를 모두 유지하도록 수동 병합.
+  - [perception_node.py](file:///home/ms-04/store_ws/src/store_vision/store_vision/nodes/perception_node.py): 로컬의 `_color_frames` 다중 프레임 오염 탐지 버퍼와 `yong`의 `_color_seq` / `_frame_ready` 동기화, `_handle_closeup_scan`, 360° 방향성 파지를 모두 유지하도록 수동 병합.
+  - [pipeline_engine.py](file:///home/ms-04/store_ws/src/store_llm_agent/store_llm_agent/core/pipeline_engine.py), [products_catalog.yaml](file:///home/ms-04/store_ws/config/products_catalog.yaml): 로컬의 수량 `0` 주문 철회 및 `담배` 명칭과 `yong`의 `staged_drink` / `closeup_inspect` / `pepero_almond` 파라미터가 함께 보존됨을 확인.
+- **테스트 / 리뷰 결과**:
+  - `store_llm_agent` + `store_web_ui` (`pytest src/store_llm_agent/tests src/store_web_ui/tests -q`): **99 passed** (0 failed).
+  - `store_vision` (`pytest src/store_vision/tests -q`): **103 passed, 10 failed** (`yong`에서 추가한 `get_logger().info()`, `debug_canvas=debug_img` 인자, `display_align_scan` 분기와 기존 `SimpleNamespace`/mock 단언 불일치).
+  - `store_robot_control` (`pytest src/store_robot_control/tests -q`): **369 passed, 17 failed** (`yong`의 `products_catalog.yaml` `pick_transit_z_mm: 310.0` 등 파라미터 변경 및 `_solve_side_orientation` 변경이 기존 `test_grasp_planner.py`, `test_executor_dry_run.py` 단언에 미반영).
+  - `codex exec review --uncommitted`: Codex 샌드박스(`bubblewrap` user namespace) 오류로 미완료.
+- **남은 TODO**:
+  - `store_vision` 10건 및 `store_robot_control` 17건 테스트 불일치 정리 여부 결정 및 수정.
+  - `colcon build` 및 머지 커밋 생성.
+
+
+## [2026-12-01 17:26] `yong` 병합 테스트 정합성 수정, `colcon build` 및 머지 커밋 완료
+
+- **목적 / 배경**: `yong` 병합 직후 발생한 `store_vision`(10건) 및 `store_robot_control`(17건) 테스트 불일치를 로봇 제어·비전 최신 동작에 맞춰 정리하고 전체 테스트 및 ROS2 빌드를 검증함.
+- **담당 역할**: Antigravity 직접 수정, 테스트 검증, `colcon build`, 머지 커밋 수행.
+- **변경 파일 및 핵심 내용**:
+  - [perception_node.py](file:///home/ms-04/store_ws/src/store_vision/store_vision/nodes/perception_node.py): `_inspect_products()` 내 `logger.info` 호출에 `hasattr(logger, 'info')` 가드 추가.
+  - [test_vision_core.py](file:///home/ms-04/store_ws/src/store_vision/tests/test_vision_core.py): `test_perception_node_scan_split_stages` mock에 `_refine_pose_from_depth_silhouette` 바인딩 추가 및 `debug_canvas=None` kwarg 단언 반영.
+  - [test_grasp_planner.py](file:///home/ms-04/store_ws/src/store_robot_control/tests/test_grasp_planner.py), [test_executor_dry_run.py](file:///home/ms-04/store_ws/src/store_robot_control/tests/test_executor_dry_run.py): `postick` `pick_transit_z_mm: 310.0`·오프셋(`55/-85`, `65/-100`), `pepero_almond` 입고 보정(`[249.35, -465.09, -134.22]`), `j6_limits=(-170.0, 170.0)` 기준 단언 업데이트.
+- **테스트 / 리뷰 결과**:
+  - 전체 4개 패키지 `pytest`: **598 passed in 48.66s** (0 failed).
+  - `colcon build --symlink-install`: **7 packages finished [4.02s]**.
+- **남은 TODO**: 없음.

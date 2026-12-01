@@ -327,11 +327,11 @@ def test_postick_front_pick_place_offsets(node, tmp_path, monkeypatch):
     monkeypatch.setattr(node._guard, "safe_transit_z_mm", 220.0)
     goal = GoalHandle("pick_place", category="postick_front")
     assert run_goal(node, goal).success
-    above_target = [415.0, -80.0, 260.0, -45.0]
-    above_destination = [485.0, -300.0, 260.0, -45.0]
+    above_target = [405.0, -65.0, 310.0, -45.0]
+    above_destination = [485.0, -300.0, 310.0, -45.0]
     assert poses == [
         above_target,
-        [415.0, -80.0, 15.0, -45.0],
+        [405.0, -65.0, 15.0, -45.0],
         above_target,
         above_destination,
         [485.0, -300.0, 135.0, -45.0],
@@ -356,9 +356,9 @@ def test_postick_front_pick_place_offsets(node, tmp_path, monkeypatch):
         assert result.error_code == "OUT_OF_REACH"
         assert result.stopped_for_safety
 
-        # 투하 높이(180 + 95 = 275)가 상품 이동 높이(260)를 초과하면 파지 전에 거부합니다.
+        # 투하 높이(220 + 95 = 315)가 상품 이동 높이(310)를 초과하면 파지 전에 거부합니다.
         result = run_goal(mock, GoalHandle(
-            "pick_place", destination=[420.0, -200.0, 180.0, 0.0], category="postick_front",
+            "pick_place", destination=[420.0, -200.0, 220.0, 0.0], category="postick_front",
         ))
         assert not result.success
         assert result.error_code == "OUT_OF_REACH"
@@ -389,14 +389,14 @@ def test_postick_front_rejects_dest_j6_and_preserves_transit_z_before_grasp(node
         destination=[420.0, -200.0, 115.0, 0.0], category="postick_front",
     ))
     assert ok_mid.success
-    assert poses[3][2] == 260.0
+    assert poses[3][2] == 310.0
     assert poses[4][2] == 210.0
 
-    # [P2] 투하 높이(180 + 95 = 275)가 상품 이동 높이(260)를 초과하면 파지 전에 거부합니다.
+    # [P2] 투하 높이(220 + 95 = 315)가 상품 이동 높이(310)를 초과하면 파지 전에 거부합니다.
     gripped.clear()
     too_high = run_goal(node, GoalHandle(
         "pick_place", target=[350.0, 20.0, 40.0, 0.0],
-        destination=[420.0, -200.0, 180.0, 0.0], category="postick_front",
+        destination=[420.0, -200.0, 220.0, 0.0], category="postick_front",
     ))
     assert not too_high.success
     assert too_high.error_code == "OUT_OF_REACH"
@@ -447,7 +447,7 @@ def test_postick_symmetric_180_yaw_fallback_avoids_j6_limit(node, monkeypatch):
     ))
     assert result.success
     assert all(pose[3] == pytest.approx(-45.0) for pose in poses)
-    assert 260.0 in checked_z and 135.0 in checked_z
+    assert 310.0 in checked_z and 135.0 in checked_z
     assert 40.0 not in checked_z
 
 
@@ -470,7 +470,7 @@ def test_outer_high_transit_drop_uses_25deg_outward_tilt(node, zoned_workspace, 
     assert len(poses_6d) == 6
     assert all(pose[4] == pytest.approx(180.0) for pose in poses_6d[:3])
     tilted = poses_6d[3:]
-    assert [pose[2] for pose in tilted] == [260.0, 210.0, 260.0]
+    assert [pose[2] for pose in tilted] == [310.0, 210.0, 310.0]
     assert all(pose[4] == pytest.approx(155.0) for pose in tilted)
     assert all(pose[0] == pytest.approx(524.4) and pose[1] == pytest.approx(-429.4) for pose in tilted)
 
@@ -1017,7 +1017,7 @@ def test_back_tilt_vertical_flip_execution(node, monkeypatch, grip_detected, edg
         ([300, expected_y, 190, 90, -150, 90], [0, 0, 90, 0, 90, 0]),
         ([300, expected_y, 25, 90, -150, 90], app),
         ([300, 0, 170, 0, 180, 0], app),
-        ([300, 145, 140, 90, -135, 90], mid),
+        ([300, 145, 130, 90, -125, 90], mid),
         ([300, 0, 260, 0, 180, 0], mid),
     ]
     assert node._vertical_flip_params == original_params
@@ -1072,7 +1072,7 @@ def test_postick_front_vertical_flip_execution(node, monkeypatch):
     ]
     assert [pose[3:] for pose in ik_poses] == [
         [-45.0, -130.0, -90.0], [-45.0, -130.0, -90.0],
-        [0.0, 180.0, 0.0], [90.0, -120.0, 90.0], [0.0, 180.0, 0.0],
+        [0.0, 180.0, 0.0], [90.0, -130.0, 90.0], [0.0, 180.0, 0.0],
     ]
     assert gripper_commands == [("open", 70.0, 18.0), ("grasp", 0.0, 18.0), ("open", 70.0, 18.0)]
 
@@ -1228,7 +1228,7 @@ def test_back_tilt_vertical_flip_rotates_tilt_axis_with_rz(node, monkeypatch):
     assert ik_poses[0][3:] == pytest.approx([65.0, -150.0, 90.0])
     assert ik_poses[1][3:] == pytest.approx([65.0, -150.0, 90.0])
     assert ik_poses[2][3:] == pytest.approx([0.0, 180.0, 25.0])
-    assert ik_poses[3][3:] == pytest.approx([65.0, -135.0, 90.0])
+    assert ik_poses[3][3:] == pytest.approx([65.0, -125.0, 90.0])
     assert ik_poses[4][3:] == pytest.approx([0.0, 180.0, 25.0])
 
 @pytest.mark.parametrize("category, stage, expected_fkin_checks", [
@@ -1491,7 +1491,7 @@ def test_pick_place_after_scan_inbound_pose_unwinds_j6(node, target_rz, monkeypa
     ))
     assert pick_res.success, pick_res.error_code
     assert abs(node._robot.get_current_joints()[5]) <= 150.0
-    assert poses[0] == pytest.approx([263.85, -468.09, -146.22, -target_rz])
+    assert poses[0] == pytest.approx([258.85, -459.09, -104.22, -target_rz])
     assert grips == [(84.0, 10.0)]
 
 
@@ -1551,7 +1551,7 @@ def test_standing_drink_pick_inbound_to_flip_zone(node, monkeypatch, source_z, e
 
     assert result.success, result.error_code
     poses = dict(steps)
-    assert poses["descend"][:3] == pytest.approx([232.13, -505.55, expected_pick_z])
+    assert poses["descend"][:3] == pytest.approx([237.13, -491.55, expected_pick_z])
     assert poses["lift"][2] == pytest.approx(240.0)
     assert poses["transit"][2] == pytest.approx(240.0)
     assert [stage for stage, _ in steps[6:15]] == [
@@ -1598,10 +1598,10 @@ def test_standing_drink_pick_inbound_to_flip_zone(node, monkeypatch, source_z, e
 
 
 @pytest.mark.parametrize(("side_j6", "alternate_j6", "expected_code"), [
-    (149.0, None, "OK"),
-    (151.0, None, "J6_LIMIT_VIOLATION"),
+    (169.0, None, "OK"),
+    (171.0, None, "J6_LIMIT_VIOLATION"),
     (None, None, "OUT_OF_REACH"),
-    (151.0, -31.0, "OK"),
+    (171.0, -31.0, "OK"),
     (None, -31.0, "OK"),
 ])
 def test_standing_drink_orients_side_with_checked_joint_move(
@@ -1670,7 +1670,7 @@ def test_standing_drink_orients_side_with_checked_joint_move(
 
     constraints = dict(
         max_joint_deltas=(160.0, 120.0, 120.0, 180.0, 140.0, 300.0),
-        max_j3_abs=134.0, max_j5_abs=130.0, j6_limits=(-150.0, 150.0), max_j2_abs=92.0,
+        max_j3_abs=134.0, max_j5_abs=130.0, j6_limits=(-170.0, 170.0), max_j2_abs=92.0,
     )
     side_calls = [args for args in events.solve.call_args_list if "max_j5_abs" in args.kwargs]
     assert side_calls[0] == call(side, predicted_descend, **constraints)
@@ -1702,7 +1702,7 @@ def test_standing_drink_orients_side_with_checked_joint_move(
 
 @pytest.mark.parametrize("category", ["drink", "drink_lying", "drink_standing"])
 @pytest.mark.parametrize("x, y", [(655.0, 9.8), (645.0, -126.8)])
-@pytest.mark.parametrize("source_z, pick_z", [(-57.02, -103.0), (-45.0, -93.0)])
+@pytest.mark.parametrize("source_z, pick_z", [(-57.02, -80.02), (-45.0, -68.0)])
 def test_lying_drink_from_inbound_box_to_tier_2(node, monkeypatch, category, x, y, source_z, pick_z):
     from store_robot_control.nodes.mock_robot import find_config_dir
 
@@ -1873,7 +1873,7 @@ def test_package_j6_fallback_pairs_yaw(node, monkeypatch, category, target_rz, d
 
     def approach_joints(pose, current, reference):
         attempts.append(pose[5])
-        return [*reference[:5], 0.0 if pose[5] == alt_pick else 160.0]
+        return [*reference[:5], 0.0 if pose[5] == alt_pick else 175.0]
 
     def record_step(handle, stage, index, total, command, *args):
         moves[stage] = args
@@ -1933,7 +1933,7 @@ def test_inbound_drink_transit_uses_joint_move(node, monkeypatch):
     solve = call.solve(
         destination, start,
         max_joint_deltas=(160.0, 120.0, 120.0, 160.0, 140.0, 300.0),
-        max_j3_abs=134.0, j6_limits=(-150.0, 150.0), max_j2_abs=92.0,
+        max_j3_abs=134.0, j6_limits=(-170.0, 170.0), max_j2_abs=92.0,
         preserve_wrist_direction=True,
     )
     assert events.mock_calls == [

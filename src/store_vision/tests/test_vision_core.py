@@ -312,6 +312,7 @@ def test_perception_node_scan_split_stages():
         get_logger=lambda: SimpleNamespace(warning=lambda _: None),
     )
     node._base_to_gripper = lambda zone: PerceptionNode._base_to_gripper(node, zone)
+    node._refine_pose_from_depth_silhouette = PerceptionNode._refine_pose_from_depth_silhouette
     node._inspect_products = lambda products, color, front_indices: PerceptionNode._inspect_products(
         node, products, color, front_indices
     )
@@ -909,3 +910,71 @@ def test_perception_node_hybrid_order():
     assert products[1].status == 'Normal' and products[1].expiration_raw == '2099.12.31'
     assert products[2].status == 'Expired' and products[2].expiration_raw == '2025.01.01'
     assert len(debug_msgs) == 1
+
+
+def test_perception_node_multiframe_parallel_contam_priority():
+    from collections import deque
+    from threading import Lock
+
+    from store_interfaces.msg import DetectedProduct
+    from store_vision.core.vision_vlm import VlmInspectionResult
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    frame_calls = {'p0': 0, 'p1': 0}
+
+    class _FakeContam:
+        def inspect(self, roi, cls_name):
+            _ = roi
+            if cls_name == 'pepero_almond_front':
+                frame_calls['p0'] += 1
+                # 3프레임 중 2프레임 이상 오염 확정 -> OCR이 정상 날짜를 읽어도 무조건 오염 우선
+                if frame_calls['p0'] >= 2:
+                    return SimpleNamespace(is_contaminated=True, score=0.02)
+                return SimpleNamespace(is_contaminated=False, score=0.0)
+            frame_calls['p1'] += 1
+            # 1프레임만 일시적 오탐(score=0.005) -> 다중 프레임 기준 미달이므로 OCR 정상 날짜 유지
+            if frame_calls['p1'] == 1:
+                return SimpleNamespace(is_contaminated=False, score=0.005)
+            return SimpleNamespace(is_contaminated=False, score=0.0)
+
+    class _FakeOcr:
+        def read_roi(self, roi):
+            _ = roi
+            return {'dates': ['2099.12.31'], 'label_boxes': [[10, 10, 80, 40]]}
+
+    class _FakeVlm:
+        api_key = 'dummy'
+        _client = None
+
+        def inspect_batch_parallel(self, tasks, max_workers=4):
+            _ = max_workers
+            return {
+                idx: VlmInspectionResult('2099.12.31', False, '', 'Normal', '')
+                for idx, _crop, _name in tasks
+            }
+
+    color = np.full((300, 320, 3), 120, dtype=np.uint8)
+    frames = deque([(10.0, color), (10.5, color), (11.1, color)])
+    node = SimpleNamespace(
+        _vlm_roi_pad_ratio=0.05,
+        _vlm_max_workers=4,
+        _contam_window_sec=1.0,
+        _contam_min_hits=2,
+        _lock=Lock(),
+        _color_frames=frames,
+        _collect_contam_frames=lambda fallback, window_sec=1.0, max_samples=5: [img for _, img in frames],
+        contam_detector=_FakeContam(),
+        ocr_reader=_FakeOcr(),
+        vlm_inspector=_FakeVlm(),
+        vlm_debug_pub=SimpleNamespace(publish=lambda _m: None),
+        get_logger=lambda: SimpleNamespace(warning=lambda _m: None),
+    )
+
+    p0 = DetectedProduct(yolo_class='pepero_almond_front', product_name='pepero_almond', bbox_px=[10, 10, 90, 90])
+    p1 = DetectedProduct(yolo_class='postick_front', product_name='postick', bbox_px=[100, 10, 180, 90])
+    products = [p0, p1]
+
+    PerceptionNode._inspect_products(node, products, color, [0, 1])
+
+    assert products[0].status == 'MarkerContaminated'
+    assert products[1].status == 'Normal' and products[1].expiration_raw == '2099.12.31'

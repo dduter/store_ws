@@ -51,3 +51,26 @@ def test_wakeword_detector_requires_open() -> None:
     detector = WakeWordDetector(model_path="/nonexistent/model.tflite")
     with pytest.raises(RuntimeError):
         detector.is_wakeup()
+
+
+def test_wakeword_detector_resume_resets_model_buffer(monkeypatch) -> None:
+    import sys
+
+    detector = WakeWordDetector(model_path="/nonexistent/model.tflite")
+    reset_calls = 0
+
+    class _FakeModel:
+        def reset(self) -> None:
+            nonlocal reset_calls
+            reset_calls += 1
+
+    class _FakeStream:
+        def start(self) -> None:
+            pass
+
+    detector._model = _FakeModel()
+    monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(InputStream=lambda **_kw: _FakeStream()))
+    monkeypatch.setattr("store_llm_agent.core.voice_stt.resolve_input_device", lambda: None)
+
+    detector.resume()
+    assert reset_calls == 1
