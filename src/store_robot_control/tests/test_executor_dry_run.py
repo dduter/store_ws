@@ -1729,7 +1729,7 @@ def test_lying_drink_from_inbound_box_to_tier_2(node, monkeypatch, category, x, 
     assert result.success, result.error_code
     assert poses["descend"][2] == pytest.approx(pick_z)
     assert poses["transit"] == pytest.approx([x, y, 180.0, 0.0, 180.0, 90.0])
-    assert poses["place"] == pytest.approx([x, y, 127.0, 0.0, 180.0, 90.0])
+    assert poses["place"] == pytest.approx([x, y, 140.0, 0.0, 180.0, 90.0])
     assert poses["retreat"] == poses["transit"]
     assert poses["release"] == poses["place"]
     assert not any(stage.startswith("push_") for stage in poses)
@@ -1793,11 +1793,11 @@ def test_align_drink_from_scan_pose(node, monkeypatch, observation, push_y, repi
             "repick_pre", "repick_open", "repick_down", "repick_grip", "repick_lift",
             "replace_pre", "replace_down", "replace_release", "replace_retreat",
         ]
-        assert steps["repick_down"][0] == pytest.approx([x, y, 127.0, 0.0, 180.0, rz])
+        assert steps["repick_down"][0] == pytest.approx([x, y, 140.0, 0.0, 180.0, rz])
         assert steps["repick_pre"][0] == pytest.approx([x, y, 180.0, 0.0, 180.0, rz])
-        assert steps["repick_lift"][0] == pytest.approx([x, y, 147.0, 0.0, 180.0, rz])
-        assert steps["replace_down"][0] == pytest.approx([655.0, 9.8, 127.0, 0.0, 180.0, 90.0])
-        assert steps["replace_pre"][0] == pytest.approx([655.0, 9.8, 147.0, 0.0, 180.0, 90.0])
+        assert steps["repick_lift"][0] == pytest.approx([x, y, 160.0, 0.0, 180.0, rz])
+        assert steps["replace_down"][0] == pytest.approx([655.0, 9.8, 140.0, 0.0, 180.0, 90.0])
+        assert steps["replace_pre"][0] == pytest.approx([655.0, 9.8, 160.0, 0.0, 180.0, 90.0])
         assert steps["replace_retreat"][0] == pytest.approx([655.0, 9.8, 180.0, 0.0, 180.0, 90.0])
         assert steps["repick_open"][2] == steps["replace_release"][2] == (95.0, 28.0)
         assert steps["repick_grip"][2] == (47.0, 28.0)

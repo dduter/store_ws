@@ -800,23 +800,29 @@ class PerceptionNode(Node):
 
         fg = None
         elev_map = None
-        if bottle_fx is None and color is not None and color.shape[:2] == depth.shape[:2] and np.count_nonzero(border) >= 30:
+        roi_depth_raw = depth[py1:py2, px1:px2].astype(np.float32)
+        valid_d_raw = np.isfinite(roi_depth_raw) & (roi_depth_raw > 0)
+        border_bg = border
+        if np.isfinite(depth_mm) and depth_mm > 0:
+            # 3단 등 높은 선반 끝에서 바깥쪽 바닥/노트북/조끼(깊이 급락)가 배경 추정을 오염시키지 않도록 제외한다.
+            near_border = border & valid_d_raw & (np.abs(roi_depth_raw - depth_mm) <= 70.0)
+            if np.count_nonzero(near_border) >= 30:
+                border_bg = near_border
+        if bottle_fx is None and color is not None and color.shape[:2] == depth.shape[:2] and np.count_nonzero(border_bg) >= 30:
             roi_bgr = color[py1:py2, px1:px2]
             roi_lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-            bg_med = np.median(roi_lab[border], axis=0)
+            bg_med = np.median(roi_lab[border_bg], axis=0)
             d_ab = np.hypot(roi_lab[:, :, 1] - bg_med[1], roi_lab[:, :, 2] - bg_med[2])
             d_l = np.abs(roi_lab[:, :, 0] - bg_med[0])
-            bg_ab_p95 = float(np.percentile(d_ab[border], 95))
-            bg_l_p95 = float(np.percentile(d_l[border], 95))
+            bg_ab_p95 = float(np.percentile(d_ab[border_bg], 95))
+            bg_l_p95 = float(np.percentile(d_l[border_bg], 95))
             cand = ((d_ab > max(12.0, bg_ab_p95 + 8.0)) | (d_l > max(35.0, bg_l_p95 + 15.0))).astype(np.uint8) * 255
             inner = np.zeros_like(cand)
             inner[iy1:iy2, ix1:ix2] = 255
             cand = cv2.bitwise_and(cand, inner)
             # 적층·혼재 시 아래층 상품이나 상자 바닥이 LAB 마스크에 섞이지 않도록 중심 깊이(±45mm)로 게이팅한다.
-            roi_depth = depth[py1:py2, px1:px2].astype(np.float32)
-            valid_d = np.isfinite(roi_depth) & (roi_depth > 0)
-            if np.isfinite(depth_mm) and depth_mm > 0 and np.count_nonzero(valid_d) >= 20:
-                depth_consistent = (~valid_d) | (np.abs(roi_depth - depth_mm) <= 45.0)
+            if np.isfinite(depth_mm) and depth_mm > 0 and np.count_nonzero(valid_d_raw) >= 20:
+                depth_consistent = (~valid_d_raw) | (np.abs(roi_depth_raw - depth_mm) <= 45.0)
                 gated = cv2.bitwise_and(cand, depth_consistent.astype(np.uint8) * 255)
                 if np.count_nonzero(gated) >= int(0.18 * max(1, bw * bh)):
                     cand = gated
@@ -827,9 +833,9 @@ class PerceptionNode(Node):
                 fg = cand
 
         if fg is None:
-            roi = depth[py1:py2, px1:px2].astype(np.float32)
-            valid = np.isfinite(roi) & (roi > 0)
-            border_valid = valid & border
+            roi = roi_depth_raw
+            valid = valid_d_raw
+            border_valid = valid & border_bg
             if np.count_nonzero(border_valid) >= 20:
                 # 카메라 기울기에 의한 Y축 방향 배경 깊이 구배를 선형 피팅해 제거한다.
                 by_idx, bx_idx = np.nonzero(border_valid)

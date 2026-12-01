@@ -86,7 +86,7 @@ categories:
   product_back:
     display_name: "뒷면 미상 안전 폴백"
     reorient_mode: "back_tilt_vertical_flip"
-    vertical_edge_offset_mm: 70.0
+    vertical_edge_offset_mm: 74.0
     open_width_mm: 108.0
     grasp_width_mm: 40.0
     grasp_force_n: 3.0
@@ -113,7 +113,7 @@ products:
     sweetness_rank: 3
     requires_remote_auth: false
     reorient_mode: "back_tilt_vertical_flip"
-    vertical_edge_offset_mm: 70.0
+    vertical_edge_offset_mm: 74.0
     open_width_mm: 108.0
     grasp_width_mm: 84.0
     grasp_force_n: 3.0

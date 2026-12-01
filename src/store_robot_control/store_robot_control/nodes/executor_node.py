@@ -1271,7 +1271,8 @@ class ExecutorNode(Node):
         if lay_down or (standing_drink_pick and effective_place_offset == 0.0):
             effective_place_offset = 160.0
         elif lying_inbound_drink and dest_base_z >= 50.0:
-            effective_place_offset = 7.0
+            # 16점 캘리브레이션 2단 선반 바닥(110mm) + 누운 토마토주스 반경(31.5mm) - RG2 단축(3.8mm) ≈ 137.7mm -> 140mm 투하
+            effective_place_offset = 20.0
         elif is_drink and not standing_drink_pick and effective_place_offset == 0.0:
             # Ø63 mm 병의 중심을 배치면보다 35 mm 높게 유지합니다.
             effective_place_offset = 35.0
@@ -1542,7 +1543,7 @@ class ExecutorNode(Node):
         slow = (min(self._velocity, 20.0), min(self._acceleration, 20.0))
         open_args = (108.0, 10.0) if pepero else (95.0, 28.0)
         grip_args = (84.0, 10.0) if pepero else (47.0, 28.0)
-        grasp_z = dest_z if pepero else (dest_z + 7.0)
+        grasp_z = dest_z if pepero else (dest_z + 20.0)
         outer_dest_tilt = (
             pepero and dest_x >= 450.0 and hypot(dest_x, dest_y) >= 660.0
             and dest_z >= 120.0 and transit_z >= 200.0

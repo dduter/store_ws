@@ -541,20 +541,29 @@ class KGManager:
         name_key = (product_name or "").strip().lower()
         if name_key in POSTURE_ROBOT_KEYS:
             return name_key
-        if track_id and track_id in self._posture_by_track:
-            return self._posture_by_track[track_id]
         uri = (
             self._catalog_by_yolo.get((yolo_class or "").strip().lower())
-            or self._catalog_by_name.get((product_name or "").strip().lower())
+            or self._catalog_by_name.get(name_key)
         )
-        if uri is None and track_id and track_id in self._last_known_product_by_track:
+        if uri is not None:
+            robot_key = self._catalog_robot_key.get(uri, default)
+            if (
+                robot_key in ("drink", "drink_standing", "drink_lying")
+                and track_id
+                and track_id in self._posture_by_track
+            ):
+                return self._posture_by_track[track_id]
+            return robot_key
+        if track_id and track_id in self._posture_by_track:
+            return self._posture_by_track[track_id]
+        if track_id and track_id in self._last_known_product_by_track:
             prev_yolo, prev_name = self._last_known_product_by_track[track_id]
             uri = (
                 self._catalog_by_yolo.get(prev_yolo.lower())
                 or self._catalog_by_name.get(prev_name.lower())
             )
-        if uri is not None:
-            return self._catalog_robot_key.get(uri, default)
+            if uri is not None:
+                return self._catalog_robot_key.get(uri, default)
         if (yolo_class or "").strip().lower() == BACKSIDE_FALLBACK_KEY or name_key == BACKSIDE_FALLBACK_KEY:
             return BACKSIDE_FALLBACK_KEY
         return default
@@ -1183,6 +1192,8 @@ class KGManager:
                 rec_zone = self._classify_observed_zone(self._observed_memory[key].get("pose_3d_base") or [])
                 if rec_zone in scope_zones:
                     self._observed_memory.pop(key, None)
+                    self._posture_by_track.pop(key, None)
+                    self._last_known_product_by_track.pop(key, None)
 
         g = self._clone_graph(self._static_asserted)
         layer1_items: list[tuple[URIRef, list[float]]] = []
@@ -1200,6 +1211,11 @@ class KGManager:
             )
             if product_name.strip().lower() in POSTURE_ROBOT_KEYS:
                 self._posture_by_track[track_id] = product_name.strip().lower()
+            elif cat_uri is not None and self._catalog_robot_key.get(cat_uri, "") not in (
+                "drink", "drink_standing", "drink_lying",
+            ):
+                # 동일 track_id(예: det_1)가 새 스캔에서 비음료(포스틱 등)로 재할당되면 이전 음료 자세 캐시를 제거한다.
+                self._posture_by_track.pop(track_id, None)
             if cat_uri is not None:
                 g.add((inst_uri, STORE.instanceOf, cat_uri))
                 self._last_known_product_by_track[track_id] = (yolo_class, product_name)
