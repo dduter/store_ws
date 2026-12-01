@@ -42,15 +42,16 @@ def generate_launch_description():
             "vision.launch.py", ("config_dir", "enable_webcam", "enable_realsense_mock", "vlm_enabled"),
             IfCondition(LaunchConfiguration("enable_vision")),
         ),
+        DeclareLaunchArgument("enable_orchestrator", default_value="true"),
         DeclareLaunchArgument("inbound_flip_zone_trial", default_value="false"),
         Node(
             package="store_llm_agent", executable="orchestrator", output="screen",
             parameters=[{
-                "inbound_flip_zone_trial": True,
+                "inbound_flip_zone_trial": LaunchConfiguration("inbound_flip_zone_trial"),
                 "action_timeout_sec": 180.0,
                 "employee_timeout_sec": 120.0,
             }],
-            condition=IfCondition(LaunchConfiguration("inbound_flip_zone_trial")),
+            condition=IfCondition(LaunchConfiguration("enable_orchestrator")),
         ),
         DeclareLaunchArgument("enable_web_ui", default_value="false"),
         DeclareLaunchArgument("web_ui_host", default_value="0.0.0.0"),

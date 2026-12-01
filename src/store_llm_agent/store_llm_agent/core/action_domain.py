@@ -39,9 +39,17 @@ class RobotActionStep:
 
 def is_valid_pose(pose: Any, min_len: int = 3) -> bool:
     """좌표 시퀀스가 유효한 유한 숫자로 구성되어 있는지 검사한다."""
-    if not isinstance(pose, (list, tuple)) or len(pose) < min_len:
+    if pose is None or isinstance(pose, (str, bytes, dict)):
         return False
-    return all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in pose[:min_len])
+    try:
+        values = list(pose)
+    except TypeError:
+        return False
+    if len(values) < min_len:
+        return False
+    return all(isinstance(v, (int, float)) or hasattr(v, "__float__") for v in values[:min_len]) and all(
+        math.isfinite(float(v)) for v in values[:min_len]
+    )
 
 
 def pad_pose4(pose: list[float] | tuple[float, ...]) -> tuple[float, float, float, float]:
@@ -70,6 +78,31 @@ class ProductState:
     disposal_reason: str = ""
     reorient_count: int = 0
     robot_product_key: str = ""
+
+
+    @property
+    def is_drink(self) -> bool:
+        return (
+            self.robot_product_key in ("drink", "drink_standing", "drink_lying")
+            or self.robot_category in ("bottle", "drink", "drink_standing", "drink_lying")
+            or self.yolo_class in ("drink_front", "drink_standing", "drink_lying")
+            or self.name in ("drink_standing", "drink_lying")
+        )
+
+    @property
+    def is_standing_inbound_drink(self) -> bool:
+        return (
+            self.is_drink and self.location == "inbound_box" and self.pose_valid
+            and (self.pose[2] >= -10.0 or self.yolo_class == "drink_standing")
+        )
+
+    @property
+    def execution_category(self) -> str:
+        if self.is_standing_inbound_drink:
+            return "drink_standing"
+        if self.is_drink and self.location in ("inbound_box", "flip_zone"):
+            return "drink_lying"
+        return self.robot_product_key or self.robot_category
 
 
 @dataclass(frozen=True)
@@ -253,6 +286,10 @@ class ActionDomain:
                 if xr[0] <= x <= xr[1] and yr[0] <= y <= yr[1]:
                     return zone_name
 
+        # 4) 폐기통 구역(X >= 450, Y <= -340)은 이미 폐기된 상품이므로 disposal로 분류해 재진열을 방지한다.
+        if x >= 450.0 and y <= -340.0:
+            return "disposal"
+
         return "unknown"
 
     def build_world_state(
@@ -363,13 +400,15 @@ class ActionDomain:
                     return False, "고정 Flip Zone 좌표가 설정되지 않았습니다."
                 if "flip_zone" in state.occupied_slots:
                     return False, "Flip Zone이 이미 점유되어 있습니다."
-                if not (prod.is_backside or prod.status == "NeedsReorientation"):
+                if not (prod.is_backside or prod.status == "NeedsReorientation" or prod.is_standing_inbound_drink):
                     return False, f"상품 '{prod.track_id}'은(는) 뒷면 상태가 아니므로 Flip Zone으로 이동할 수 없습니다."
                 if self.flip_zone_pose[2] > self.max_reorient_z_mm:
                     return False, f"Flip Zone 높이도 reorient 상한({self.max_reorient_z_mm:.0f}mm)을 초과합니다."
                 return True, "OK"
 
             if dest in self.tier_slot_poses:
+                if prod.is_standing_inbound_drink and self.flip_zone_pose is not None:
+                    return False, f"상품 '{prod.track_id}'은(는) Flip Zone에서 눕힌 뒤 진열해야 합니다."
                 if dest in state.occupied_slots:
                     return False, f"진열 슬롯 '{dest}'이(가) 이미 점유되어 있습니다."
                 # 선(先) 전체 진열 → 후(後) 일괄 검수: 앞면이면 오염·유통기한 불량 여부와 무관하게 진열 가능
@@ -544,7 +583,7 @@ class ActionDomain:
                     track_id=prod.track_id,
                     target_pose=target_pose,
                     dest_pose=dest_pose,
-                    product_category=prod.robot_product_key or prod.robot_category,
+                    product_category=prod.execution_category,
                     grasp_width_mm=0.0,
                     grasp_force_n=self.default_grasp_force_n,
                     reason=action.reason or f"pick_place ({prod.name or prod.track_id} -> {action.dest_id})",
@@ -560,7 +599,7 @@ class ActionDomain:
                     track_id=prod.track_id,
                     target_pose=target_pose,
                     dest_pose=dest_pose,
-                    product_category=prod.robot_product_key or prod.robot_category,
+                    product_category=prod.execution_category,
                     grasp_width_mm=0.0,
                     grasp_force_n=self.default_grasp_force_n,
                     reason=action.reason or f"move_to_buffer ({prod.track_id} -> {action.dest_id}, {action.purpose})",
@@ -575,7 +614,7 @@ class ActionDomain:
                     track_id=prod.track_id,
                     target_pose=target_pose,
                     dest_pose=[0.0, 0.0, 0.0, 0.0],
-                    product_category=prod.robot_product_key or prod.robot_category,
+                    product_category=prod.execution_category,
                     grasp_width_mm=0.0,
                     grasp_force_n=self.default_grasp_force_n,
                     reason=action.reason or f"reorient ({prod.track_id})",

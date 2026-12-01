@@ -81,7 +81,10 @@ class OrchestratorNode(Node):
         self.declare_parameter("scan_timeout_sec", 15.0)
         self.declare_parameter("action_timeout_sec", 90.0)
         self.declare_parameter("enable_front_scan", True)
+        self.declare_parameter("enable_closeup_inspect", True)
         self.declare_parameter("run_vlm_inspection", True)
+        self.declare_parameter("inbound_flip_zone_trial", False)
+        self.declare_parameter("employee_timeout_sec", 5.0)
 
         ont_path = self.get_parameter("ontology_path").get_parameter_value().string_value
         cat_path = self.get_parameter("catalog_path").get_parameter_value().string_value
@@ -92,7 +95,7 @@ class OrchestratorNode(Node):
 
         self._kg = KGManager()
         self._kg.load_initial_graph(ont_path, cat_path, zones_yaml=zones_path)
-        self._fsm = ModeFSM()
+        self._fsm = ModeFSM(employee_timeout_sec=self.get_parameter("employee_timeout_sec").value)
         self._parser = LLMParser()
         display_tiers = load_display_tiers(zones_path)
         self._formalizer = TaskFormalizer()
@@ -114,9 +117,11 @@ class OrchestratorNode(Node):
             symbolic_planner=self._planner,
             scan_fn=self._call_scan_workspace,
             execute_action_fn=self._call_execute_robot_task,
+            inbound_flip_zone_trial=self.get_parameter("inbound_flip_zone_trial").value,
             display_tiers=display_tiers,
             scene_explorer=self._scene_explorer,
             enable_front_scan=self.get_parameter("enable_front_scan").get_parameter_value().bool_value,
+            enable_closeup_inspect=self.get_parameter("enable_closeup_inspect").get_parameter_value().bool_value,
         )
 
         self._cmd_lock = threading.Lock()
@@ -206,7 +211,12 @@ class OrchestratorNode(Node):
     def _on_vest_detected(self, msg: String) -> None:
         prev_mode = self._fsm.mode
         detected, conf = parse_vest_payload(msg.data)
-        new_mode = self._fsm.update_vest_detection(detected, conf)
+        # CLI/수동 발행(source != "vision")으로 detected=true가 들어오면 웹캠 false 프레임 간섭 없이 즉시 전환합니다.
+        is_vision_stream = '"source"' in (msg.data or "") and '"vision"' in (msg.data or "")
+        if detected and conf >= self._fsm.vest_conf_threshold and not is_vision_stream:
+            new_mode = self._fsm.set_employee_mode(True)
+        else:
+            new_mode = self._fsm.update_vest_detection(detected, conf)
         if new_mode != prev_mode:
             self.get_logger().info(f"모드 자동 전환: {prev_mode} -> {new_mode}")
             self._publish_mode()
@@ -264,6 +274,7 @@ class OrchestratorNode(Node):
         if not self._robot_client.wait_for_server(timeout_sec=3.0):
             return False, "ExecuteRobotTask 액션 서버를 찾을 수 없습니다."
 
+        self.get_logger().info(f"로봇 단계 {step.action_type} | {step.reason}")
         goal = ExecuteRobotTask.Goal()
         goal.action_type = step.action_type
         goal.target_pose = [float(v) for v in step.target_pose[:4]]
@@ -313,7 +324,7 @@ def main(args=None) -> None:
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

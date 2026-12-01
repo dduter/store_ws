@@ -360,7 +360,7 @@ class SimWorld:
         if prod is None:
             return False, "GRASP_FAIL", None
 
-        if step.action_type in ("pick_place", "move_to_buffer", "restore_from_buffer"):
+        if step.action_type in ("pick_place", "move_to_buffer", "restore_from_buffer", "align_drink", "align_pepero"):
             prod.pose_mm = [float(v) for v in step.dest_pose[:4]]
             prod.depth_layer = 1
             self._reveal_if_unblocked(prod.track_id)
@@ -769,8 +769,8 @@ def run_benchmark(
             and w.products["in4"].pose_mm[2] == 15.0
             and w.products["in2"].pose_mm[2] == 120.0
             and w.products["in5"].pose_mm[2] == 120.0
-            and w.products["in3"].pose_mm[2] == 205.3
-            and w.products["in6"].pose_mm[2] == 205.3
+            and w.products["in3"].pose_mm[2] == 168.3
+            and w.products["in6"].pose_mm[2] == 168.3
             and (not w.products["in3"].is_backside)
             and len({tuple(p.pose_mm[:2]) for p in w.products.values()}) == 6,
             "6개 상품 3단 종별 배치+뒷면+2층 완료" if tr.success else tr.message,

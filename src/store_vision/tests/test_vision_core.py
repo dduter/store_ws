@@ -20,6 +20,7 @@ from store_vision.core.catalog_utils import (
 from store_vision.core.coordinate_math import (
     camera_to_base_3d,
     compute_grasp_z,
+    normalize_rz_360_deg,
     normalize_rz_deg,
     pixel_to_camera_3d,
     pose_6d_to_matrix,
@@ -91,6 +92,13 @@ def test_pixel_to_camera_requires_positive_depth():
 ])
 def test_normalize_rz(angle, expected):
     assert normalize_rz_deg(angle) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(('angle', 'expected'), [
+    (-180.0, 180.0), (180.0, 180.0), (270.0, -90.0), (-270.0, 90.0), (725.0, 5.0),
+])
+def test_normalize_rz_360(angle, expected):
+    assert normalize_rz_360_deg(angle) == pytest.approx(expected)
 
 
 def test_compute_grasp_z_clamp():
@@ -309,7 +317,7 @@ def test_perception_node_scan_split_stages():
     )
 
     # Stage 1: run_vlm_inspection=False -> no VLM calls
-    req1 = ScanWorkspace.Request(zone='inbound', run_vlm_inspection=False)
+    req1 = ScanWorkspace.Request(zone='inspect', run_vlm_inspection=False)
     res1 = PerceptionNode.handle_scan(node, req1, ScanWorkspace.Response())
     assert res1.success is True
     assert call_count['n'] == 0
@@ -406,6 +414,9 @@ def test_camera_yaw_to_base_rz_and_se3_validation():
     t_b2g = pose_6d_to_matrix([0.0, 0.0, 400.0, 90.0, 0.0, 0.0])
     assert camera_yaw_to_base_rz(0.0, t_b2g, np.eye(4)) == 90.0
     assert camera_yaw_to_base_rz(15.0, np.eye(4), np.eye(4)) == 15.0
+    assert camera_yaw_to_base_rz(0.0, t_b2g, np.eye(4), directed=True) == 90.0
+    assert camera_yaw_to_base_rz(180.0, t_b2g, np.eye(4), directed=True) == -90.0
+    assert camera_yaw_to_base_rz(-179.999, np.eye(4), np.eye(4), directed=True) == 180.0
 
 
 def test_assign_depth_layers_side_by_side_vs_stacked():
@@ -528,6 +539,170 @@ def test_scan_detection_classification_and_reference(zone, name, bbox, backside,
     assert product.status == ('NeedsReorientation' if backside else 'Normal')
     offset = 350.0 if zone in ('front', 'shelf_front') else 0.0
     assert product.pose_3d_base[0] == (bbox[0] + bbox[2]) / 2.0 + offset
+
+
+@pytest.mark.parametrize(('zone', 'yolo_class', 'mode'), [
+    ('inbound', 'drink_front', 'bottle'),
+    ('inbound_trial', 'drink_front', 'bottle'),
+    ('inbound', 'postick', 'postick'),
+    ('inbound_trial', 'postick_front', 'postick'),
+    ('inbound', 'pepero_almond', 'pepero'),
+    ('inbound_trial', 'pepero_almond_front', 'pepero'),
+    ('flip_zone', 'drink_front', None),
+    ('display', 'drink_front', None),
+])
+def test_scan_uses_fresh_matched_depth_and_scan_pose(zone, yolo_class, mode):
+    from threading import Lock
+    from unittest.mock import Mock
+
+    from store_interfaces.srv import ScanWorkspace
+
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    bbox = [2, 2, 8, 8]
+    matched_depth = np.full((10, 10), 500)
+    node = SimpleNamespace(
+        _lock=Lock(), _latest_color=None, _latest_depth=np.full((10, 10), 700),
+        _latest_detections=[{'class_name': yolo_class, 'bbox_px': bbox}],
+        _intrinsics=(500.0, 500.0, 0.0, 0.0), _has_camera_info=True, _containers=[],
+        _catalog={}, _layer_gap_mm=25.0, _t_gripper2camera=np.eye(4),
+        _detection_stamp_ns=200, _depth_frames=[(99, matched_depth), (200, matched_depth)],
+        _frame_ready=SimpleNamespace(wait_for=lambda predicate, timeout: predicate()),
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=100)),
+        _pose_client=None, _scan_transform=np.eye(4),
+        _refine_pose_from_depth_silhouette=Mock(return_value=(6.0, 7.0, -90.0)),
+    )
+    node._base_to_gripper = lambda zone: PerceptionNode._base_to_gripper(node, zone)
+    request = ScanWorkspace.Request(zone=zone)
+    unavailable = PerceptionNode.handle_scan(node, request, ScanWorkspace.Response())
+    if zone == 'display':
+        assert unavailable.success  # 실시간 자세가 없으면 교시된 scan_pose를 사용한다.
+        node._detection_stamp_ns = 99
+        stale = PerceptionNode.handle_scan(node, request, ScanWorkspace.Response())
+        assert stale.error_code == 'NO_FRESH_SCAN_FRAMES'
+        node._detection_stamp_ns = 200
+    else:
+        assert unavailable.error_code == 'NO_LIVE_ROBOT_POSE'
+
+    node._base_to_gripper = Mock(return_value=np.eye(4))
+    result = PerceptionNode.handle_scan(node, request, ScanWorkspace.Response())
+    assert result.success
+    product, = result.products
+    node._base_to_gripper.assert_called_once_with(zone)
+    if zone == 'flip_zone':
+        assert list(product.pose_3d_base[:3]) == pytest.approx([5.0, 5.0, 500.0])
+        node._refine_pose_from_depth_silhouette.assert_not_called()
+    else:
+        assert list(product.pose_3d_base) == pytest.approx([6.0, 7.0, 500.0, 90.0 if zone == 'display' else -90.0])
+        refine = node._refine_pose_from_depth_silhouette
+        assert refine.call_count == (2 if zone == 'display' else 1)
+        args, kwargs = refine.call_args
+        np.testing.assert_array_equal(args[0], matched_depth)
+        assert args[1:] == (bbox, 500.0, 5.0, 5.0, 0.0)
+        assert kwargs == {'color': None, 'mode': mode, 'fx': 500.0}
+
+
+@pytest.mark.parametrize('body_on_right', [True, False])
+def test_inbound_bottle_silhouette_shifts_pick_toward_square_body(body_on_right):
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    depth = np.full((120, 180), 550.0, dtype=np.float32)
+    depth[50:70, 30:90] = 500.0
+    depth[40:80, 90:150] = 500.0
+    if not body_on_right:
+        depth = depth[:, ::-1].copy()
+
+    bbox = [30, 40, 150, 80]
+    cx, cy, _ = PerceptionNode._refine_pose_from_depth_silhouette(
+        depth, bbox, 500.0, 90.0, 60.0, 0.0,
+    )
+    u, v, yaw = PerceptionNode._refine_pose_from_depth_silhouette(
+        depth, bbox, 500.0, 90.0, 60.0, 0.0, bottle_fx=500.0,
+    )
+    assert u - cx == pytest.approx(28.0 if body_on_right else -28.0)
+    assert v - cy == pytest.approx(0.0)
+    assert yaw == pytest.approx(90.0 if body_on_right else -90.0)
+
+
+@pytest.mark.parametrize("body_on_right", [True, False])
+def test_inbound_bottle_outer_slice_prefers_body_over_long_neck(body_on_right):
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    depth = np.full((120, 201), 550.0, dtype=np.float32)
+    depth[45:76, 20:101] = 500.0
+    depth[56:65, 101:126] = 500.0
+    depth[41:80, 126:181] = 500.0
+    if not body_on_right:
+        depth = depth[:, ::-1].copy()
+
+    args = (depth, [20, 41, 181, 80], 500.0, 100.0, 60.0, 0.0)
+    cx, cy, _ = PerceptionNode._refine_pose_from_depth_silhouette(*args)
+    u, v, yaw = PerceptionNode._refine_pose_from_depth_silhouette(*args, bottle_fx=500.0)
+
+    assert u - cx == pytest.approx(28.0 if body_on_right else -28.0)
+    assert v - cy == pytest.approx(0.0)
+    assert yaw == pytest.approx(90.0 if body_on_right else -90.0)
+
+
+@pytest.mark.parametrize('body_on_right', [True, False])
+@pytest.mark.parametrize('red_shoulder', [True, False])
+def test_inbound_bottle_color_overrides_misleading_depth_width(body_on_right, red_shoulder):
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    depth = np.full((120, 180), 550.0, dtype=np.float32)
+    depth[40:80, 30:90] = 500.0
+    depth[48:72, 90:150] = 500.0
+    depth[55:65, 36:46] = 0.0
+    color = np.full((120, 180, 3), [140, 170, 195], dtype=np.uint8)
+    if red_shoulder:
+        color[40:80, 48:70] = [30, 35, 130]
+    color[55:65, 36:46] = [220, 225, 230]
+    if not body_on_right:
+        depth = depth[:, ::-1].copy()
+        color = color[:, ::-1].copy()
+
+    args = (depth, [30, 40, 150, 80], 500.0, 90.0, 60.0, 0.0)
+    depth_u, depth_v, depth_yaw = PerceptionNode._refine_pose_from_depth_silhouette(
+        *args, bottle_fx=500.0,
+    )
+    u, v, yaw = PerceptionNode._refine_pose_from_depth_silhouette(
+        *args, color=color, bottle_fx=500.0,
+    )
+
+    direction = 1 if body_on_right else -1
+    assert depth_yaw == -90.0 * direction
+    assert yaw == 90.0 * direction
+    assert u - depth_u == pytest.approx(56.0 * direction)
+    assert v - depth_v == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize('bottom_on_right', [True, False])
+@pytest.mark.parametrize('mode', ['postick', 'pepero'])
+def test_inbound_package_logo_orients_toward_bottom(mode, bottom_on_right):
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    # 평평한 깊이 영상에서 LAB 마스크가 상품 외곽을 찾아야 한다.
+    depth = np.full((120, 180), 600.0, dtype=np.float32)
+    color = np.full((120, 180, 3), [140, 170, 195], dtype=np.uint8)
+    color[40:80, 30:150] = [160, 115, 30] if mode == 'postick' else [40, 150, 40]
+    color[45:52, 33:39] = [35, 35, 160]
+    color[52:70, 45:72] = [220, 225, 230]
+    if mode == 'pepero':
+        # 아몬드 빼빼로는 하단 주황/갈색 그림이 빨강으로 오인되지 않고 상단 흰색 글씨로 방향을 판별한다.
+        color[48:72, 105:142] = [40, 100, 180]
+    if not bottom_on_right:
+        color = color[:, ::-1].copy()
+
+    args = (depth, [26, 36, 154, 84], 600.0, 90.0, 60.0, 0.0)
+    cx, cy, _ = PerceptionNode._refine_pose_from_depth_silhouette(*args, color=color)
+    u, v, yaw = PerceptionNode._refine_pose_from_depth_silhouette(
+        *args, color=color, mode=mode, fx=420.0,
+    )
+    direction = 1 if bottom_on_right else -1
+    shift_px = 30.0 * 420.0 / 600.0 if mode == 'pepero' else 0.0
+    assert u - cx == pytest.approx(shift_px * direction)
+    assert v == pytest.approx(cy)
+    assert yaw == 90.0 * direction
 
 
 @pytest.fixture

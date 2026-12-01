@@ -229,7 +229,7 @@ def test_e2e_5_inbound_2layer_move_and_lifo_restore() -> None:
     scan1 = (
         [{
             "track_id": "b1", "product_name": "토마토주스", "yolo_class": "drink_front",
-            "is_backside": False, "pose_3d_base": [350.0, 260.0, 90.0, 0.0],
+            "is_backside": False, "pose_3d_base": [350.0, -500.0, -40.0, 0.0],
             "depth_layer": 2, "status": "Normal",
         }],
         _containers_ok(),
@@ -243,7 +243,7 @@ def test_e2e_5_inbound_2layer_move_and_lifo_restore() -> None:
             },
             {
                 "track_id": "target_a", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front",
-                "is_backside": False, "pose_3d_base": [350.0, 260.0, 45.0, 0.0],
+                "is_backside": False, "pose_3d_base": [350.0, -500.0, -70.0, 0.0],
                 "depth_layer": 1, "status": "Normal",
             },
         ],
@@ -254,7 +254,7 @@ def test_e2e_5_inbound_2layer_move_and_lifo_restore() -> None:
 
     assert trace.success is True
     # 입고 진열 단계 이후 진열대 일괄 검수 단계(scan_pose ... home)가 이어서 수행된다
-    inbound_actions = ["scan_pose", "move_to_buffer", "scan_pose", "pick_place", "restore_from_buffer", "home"]
+    inbound_actions = ["scan_inbound_pose", "move_to_buffer", "scan_inbound_pose", "pick_place", "restore_from_buffer", "home"]
     actual = [a.action_type for a in trace.executed_actions]
     assert actual[: len(inbound_actions)] == inbound_actions
     assert actual[len(inbound_actions)] == "scan_pose" and actual[-1] == "home"
@@ -495,12 +495,12 @@ def test_e2e_12_inbound_3tier_sorting_with_backside_rescan() -> None:
     trace = engine.handle_command("카테고리별로 3단 진열대 정리해줘")
 
     assert trace.success is True
-    inbound_actions = ["scan_pose", "pick_place", "pick_place", "reorient", "scan_pose", "pick_place", "home"]
+    inbound_actions = ["scan_inbound_pose", "pick_place", "pick_place", "reorient", "scan_inbound_pose", "pick_place", "home"]
     actual = [a.action_type for a in trace.executed_actions]
     assert actual[: len(inbound_actions)] == inbound_actions
     assert actual[len(inbound_actions)] == "scan_pose" and actual[-1] == "home"
     assert any("[INBOUND→INSPECT]" in line for line in trace.logs)
-    assert trace.executed_actions[5].dest_pose == [498.1, 227.6, 205.3, 0.0]  # tier_3_0
+    assert trace.executed_actions[5].dest_pose == [498.1, 197.6, 168.3, 180.0]  # tier_3_0
 
 
 def test_e2e_13_tier3_high_backside_reorient_via_buffer_and_restore() -> None:

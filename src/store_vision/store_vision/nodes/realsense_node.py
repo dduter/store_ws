@@ -26,6 +26,11 @@ class RealSenseNode(Node):
         self.declare_parameter('mock_depth_mm', 500)
         self.declare_parameter('publish_hz', 2.0)
         self.declare_parameter('heartbeat_period_sec', 2.0)
+        self.declare_parameter('color_width', 1280)
+        self.declare_parameter('color_height', 720)
+        self.declare_parameter('depth_width', 1280)
+        self.declare_parameter('depth_height', 720)
+        self.declare_parameter('stream_fps', 30)
 
         self.mock_mode = self.get_parameter('mock_mode').get_parameter_value().bool_value
         self.webcam_mode = self.get_parameter('webcam_mode').get_parameter_value().bool_value
@@ -143,10 +148,16 @@ class RealSenseNode(Node):
             self.get_logger().error(self._hardware_error)
             return
 
+        color_w = self.get_parameter('color_width').get_parameter_value().integer_value
+        color_h = self.get_parameter('color_height').get_parameter_value().integer_value
+        depth_w = self.get_parameter('depth_width').get_parameter_value().integer_value
+        depth_h = self.get_parameter('depth_height').get_parameter_value().integer_value
+        stream_fps = self.get_parameter('stream_fps').get_parameter_value().integer_value
+
         pipeline = rs.pipeline()
         config = rs.config()
-        config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
-        config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
+        config.enable_stream(rs.stream.color, color_w, color_h, rs.format.bgr8, stream_fps)
+        config.enable_stream(rs.stream.depth, depth_w, depth_h, rs.format.z16, stream_fps)
         self._align = rs.align(rs.stream.color)
         try:
             profile = pipeline.start(config)
@@ -158,8 +169,11 @@ class RealSenseNode(Node):
         self._depth_to_mm = profile.get_device().first_depth_sensor().get_depth_scale() * 1000.0
         intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
         self._intrinsics = (intr.fx, intr.fy, intr.ppx, intr.ppy)
-        self.create_timer(1.0 / 30.0, self._publish_hw_frame)
-        self.get_logger().info('realsense_node started with D435i hardware')
+        self.create_timer(1.0 / max(stream_fps, 1), self._publish_hw_frame)
+        self.get_logger().info(
+            f'realsense_node started with D435i hardware '
+            f'(color={color_w}x{color_h}, depth={depth_w}x{depth_h} @ {stream_fps}fps)'
+        )
 
     def _publish_hw_frame(self) -> None:
         if self._pipeline is None:
