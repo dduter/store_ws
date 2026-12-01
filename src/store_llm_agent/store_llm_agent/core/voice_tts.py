@@ -60,21 +60,32 @@ class SpeechTTS:
         return target
 
     def speak(self, text: str) -> bool:
-        """텍스트를 합성해 시스템 스피커로 동기 재생한다."""
+        """텍스트를 합성해 시스템 스피커로 동기 재생한다. OpenAI tts-1 실패 시 gTTS로 폴백한다."""
         cleaned = (text or "").strip()
         if not cleaned:
             return False
 
-        tmp_path: str | None = None
+        tmp_wav: str | None = None
+        tmp_mp3: str | None = None
         try:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                tmp_path = tmp.name
-            self.synthesize_to_file(cleaned, tmp_path)
-            self._play_wav(tmp_path)
-            return True
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                    tmp_wav = tmp.name
+                self.synthesize_to_file(cleaned, tmp_wav)
+                self._play_audio(tmp_wav)
+                return True
+            except Exception:
+                from gtts import gTTS
+
+                with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+                    tmp_mp3 = tmp.name
+                gTTS(text=cleaned, lang="ko").save(tmp_mp3)
+                self._play_audio(tmp_mp3)
+                return True
         finally:
-            if tmp_path and os.path.exists(tmp_path):
-                os.remove(tmp_path)
+            for p in (tmp_wav, tmp_mp3):
+                if p and os.path.exists(p):
+                    os.remove(p)
 
     def speak_async(self, text: str) -> None:
         """ROS 2 콜백을 블로킹하지 않도록 백그라운드 스레드에서 순차 재생한다."""
@@ -92,23 +103,29 @@ class SpeechTTS:
         threading.Thread(target=_worker, daemon=True).start()
 
     @staticmethod
-    def _play_wav(wav_path: str | Path) -> None:
-        """sounddevice 또는 aplay/paplay로 WAV 파일을 재생한다."""
-        try:
-            import sounddevice as sd
-            import scipy.io.wavfile as wav
-
-            samplerate, data = wav.read(str(wav_path))
-            sd.play(data, samplerate)
-            sd.wait()
-            return
-        except Exception:
-            pass
-
-        for player in ("paplay", "aplay"):
+    def _play_audio(audio_path: str | Path) -> None:
+        """WAV/MP3 파일을 ffplay, sounddevice, paplay, aplay 순으로 재생한다."""
+        path_str = str(audio_path)
+        if path_str.endswith(".wav"):
             try:
-                subprocess.run([player, str(wav_path)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                import sounddevice as sd
+                import scipy.io.wavfile as wav
+
+                samplerate, data = wav.read(path_str)
+                sd.play(data, samplerate)
+                sd.wait()
+                return
+            except Exception:
+                pass
+
+        for cmd in (
+            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path_str],
+            ["paplay", path_str],
+            ["aplay", path_str],
+        ):
+            try:
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return
             except Exception:
                 continue
-        raise RuntimeError("사용 가능한 오디오 출력 장치(sounddevice/paplay/aplay)를 찾지 못했습니다.")
+        raise RuntimeError("사용 가능한 오디오 출력 장치(ffplay/sounddevice/paplay/aplay)를 찾지 못했습니다.")
