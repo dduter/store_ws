@@ -1971,3 +1971,14 @@
   - `pytest -q src/store_llm_agent/tests src/store_vision/tests src/store_robot_control/tests src/store_web_ui/tests`: **542 passed in 45.13s**.
   - `node --check src/store_web_ui/store_web_ui/static/app.js` 및 `git diff --check` 통과.
 - **남은 TODO**: `orchestrator` TTS(`edge-tts` / `gTTS`) 사용 시 해당 Python 패키지 설치 필요 (`enable_tts:=false`로 비활성화 가능).
+
+
+## [2026-12-01 16:01] `benchmark_storeplan.py` 대화형 모드(`--interactive`) 비동기 TTS 전환
+
+- **목적 / 배경**: `--interactive` 모드에서 응답마다 동기 `tts.speak()`가 재생 완료까지 입력 프롬프트를 블로킹하던 문제를 해결해 TTS 재생과 동시에 다음 입력을 받을 수 있도록 개선함.
+- **담당 역할**: Antigravity 직접 수정 및 문법 검증.
+- **변경 파일 및 핵심 내용**:
+  - [benchmark_storeplan.py](file:///home/ms-04/store_ws/scripts/benchmark_storeplan.py): `_run_interactive()`의 `_run_single_command()` 호출에 `async_tts=True` 전달.
+- **테스트 / 리뷰 결과**:
+  - `python3 -m py_compile scripts/benchmark_storeplan.py` 및 `git diff --check` 통과.
+- **남은 TODO**: 없음.

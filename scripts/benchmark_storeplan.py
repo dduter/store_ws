@@ -129,7 +129,15 @@ def _run_interactive(initial_preset: str, employee_mode: bool, enable_tts: bool 
             text = raw
             source = "text"
 
-        _run_single_command(world, text, source=source, employee_mode=emp, engine=engine, tts=tts)
+        _run_single_command(
+            world,
+            text,
+            source=source,
+            employee_mode=emp,
+            engine=engine,
+            tts=tts,
+            async_tts=True,
+        )
 
 
 def main() -> int:
