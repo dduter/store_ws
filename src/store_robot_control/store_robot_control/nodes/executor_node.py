@@ -1043,6 +1043,17 @@ class ExecutorNode(Node):
         for index, (stage, joints, pose) in enumerate(moves, 1):
             self._step(handle, stage, index, len(moves), move, stage, joints, pose)
 
+    @staticmethod
+    def _rg2_z_retraction_mm(width_mm: float) -> float:
+        """OnRobot RG2 4절 링크(L=75mm)의 벌림 폭에 따른 손가락 끝 수직 단축량(mm)을 계산한다.
+
+        닫힌 상태(0mm) 기준 16점 핸드아이 캘리브레이션 좌표에서,
+        폭 w로 벌렸을 때 손끝이 위로 들리는 양만큼 TCP Z를 낮춰 전 구역에서 동일한 깊이를 맞춘다.
+        (w=0 -> 0.0mm, w=70 -> 8.7mm, w=80 -> 11.6mm, w=108 -> 23.0mm)
+        """
+        half = min(max(float(width_mm), 0.0) / 2.0, 55.0)
+        return 75.0 - (75.0 * 75.0 - half * half) ** 0.5
+
     def _execute_grasp_task(self, handle, action, goal, grasp):
         if action == "reorient" and grasp.reorient_mode not in {
             "edge_pivot_flip", "gentle_flip", "two_stage_flip", "in_place_yaw_180", "flip_180_in_place",
@@ -1059,33 +1070,37 @@ class ExecutorNode(Node):
             and abs(target[0] - float(self._flip_zone[0])) <= 120.0
             and -110.0 <= (target[1] - float(self._flip_zone[1])) <= 270.0
         )
-        # Flip Zone 수직 카메라(scan_flip_pose)의 실측 +27mm 깊이 편차 보정:
-        # 테이블 바닥(-23.8mm) 위 빼빼로 윗면(-0.8mm)이 +26mm로 측정되므로 실기에서 -27mm를 빼
-        # 검증된 파지·뒤집기 높이(-15.5 ~ -16.0mm)와 일치시킨다(수동 Z<=0 입력·dry_run은 미적용).
-        flip_cam_z_bias = 27.0 if (
+        is_live_flip_scan = (
             not self._dry_run and self._apply_depth and is_flip_zone_target and source_z > 0.0
-        ) else 0.0
+        )
+        # 16점 핸드아이 캘리브레이션(닫힌 RG2 기준) + RG2 4절 링크 벌림 단축량(공통 물리 공식)
+        rg2_retract = (
+            self._rg2_z_retraction_mm(grasp.open_width_mm)
+            if (not self._dry_run and self._apply_depth)
+            else 0.0
+        )
         if self._apply_depth:
             z_floor = self._guard.z_min_at(target[0], target[1])
             # reorient(back_tilt_vertical_flip 등)는 관절 보간 FK 미세 오차(0.1mm)로 Z_MIN_VIOLATION이
             # 나지 않도록 z_min보다 2.0mm 여유(-16.0mm)를 둔다.
             if action == "reorient" and not self._dry_run:
                 z_floor += 2.0
-            target[2] = max(
-                z_floor,
-                source_z - flip_cam_z_bias - grasp.grasp_depth_offset_mm,
-            )
+            z_retract_for_reorient = rg2_retract if is_live_flip_scan else 0.0
+            reorient_z = source_z - z_retract_for_reorient - grasp.grasp_depth_offset_mm
+            if action == "reorient" and is_live_flip_scan and grasp.category == "postick":
+                # 포스틱은 부푼 중앙(+65~80mm) 대비 50° 대각 코너 파지 상한(+26mm)을 유지한다.
+                reorient_z = min(reorient_z, 26.0)
+            target[2] = max(z_floor, reorient_z)
         target = self._checked_pose(target)
         open_args = (grasp.open_width_mm, grasp.grasp_force_n)
         move_args = (grasp.grasp_width_mm, grasp.grasp_force_n)
         if action == "reorient":
-            if flip_cam_z_bias > 0.0:
+            if is_live_flip_scan:
                 # scan_flip_pose의 base_rz(Base XY 반시계각)를 Doosan 하향 ZYZ(0,180,rz) 부호(-rz)로 변환한다.
-                # (미변환 시 포스틱 136.5mm 코너 오프셋이 2*|rz|만큼 어긋나 19°에서 90mm 빗나감)
                 target[3] = 180.0 if abs(abs(target[3]) - 180.0) < 1e-6 else (-target[3])
             self.get_logger().info(
                 f"[REORIENT_EXEC] cat={grasp.category} mode={grasp.reorient_mode} "
-                f"raw_z={source_z:.1f} bias={flip_cam_z_bias:.1f} -> "
+                f"raw_z={source_z:.1f} rg2_retract={rg2_retract:.1f} -> "
                 f"target={[round(v, 2) for v in target]} "
                 f"open={open_args[0]} grasp={move_args[0]} force={move_args[1]}"
             )
@@ -1140,54 +1155,33 @@ class ExecutorNode(Node):
             if apply_depth and self._apply_depth and by < -335.0 and (
                 from_tilted_scan or grasp.category == "pepero_almond"
             ):
-                if standing_drink_pick:
-                    # 세운 주스의 앞·뒤 빗나감이 관찰된 Y 보정값(0, -27mm)의 중간값을 적용합니다.
-                    bx -= 5.0
-                    by -= 14.0
-                elif lying_inbound_drink:
-                    # 누운 토마토주스는 핸드아이 X 편차를 실측 기준(-9.5mm)으로 보정합니다.
-                    bx -= 9.5
-                    by -= 27.0
-                    bz -= 25.0
-                elif grasp.category == "pepero_almond":
-                    # 12:24(bx=0 -> 왼쪽 모서리) / 12:31(bx=-20 -> 오른쪽 모서리) 정중앙 실측
-                    # 누운 토마토주스와 동일한 베이스 핸드아이 X 편차(-9.5mm) + ref_depth 기준 Y/Z 보정
-                    bx -= 9.5
-                    by -= 6.0
-                    bz -= 30.0
-                elif grasp.category == "product_back":
-                    # 미상 뒷면 상품도 실측 베이스 X 편차(-9.5mm)를 적용해 Flip Zone 이송 파지 정확도를 확보합니다.
-                    bx -= 9.5
-                    by -= 15.0
-                    bz -= 25.0
-                else:
-                    # 입고상자 바닥 높이 상품은 3D 핸드아이 편차(-27.5, -27.0, -25.0mm)를 보정합니다.
-                    bx -= 27.5
-                    by -= 27.0
-                    bz -= 25.0
+                # 16점 정밀 캘리브레이션 완료: 구역별 XY 카메라 편차 보정 제거,
+                # RG2 4절 링크 단축량(rg2_retract)과 상품 형상 높이만 공통 적용한다.
+                if not standing_drink_pick:
+                    if grasp.category == "postick":
+                        # 포스틱은 부푼 중앙(-48mm)이 아니라 바닥(-115mm) 납작 코너를 집는다.
+                        bz -= (rg2_retract + 25.0)
+                    else:
+                        bz -= rg2_retract
                 if directed_package or lying_inbound_drink:
                     brz = 180.0 if abs(abs(brz) - 180.0) < 1e-6 else (-brz)
                 else:
                     brz = -90.0 if abs(brz - 90.0) < 1e-6 else (-brz)
-            elif apply_depth and self._apply_depth and flip_cam_z_bias > 0.0:
+            elif apply_depth and self._apply_depth and is_live_flip_scan:
                 # Flip Zone 수직 스캔(scan_flip_pose) 후 진열대 이송 파지:
-                # 포스틱은 봉지 중앙(높이 57mm)이 아니라 바닥(-23.8mm)에 납작 붙은 실링 코너를 수직 집으므로
-                # 코너 파지 높이(-10.0mm, 바닥 대비 13.8mm 여유)를 사용한다.
+                # 포스틱은 바닥(-1mm)에 납작 붙은 실링 코너(-10.0mm), 나머지는 RG2 단축량(rg2_retract)만 적용한다.
                 if grasp.category == "postick":
                     bz = -10.0 + grasp.grasp_depth_offset_mm
                 else:
-                    bz -= flip_cam_z_bias
+                    bz -= rg2_retract
                 if directed_package or lying_inbound_drink:
                     brz = 180.0 if abs(abs(brz) - 180.0) < 1e-6 else (-brz)
                 else:
                     brz = -90.0 if abs(brz - 90.0) < 1e-6 else (-brz)
             elif apply_depth and self._apply_depth and grasp.category == "pepero_almond" and by > 100.0 and source_z >= 120.0:
-                # 3단 진열대 빼빼로: fresh_scan 적용 후 X는 실측 오차 0.4mm(497.7 vs 498.1)로 정확하므로
-                # bx 오프셋 없이 Y 시차(-30mm)와 선반 높이(Z=168.3mm)만 보정한다.
-                # 경사 scan_pose 원근 왜곡으로 정렬된 빼빼로가 ±22° 틀어져 보이는 현상을 막기 위해
-                # |brz| <= 30°는 선반 정렬각(0°)으로 스냅한다.
-                by -= 30.0
-                bz = 168.3 + grasp.grasp_depth_offset_mm
+                # 3단 진열대 빼빼로: 16점 캘리브레이션 XY 좌표 그대로 + RG2 단축량(rg2_retract) 적용,
+                # 경사 scan_pose 원근 왜곡(|brz| <= 30°)만 선반 정렬각(0°)으로 스냅한다.
+                bz = max(168.3, source_z - rg2_retract - grasp.grasp_depth_offset_mm) + grasp.grasp_depth_offset_mm
                 if abs(brz) <= 30.0:
                     brz = 0.0
                 else:
@@ -1675,9 +1669,8 @@ class ExecutorNode(Node):
         """Flip Zone 중심(-Y 포스틱 하단~+Y 반전 착지 구역 전체)을 수직 하향 촬영(카메라 높이 약 535mm)한다."""
         fz = self._flip_zone if self._flip_zone is not None else [275.1, 0.1, 15.0, 0.0]
         fx, fy, fz_mm = float(fz[0]), float(fz[1]) + 20.0, float(fz[2])
-        # T_gripper2camera 실측 병진 오프셋([+32.75, +78.03, -216.29]mm) 역산으로
-        # 카메라 렌즈를 [fx, fy+20, fz+535mm]에 수직 배치해 Y∈[-207,+247mm] 전체를 잘림 없이 촬영한다.
-        gx, gy, gz = 32.75, 78.03, -216.29
+        # 16점 캘리브레이션 실측 T_gripper2camera 병진 오프셋([+31.60, +78.72, -215.91]mm) 역산
+        gx, gy, gz = 31.60, 78.72, -215.91
         hover_z = min(self._guard.bounds["z_max"], max(fz_mm + 535.0 + gz, 260.0))
         candidates = []
         for rz in (0.0, 90.0, -90.0):
@@ -1736,8 +1729,8 @@ class ExecutorNode(Node):
         tx, ty, tz = (float(goal["target_pose"][i]) for i in range(3))
         # 경사 scan_pose가 3단 높이를 과대 추정(220mm)하는 경우 실측 선반 상면(175mm) 기준으로 보정한다.
         tz_eff = min(tz, 175.0) if (ty > 100.0 and tz >= 160.0) else tz
-        # T_gripper2camera 실측 병진 오프셋([+32.75, +78.03, -216.29]mm) 역산
-        gx, gy, gz = 32.75, 78.03, -216.29
+        # 16점 캘리브레이션 실측 T_gripper2camera 병진 오프셋([+31.60, +78.72, -215.91]mm) 역산
+        gx, gy, gz = 31.60, 78.72, -215.91
         base_z = min(self._guard.bounds["z_max"], max(tz_eff + 300.0 + gz, tz_eff + 85.0, 130.0))
         z_candidates = [min(base_z, 255.0)] if tz_eff >= 150.0 else [base_z]
         if tz_eff >= 150.0:
@@ -1801,25 +1794,12 @@ class ExecutorNode(Node):
         tx, ty, tz, _ = (float(goal["target_pose"][i]) for i in range(4))
         dx, dy = float(goal["dest_pose"][0]), float(goal["dest_pose"][1])
         cat = str(goal.get("product_category") or "").strip().lower()
-        if ty < -335.0:
-            if cat == "pepero_almond":
-                sx, sy = tx - 9.5, ty - 6.0
-                contact_z = max(-135.0, tz - 35.0)
-            elif cat in ("drink", "drink_lying", "drink_standing"):
-                sx, sy = tx - 9.5, ty - 27.0
-                contact_z = max(-95.0, tz - 33.0)
-            else:
-                sx, sy = tx - 9.5, ty - 15.0
-                contact_z = max(-125.0, tz - 35.0)
-            ex = dx - 9.5
-            ey = dy - (6.0 if cat == "pepero_almond" else (27.0 if cat.startswith("drink") else 15.0))
-        else:
-            # 두산 작업대(Flip Zone) 위에서 진열대(tier_2/tier_3) 근처 상품을 바깥쪽 여유 공간으로 끌어오기
-            sx, sy = tx, ty
-            ex, ey = dx, dy
-            cam_bias = 27.0 if (not self._dry_run and tz > 0.0) else 0.0
-            contact_z = max(self._guard.z_min_at(sx, sy) + 3.0, tz - cam_bias - 8.0)
-        contact_z = max(self._guard.z_min_at(sx, sy), self._guard.z_min_at(ex, ey), contact_z)
+        # 16점 정밀 캘리브레이션 완료: XY 편차 보정 없이 실측 좌표 그대로 사용 + RG2(25mm) 단축량(1.0mm) 반영
+        sx, sy = tx, ty
+        ex, ey = dx, dy
+        rg2_25 = self._rg2_z_retraction_mm(25.0)
+        contact_z = tz - rg2_25 - 6.0
+        contact_z = max(self._guard.z_min_at(sx, sy) + 3.0, self._guard.z_min_at(ex, ey) + 3.0, contact_z)
         transit_z = min(self._guard.bounds["z_max"], max(contact_z + 150.0, 140.0))
 
         above_start = self._checked_pose([sx, sy, transit_z, 0.0])
