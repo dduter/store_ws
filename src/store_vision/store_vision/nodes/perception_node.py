@@ -93,7 +93,7 @@ class PerceptionNode(Node):
         self._lock = Lock()
         self._frame_ready = Condition(self._lock)
         self._detection_stamp_ns = 0
-        self._depth_frames: deque[tuple[int, np.ndarray]] = deque(maxlen=48)
+        self._depth_frames: deque[tuple[int, np.ndarray]] = deque(maxlen=150)
         self._latest_detections: list[dict] = []
         self._latest_depth: np.ndarray | None = None
         self._latest_color: np.ndarray | None = None
@@ -293,14 +293,14 @@ class PerceptionNode(Node):
                     stamp = self._detection_stamp_ns
                     if stamp <= scan_started_ns:
                         return None
-                    # CPU 추론이 끝날 때는 최신 깊이 프레임이 이미 앞서 갈 수 있다.
-                    # 검출 영상과 가장 가까운 촬영 후 깊이를 이력에서 찾는다.
+                    # 로봇이 정지한 뒤(scan_started_ns 이후) 도착한 깊이 프레임 중 검출 시각과 가장 가까운 프레임을 선택한다.
+                    # CPU YOLO 추론이 1.6초 이상 지연되어 100ms 매칭 창을 넘겨도 정지 상태의 최신 스캔 후 깊이를 허용한다.
                     closest = min(
                         ((abs(ts - stamp), ts, frame)
                          for ts, frame in self._depth_frames if ts > scan_started_ns),
                         key=lambda item: item[:2], default=None,
                     )
-                    return closest if closest is not None and closest[0] <= 100_000_000 else None
+                    return closest
 
                 depth_match = self._frame_ready.wait_for(matched_depth, timeout=8.0)
                 if depth_match is None:
@@ -331,7 +331,48 @@ class PerceptionNode(Node):
             response.error_code = 'NO_LIVE_ROBOT_POSE'
             return response
         items = []
-        debug_img = color.copy() if (inbound_scan and color is not None and color.size) else None
+        flip_live_zone = request.zone == 'flip_zone' and color is not None and color.size > 0
+        debug_img = color.copy() if ((inbound_scan or flip_live_zone) and color is not None and color.size) else None
+        if len(detections) > 1:
+            # 동일 상품에 서로 다른 클래스(예: product_back 0.92 + postick_front 0.89)가 IoU>=0.65로
+            # 중복 검출된 경우 높은 신뢰도 1개만 유지한다.
+            deduped: list[dict] = []
+            for det in sorted(
+                (d for d in detections if isinstance(d, dict)),
+                key=lambda d: float(d.get('conf', 0.0)),
+                reverse=True,
+            ):
+                b = det.get('bbox_px')
+                if not isinstance(b, list) or len(b) != 4:
+                    deduped.append(det)
+                    continue
+                x1, y1, x2, y2 = (float(v) for v in b)
+                area = max(1.0, (x2 - x1) * (y2 - y1))
+                dup = False
+                for kept in deduped:
+                    kb = kept.get('bbox_px')
+                    if not isinstance(kb, list) or len(kb) != 4:
+                        continue
+                    kx1, ky1, kx2, ky2 = (float(v) for v in kb)
+                    inter = max(0.0, min(x2, kx2) - max(x1, kx1)) * max(0.0, min(y2, ky2) - max(y1, ky1))
+                    union = max(1.0, area + max(1.0, (kx2 - kx1) * (ky2 - ky1)) - inter)
+                    if inter / union >= 0.65:
+                        dup = True
+                        break
+                if not dup:
+                    deduped.append(det)
+            detections = deduped
+        if (inbound_scan or flip_live_zone) and color is not None and color.shape[0] >= 480 and color.shape[1] >= 640:
+            existing_boxes = [
+                [int(v) for v in d['bbox_px']]
+                for d in detections
+                if isinstance(d, dict) and isinstance(d.get('bbox_px'), list) and len(d['bbox_px']) == 4
+            ]
+            fallback_dets = self._detect_unmatched_inbound_back_boxes(
+                color, existing_boxes, zone=request.zone,
+            )
+            if fallback_dets:
+                detections = [*detections, *fallback_dets]
         for idx, det in enumerate(detections):
             if not isinstance(det, dict):
                 continue
@@ -339,7 +380,7 @@ class PerceptionNode(Node):
             if not yolo_cls or yolo_cls.lower() in ('vest', 'fluorescent_vest'):
                 continue
             mode = None
-            if inbound_scan:
+            if inbound_scan or flip_live_zone:
                 if yolo_cls.lower() in ('drink', 'drink_lying', 'drink_front'):
                     mode = 'bottle'
                 elif yolo_cls.lower() in ('postick', 'postick_front'):
@@ -355,6 +396,22 @@ class PerceptionNode(Node):
                 continue
             if x1 >= x2 or y1 >= y2 or not np.isfinite(confidence):
                 continue
+            forced_pepero_back = False
+            if (
+                color is not None
+                and yolo_cls.lower() in ('pepero_almond', 'pepero_almond_front')
+                and PerceptionNode._is_pepero_backside_by_color(color, bbox)
+            ):
+                forced_pepero_back = True
+                yolo_cls = 'product_back'
+                mode = None
+                yaw = normalize_rz_deg(det.get('yaw_deg', 0.0))
+                _lg = self.get_logger() if hasattr(self, 'get_logger') else None
+                if _lg is not None and hasattr(_lg, 'info'):
+                    _lg.info(
+                        f'[BACK_GUARD] zone={request.zone} pepero_almond_front(conf={confidence:.2f}) '
+                        f'-> product_back(pepero_almond) 색상 교정 bbox={bbox}'
+                    )
             u, v = (x1 + x2) / 2.0, (y1 + y2) / 2.0
             if not (0 <= u < width and 0 <= v < height):
                 continue
@@ -368,7 +425,7 @@ class PerceptionNode(Node):
             flip_live_scan = request.zone == 'flip_zone' and color is not None
             display_pepero_scan = (
                 request.zone in ('display', 'inspect')
-                and yolo_cls.lower() in ('pepero_almond', 'pepero_almond_front', 'pepero')
+                and yolo_cls.lower() in ('pepero_almond', 'pepero_almond_front', 'pepero', 'product_back')
             )
             display_align_scan = flip_live_scan or display_pepero_scan or (
                 request.zone == 'display'
@@ -377,10 +434,14 @@ class PerceptionNode(Node):
                 )
             )
             u0, v0 = u, v
+            refine_meta: dict = {}
+            is_back_det = bool(det.get('is_backside', False)) or yolo_cls.lower() == 'product_back'
             if inbound_scan or display_align_scan:
                 # 3단 빼빼로·Flip Zone은 LAB 컬러 실루엣으로 중심과 회전각을 정밀 추출한다.
                 use_color = color if (inbound_scan or display_pepero_scan or flip_live_scan) else None
                 refine_kwargs: dict = {'color': use_color, 'mode': mode, 'fx': fx}
+                if is_back_det and use_color is not None:
+                    refine_kwargs['out_meta'] = refine_meta
                 if debug_img is not None:
                     refine_kwargs['debug_canvas'] = debug_img
                 refine_fn = getattr(
@@ -406,9 +467,10 @@ class PerceptionNode(Node):
                 yaw, t_base2gripper, self._t_gripper2camera, directed=(mode is not None),
             )
             logger = self.get_logger() if hasattr(self, 'get_logger') else None
-            if inbound_scan and logger is not None and hasattr(logger, 'info'):
+            if (inbound_scan or flip_live_scan) and logger is not None and hasattr(logger, 'info'):
+                tag = 'FLIP_DET' if flip_live_scan else 'INBOUND_DET'
                 logger.info(
-                    f'[INBOUND_DET] cls={yolo_cls} conf={confidence:.2f} bbox={bbox} '
+                    f'[{tag}] cls={yolo_cls} conf={confidence:.2f} bbox={bbox} '
                     f'uv=({u0:.1f},{v0:.1f})->({u:.1f},{v:.1f}) depth={depth_mm:.1f}mm '
                     f'ref_depth={ref_depth_mm:.1f}mm yaw={yaw:.1f} -> '
                     f'base={[round(x, 1) for x in p_base.tolist()]} rz={base_rz}'
@@ -443,9 +505,18 @@ class PerceptionNode(Node):
             info = lookup_catalog(self._catalog, yolo_cls)
             unknown_backside = backside and (not info or yolo_cls.lower() == 'product_back')
             product_name = info.get('name') or info.get('display_name') or yolo_cls
-            if unknown_backside:
+            if forced_pepero_back:
+                product_name = 'pepero_almond'
+                info = lookup_catalog(self._catalog, product_name)
+                yolo_cls = 'product_back'
+            elif unknown_backside:
                 try:
-                    short_mm, long_mm = estimate_bbox_dimensions_mm(bbox, depth_mm, fx, fy)
+                    rot_wh = det.get('rotated_wh_px') or refine_meta.get('rotated_wh_px')
+                    if isinstance(rot_wh, (list, tuple)) and len(rot_wh) == 2 and fx > 0 and fy > 0:
+                        short_mm = float(min(rot_wh)) * ref_depth_mm / float(fx)
+                        long_mm = float(max(rot_wh)) * ref_depth_mm / float(fy)
+                    else:
+                        short_mm, long_mm = estimate_bbox_dimensions_mm(bbox, ref_depth_mm, fx, fy)
                 except (ValueError, OverflowError):
                     product_name = 'product_back'
                 else:
@@ -455,6 +526,11 @@ class PerceptionNode(Node):
                     ) or 'product_back'
                 info = lookup_catalog(self._catalog, product_name)
                 yolo_cls = 'product_back'
+                if (inbound_scan or flip_live_scan) and logger is not None and hasattr(logger, 'info'):
+                    logger.info(
+                        f'[BACK_INFER] zone={request.zone} inferred={product_name} '
+                        f'rot_wh={refine_meta.get("rotated_wh_px") or det.get("rotated_wh_px")}'
+                    )
             elif yolo_cls.lower() in ('drink_front', 'drink'):
                 product_name = infer_drink_posture(bbox, depth_mm, fx, fy, view_zone=request.zone)
                 info = lookup_catalog(self._catalog, product_name) or info
@@ -473,7 +549,8 @@ class PerceptionNode(Node):
 
         if debug_img is not None:
             try:
-                cv2.imwrite('/tmp/inbound_det_debug.jpg', debug_img)
+                debug_path = '/tmp/flip_zone_debug.jpg' if flip_live_zone else '/tmp/inbound_det_debug.jpg'
+                cv2.imwrite(debug_path, debug_img)
             except Exception:
                 pass
         items = assign_depth_layers(items, layer_gap_mm=self._layer_gap_mm)
@@ -496,6 +573,97 @@ class PerceptionNode(Node):
         response.success = True
         response.error_code = 'OK'
         return response
+
+    @staticmethod
+    def _is_pepero_backside_by_color(color: np.ndarray, bbox: list[int]) -> bool:
+        """YOLO가 빼빼로 뒷면(영양정보 표)을 pepero_almond_front로 오분류한 경우 중앙부 HSV 분포로 판별한다."""
+        if color is None or color.ndim != 3 or color.size == 0:
+            return False
+        h_img, w_img = color.shape[:2]
+        x1, y1, x2, y2 = bbox
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        hw, hh = int((x2 - x1) * 0.35), int((y2 - y1) * 0.35)
+        rx1, ry1 = max(0, cx - hw), max(0, cy - hh)
+        rx2, ry2 = min(w_img, cx + hw), min(h_img, cy + hh)
+        if rx2 - rx1 < 20 or ry2 - ry1 < 20:
+            return False
+        hsv = cv2.cvtColor(color[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2HSV)
+        h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        if float(np.std(v_ch)) < 10.0:
+            return False
+        pale = float(np.mean((s_ch < 85) & (v_ch > 125)))
+        dark_green = float(np.mean((h_ch >= 55) & (h_ch <= 98) & (s_ch > 90) & (v_ch < 130)))
+        brown = float(np.mean((h_ch <= 30) & (s_ch > 80) & (v_ch > 40) & (v_ch < 170)))
+        return pale >= 0.40 and brown <= 0.025 and dark_green <= 0.25
+
+    @staticmethod
+    def _detect_unmatched_inbound_back_boxes(
+        color: np.ndarray,
+        existing_boxes: list[list[int]],
+        *,
+        zone: str = 'inbound',
+    ) -> list[dict]:
+        """입고상자 또는 Flip Zone에서 YOLO가 놓친 뒷면(product_back) 상품을 LAB 색차 실루엣으로 보완 검출한다."""
+        h_img, w_img = color.shape[:2]
+        if zone == 'flip_zone':
+            rx1, ry1 = int(0.22 * w_img), int(0.15 * h_img)
+            rx2, ry2 = int(0.78 * w_img), int(0.85 * h_img)
+        else:
+            rx1, ry1 = int(0.24 * w_img), int(0.20 * h_img)
+            rx2, ry2 = int(0.78 * w_img), int(0.90 * h_img)
+        if rx2 - rx1 < 100 or ry2 - ry1 < 100:
+            return []
+        roi = color[ry1:ry2, rx1:rx2]
+        lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB).astype(np.float32)
+        bg = np.median(lab.reshape(-1, 3), axis=0)
+        d_ab = np.hypot(lab[:, :, 1] - bg[1], lab[:, :, 2] - bg[2])
+        d_l = np.abs(lab[:, :, 0] - bg[0])
+        mask = ((d_ab > 14.0) | (d_l > 42.0)).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((7, 7), dtype=np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((19, 19), dtype=np.uint8))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        found: list[dict] = []
+        for cnt in contours:
+            area = float(cv2.contourArea(cnt))
+            if area < 12000.0:
+                continue
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            x1, y1, x2, y2 = rx1 + bx, ry1 + by, rx1 + bx + bw, ry1 + by + bh
+            cx_c, cy_c = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+            # 이미 YOLO가 검출한 박스와 겹치면 중복 생성하지 않는다.
+            overlaps = False
+            for ex1, ey1, ex2, ey2 in existing_boxes:
+                if ex1 <= cx_c <= ex2 and ey1 <= cy_c <= ey2:
+                    overlaps = True
+                    break
+                ix1, iy1 = max(x1, ex1), max(y1, ey1)
+                ix2, iy2 = min(x2, ex2), min(y2, ey2)
+                inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                union = max(1, (x2 - x1) * (y2 - y1) + (ex2 - ex1) * (ey2 - ey1) - inter)
+                if inter / float(union) >= 0.25:
+                    overlaps = True
+                    break
+            if overlaps:
+                continue
+            # 골판지 그림자 오탐 방지: 내부 픽셀 색차 또는 밝기차가 뚜렷한 실제 상품만 허용한다.
+            cnt_mask = np.zeros((ry2 - ry1, rx2 - rx1), dtype=np.uint8)
+            cv2.drawContours(cnt_mask, [cnt], -1, 255, cv2.FILLED)
+            pts = cnt_mask > 0
+            if float(np.median(d_ab[pts])) < 14.0 and float(np.median(d_l[pts])) < 40.0:
+                continue
+            hull = cv2.convexHull(cnt)
+            _, (rw, rh), angle = cv2.minAreaRect(hull)
+            major = angle if rw > rh else angle + 90.0
+            found.append({
+                'class_name': 'product_back',
+                'is_backside': True,
+                'conf': 0.85,
+                'bbox_px': [x1, y1, x2, y2],
+                'yaw_deg': float(normalize_rz_deg(major + 90.0)),
+                'rotated_wh_px': [float(min(rw, rh)), float(max(rw, rh))],
+            })
+        return found
 
     def _handle_closeup_scan(
         self, request: ScanWorkspace.Request, response: ScanWorkspace.Response
@@ -593,6 +761,7 @@ class PerceptionNode(Node):
         mode: str | None = None,
         fx: float | None = None,
         debug_canvas: np.ndarray | None = None,
+        out_meta: dict | None = None,
     ) -> tuple[float, float, float]:
         """상자 바닥 배경과의 색차(LAB) 또는 기울기 보정 깊이로 상품 외곽 볼록껍질(convexHull)의 중심과 파지 각도를 계산한다.
 
@@ -684,6 +853,8 @@ class PerceptionNode(Node):
         hull = cv2.convexHull(largest)
         rect = cv2.minAreaRect(hull)
         (cx, cy), (rw, rh), angle = rect
+        if out_meta is not None and rw > 0 and rh > 0:
+            out_meta['rotated_wh_px'] = [float(min(rw, rh)), float(max(rw, rh))]
         if debug_canvas is not None:
             offset_cnt = largest + np.array([[[px1, py1]]], dtype=largest.dtype)
             cv2.drawContours(debug_canvas, [offset_cnt], -1, (255, 255, 0), 2)
@@ -750,8 +921,10 @@ class PerceptionNode(Node):
         if mode in ('postick', 'pepero'):
             if color is not None and color.shape[:2] == depth.shape[:2]:
                 silhouette = np.zeros_like(fg)
-                cv2.drawContours(silhouette, [largest], -1, 255, cv2.FILLED)
-                ys, xs = np.nonzero(silhouette & fg)
+                # 밝은 나무 작업대(Flip Zone)에서는 흰색 '빼빼로' 글씨가 LAB 마스크(fg) 구멍으로 빠지므로
+                # 채운 볼록껍질(hull) 전체 내부 픽셀로 상·하단 로고 흰색 비율을 비교한다.
+                cv2.drawContours(silhouette, [hull], -1, 255, cv2.FILLED)
+                ys, xs = np.nonzero(silhouette)
                 rad = np.deg2rad(major_angle)
                 dx, dy = np.cos(rad), np.sin(rad)
                 proj = (xs - cx) * dx + (ys - cy) * dy

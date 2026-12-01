@@ -260,9 +260,11 @@ class ActionDomain:
             return "unknown"
 
         x, y, z, _ = pose
-        # 0) 고정 Flip Zone 근접 확인 (180° 뒤집기 직후 40~70mm 밀림까지 수용하도록 95mm 반경 사용)
+        # 0) 고정 Flip Zone 근접 확인 (180° 반전 시 +Y 방향 착지 이동까지 수용, X<380으로 3단 진열대와 분리)
         if self.flip_zone_pose is not None:
-            if math.hypot(x - self.flip_zone_pose[0], y - self.flip_zone_pose[1]) <= 95.0:
+            dx_fz = x - self.flip_zone_pose[0]
+            dy_fz = y - self.flip_zone_pose[1]
+            if math.hypot(dx_fz, dy_fz) <= 95.0 or (abs(dx_fz) <= 105.0 and -100.0 <= dy_fz <= 260.0):
                 return "flip_zone"
 
         # 1) 버퍼 슬롯 근접 확인 (XY <= 55mm)
@@ -574,7 +576,17 @@ class ActionDomain:
                 dest_pose = list(cont.drop_pose)
             elif action.dest_id == "flip_zone":
                 assert self.flip_zone_pose is not None
-                dest_pose = [self.flip_zone_pose[0], self.flip_zone_pose[1], self.flip_zone_pose[2], 0.0]
+                if prod.execution_category == "postick":
+                    # 포스틱은 2·3단 진열대 간섭 회피와 scan_flip_pose 하단 시야 확보를 동시에 만족하도록
+                    # Flip Zone 기준 (-25mm X, -15mm Y) 여유 공간([250.1, -14.9])에 안착한다.
+                    dest_pose = [
+                        self.flip_zone_pose[0] - 25.0,
+                        self.flip_zone_pose[1] - 15.0,
+                        self.flip_zone_pose[2],
+                        0.0,
+                    ]
+                else:
+                    dest_pose = [self.flip_zone_pose[0], self.flip_zone_pose[1], self.flip_zone_pose[2], 0.0]
             else:
                 dest_pose = list(self.tier_slot_poses[action.dest_id])
             return (

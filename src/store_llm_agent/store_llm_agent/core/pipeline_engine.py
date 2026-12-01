@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import cos, hypot, radians, sin
 from pathlib import Path
 from typing import Any, Callable
@@ -266,7 +266,9 @@ class StorePipelineEngine:
         grasp_retry_counts: dict[str, int],
     ) -> bool:
         """GRASP_FAIL 시 ScanWorkspace 재촬영 후 동일 track_id당 최대 1회만 재시도를 허용한다."""
-        if step_err != "GRASP_FAIL" or not step.track_id or step.action_type == "scan_pose":
+        if step_err != "GRASP_FAIL" or not step.track_id or step.action_type in (
+            "scan_pose", "scan_inbound_pose", "scan_flip_pose", "scan_front_pose",
+        ):
             return False
         if grasp_retry_counts.get(step.track_id, 0) >= 1:
             return False
@@ -285,6 +287,8 @@ class StorePipelineEngine:
         if not skip_pose_move:
             if zone in ("shelf_front", "front"):
                 pose_action = "scan_front_pose"
+            elif zone == "flip_zone":
+                pose_action = "scan_flip_pose"
             elif zone.startswith("inbound"):
                 pose_action = "scan_inbound_pose"
             else:
@@ -1087,8 +1091,10 @@ class StorePipelineEngine:
         exceeded_loops = True
         skip_next_scan_pose = False
         staged_flip = False
-        staged_flip_done = False
+        staged_flip_attempts = 0
+        max_staged_flip_attempts = 2
         staged_flip_recentered = False
+        staged_flip_post_pullout = False
         staged_slot = None
         resume_inbound = False
         closeup_cache: dict[tuple[str, int, int], tuple[str, str, str]] = {}
@@ -1101,7 +1107,7 @@ class StorePipelineEngine:
             ok, _, _ = self._scan_and_sync(
                 trace,
                 zone=scan_zone,
-                run_vlm=(scan_zone != "inbound"),
+                run_vlm=(zone != "inbound"),
                 skip_pose_move=skip_next_scan_pose,
             )
             skip_next_scan_pose = False
@@ -1180,26 +1186,89 @@ class StorePipelineEngine:
             try:
                 if staged_flip:
                     product = flip_products[0]
-                    if product.is_backside or product.status == "NeedsReorientation":
-                        if staged_flip_done:
-                            trace.message = f"Flip Zone에서 '{product.name or product.track_id}'을(를) 뒤집은 뒤에도 앞면을 확인하지 못했습니다."
+                    # 아직 1회도 뒤집기(reorient)를 수행하지 않았는데 재정렬(pick_place) 직후 YOLO가
+                    # 뒷면을 앞면으로 오탐한 경우에도 뒤집기를 건너뛰지 않도록 강제 유지한다.
+                    needs_flip_now = (
+                        staged_flip_attempts == 0
+                        or product.is_backside
+                        or product.status == "NeedsReorientation"
+                    )
+                    if needs_flip_now:
+                        if staged_flip_attempts == 0 and not (product.is_backside or product.status == "NeedsReorientation"):
+                            product = replace(product, is_backside=True, status="NeedsReorientation")
+                            world_state = world_state.replace_product(product)
+                            self._log(
+                                trace,
+                                f"[FLIP_BACK_KEEP] 미반전 상태({product.track_id}) 앞면 오탐 무시 → 1차 뒤집기 유지",
+                            )
+                        if staged_flip_attempts >= max_staged_flip_attempts:
+                            trace.message = (
+                                f"Flip Zone에서 '{product.name or product.track_id}'을(를) "
+                                f"{staged_flip_attempts}회 뒤집은 뒤에도 앞면을 확인하지 못했습니다."
+                            )
                             return trace
-                        # Flip Zone 재스캔 결과 안착 위치가 뒤집기 중심에서 45mm 초과 밀렸거나 20° 초과 틀어졌으면
-                        # 재스캔 좌표 기준으로 1회 정중앙 재정렬 후 뒤집는다.
+                        if staged_flip_attempts > 0:
+                            # 직전 뒤집기에서 아직 뒷면이면 Flip Zone 중심 재정렬 후 다시 뒤집기를 허용한다.
+                            reorient_counts.pop(product.track_id, None)
+                            world_state = self.domain.build_world_state(
+                                snap,
+                                reorient_counts=reorient_counts,
+                                buffer_stack=buffer_stack,
+                            )
+                            flip_products = [p for p in world_state.products if p.location == "flip_zone"]
+                            product = flip_products[0]
+                            self._log(
+                                trace,
+                                f"[FLIP_RETRY] '{product.name or product.track_id}' 아직 뒷면 → "
+                                f"재정렬·재뒤집기 ({staged_flip_attempts + 1}/{max_staged_flip_attempts}회차)",
+                            )
+                        # Flip Zone 재스캔 결과 진열대(tier_2/tier_3) 근처에 붙었거나 중심에서 크게 밀렸으면
+                        # 진열대와 충분한 여유가 있는 바깥쪽 작업 공간으로 먼저 빼거나 정중앙 재정렬 후 뒤집는다.
                         fz_pose = self.domain.flip_zone_pose
-                        if fz_pose is not None and product.pose_valid and not staged_flip_recentered:
-                            dist_fz = hypot(product.pose[0] - fz_pose[0], product.pose[1] - fz_pose[1])
+                        is_postick_prod = product.execution_category == "postick"
+                        if fz_pose is not None and product.pose_valid and not staged_flip_recentered and not product.is_drink:
+                            # 포스틱은 2·3단 진열대 간섭 회피와 하단 시야 확보를 함께 만족하는 (-25mm X, -15mm Y)에서 뒤집는다.
+                            safe_fz = (
+                                [fz_pose[0] - 25.0, fz_pose[1] - 15.0, fz_pose[2], 0.0]
+                                if is_postick_prod
+                                else [fz_pose[0], fz_pose[1], fz_pose[2], 0.0]
+                            )
+                            dist_fz = hypot(product.pose[0] - safe_fz[0], product.pose[1] - safe_fz[1])
                             yaw_skew = abs(((product.pose[3] + 90.0) % 180.0) - 90.0)
-                            if dist_fz > 45.0 or (not product.is_drink and yaw_skew > 20.0):
+                            shelf_crowded = (
+                                product.pose[0] > 310.0
+                                or (is_postick_prod and product.pose[0] > 285.0 and product.pose[1] > 40.0)
+                            )
+                            # 질소 봉지(포스틱)는 중앙을 누르는 상면 드래그(nudge_from_wall)를 금지하고
+                            # 평평한 코너 파지(pick_place)로만 안전하게 바깥쪽으로 뺀다.
+                            dist_limit = 85.0 if is_postick_prod else 45.0
+                            yaw_limit = 25.0 if is_postick_prod else 20.0
+                            if shelf_crowded and not is_postick_prod and product.pose[0] > 315.0:
+                                staged_flip_recentered = True
+                                pull_step = RobotActionStep(
+                                    action_type="nudge_from_wall",
+                                    track_id=product.track_id,
+                                    product_category=product.execution_category,
+                                    target_pose=list(product.pose),
+                                    dest_pose=safe_fz,
+                                    reason="진열대 간섭 회피: 작업대 바깥쪽 여유 공간으로 끌어내기",
+                                )
+                                ok_pull, err_pull = self._run_step(trace, pull_step)
+                                if ok_pull:
+                                    self._log(trace, f"[FLIP_SHELF_PULLOUT] {product.track_id} 드래그 완료 → 재스캔")
+                                    trace.cycles.append(cycle_info)
+                                    continue
+                                self._log(trace, f"[FLIP_SHELF_PULLOUT_SKIP] ({err_pull})")
+                            elif shelf_crowded or dist_fz > dist_limit or (not product.is_drink and yaw_skew > yaw_limit):
                                 staged_flip_recentered = True
                                 recenter_step = RobotActionStep(
                                     action_type="pick_place",
                                     track_id=product.track_id,
                                     product_category=product.execution_category,
                                     target_pose=list(product.pose),
-                                    dest_pose=[fz_pose[0], fz_pose[1], fz_pose[2], 0.0],
+                                    dest_pose=safe_fz,
                                     reason=(
-                                        f"Flip Zone 재스캔 기준 정중앙 재정렬 "
+                                        f"Flip Zone 진열대 여유 위치 재정렬 "
                                         f"(편차 {dist_fz:.0f}mm, {yaw_skew:.0f}°)"
                                     ),
                                 )
@@ -1218,6 +1287,38 @@ class StorePipelineEngine:
                             reason=f"Flip Zone 안착 자세로 '{product.name or product.track_id}' 180° 뒤집기",
                         )
                     else:
+                        # 뒤집기 직후 2·3단 진열대 바로 앞에 붙어 픽업·선회 공간이 좁으면
+                        # 먼저 바깥쪽 여유 공간으로 뺀 뒤 재스캔해 진열대로 안전 이송한다.
+                        # 포스틱은 질소 봉지 중앙 압박 방지를 위해 nudge_from_wall 대신 코너 pick_place를 사용한다.
+                        fz_pose = self.domain.flip_zone_pose
+                        is_postick_prod = product.execution_category == "postick"
+                        post_shelf_crowded = (
+                            fz_pose is not None
+                            and product.pose_valid
+                            and not staged_flip_post_pullout
+                            and (
+                                product.pose[0] > 315.0
+                                or (is_postick_prod and product.pose[0] > 295.0 and product.pose[1] > 80.0)
+                            )
+                        )
+                        if post_shelf_crowded:
+                            staged_flip_post_pullout = True
+                            pull_dest = [fz_pose[0] - 25.0, fz_pose[1] - 15.0, fz_pose[2], 0.0]
+                            pull_action = "pick_place" if is_postick_prod else "nudge_from_wall"
+                            pull_step = RobotActionStep(
+                                action_type=pull_action,
+                                track_id=product.track_id,
+                                product_category=product.execution_category,
+                                target_pose=list(product.pose),
+                                dest_pose=pull_dest,
+                                reason="뒤집기 후 진열대 간섭 회피: 바깥쪽 여유 공간으로 이동",
+                            )
+                            ok_pull, err_pull = self._run_step(trace, pull_step)
+                            if ok_pull:
+                                self._log(trace, f"[FLIP_POST_PULLOUT] {product.track_id} 바깥쪽 이동 → 재스캔")
+                                trace.cycles.append(cycle_info)
+                                continue
+                            self._log(trace, f"[FLIP_POST_PULLOUT_SKIP] ({err_pull})")
                         slot = self._resolve_flip_target_slot(
                             product, snap["catalog"], parsed, staged_slot, world_state,
                         )
@@ -1390,7 +1491,8 @@ class StorePipelineEngine:
                     checkout_fulfilled += 1
                 elif sym_act.action_type == "reorient":
                     if staged_flip:
-                        staged_flip_done = True
+                        staged_flip_attempts += 1
+                        staged_flip_recentered = False
                     reorient_counts[sym_act.track_id] = reorient_counts.get(sym_act.track_id, 0) + 1
                     if step.product_category == "drink_standing":
                         skip_next_scan_pose = True
@@ -1404,8 +1506,9 @@ class StorePipelineEngine:
                 if zone == "inbound" and sym_act.action_type == "pick_place" and prod:
                     if sym_act.dest_id == "flip_zone" and sym_act.needs_rescan:
                         staged_flip = True
-                        staged_flip_done = False
+                        staged_flip_attempts = 0
                         staged_flip_recentered = False
+                        staged_flip_post_pullout = False
                         staged_slot = next((
                             sg.target for sg in task_spec.subgoals
                             if sg.track_id == prod.track_id and sg.goal_type == "on_tier_slot"
@@ -1487,7 +1590,10 @@ class StorePipelineEngine:
         else:
             work_actions = [
                 a for a in trace.executed_actions
-                if a.action_type not in ("scan_pose", "home", "closeup_inspect")
+                if a.action_type not in (
+                    "scan_pose", "scan_inbound_pose", "scan_flip_pose", "scan_front_pose",
+                    "home", "closeup_inspect",
+                )
             ]
             if not work_actions:
                 trace.message = "매대 검수를 완료했습니다. (폐기·뒤집기 대상 없음)"
@@ -1503,7 +1609,10 @@ class StorePipelineEngine:
         details = [
             a.reason.strip()
             for a in actions
-            if a.action_type not in ("scan_pose", "home", "closeup_inspect") and a.reason.strip()
+            if a.action_type not in (
+                "scan_pose", "scan_inbound_pose", "scan_flip_pose", "scan_front_pose",
+                "home", "closeup_inspect",
+            ) and a.reason.strip()
         ]
         if not details:
             return prefix
