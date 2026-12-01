@@ -41,6 +41,7 @@ from store_vision.core.coordinate_math import (
 from store_vision.core.contamination_detector import ContaminationDetector
 from store_vision.core.depth_layer import assign_depth_layers
 from store_vision.core.expiration_ocr import ExpirationOcrReader, build_vlm_composite
+from store_vision.core.feature_pose import FeaturePoseEstimator, FeaturePoseResult
 from store_vision.core.vision_vlm import VlmInspector, crop_roi_bgr, resolve_vlm_status
 from store_vision.nodes.image_utils import image_msg_to_numpy
 
@@ -90,6 +91,7 @@ class PerceptionNode(Node):
             model=self._vlm_model, timeout_sec=self._vlm_timeout
         )
         self.contam_detector = ContaminationDetector(ref_dir=config_dir / 'ref_images')
+        self.feature_pose = FeaturePoseEstimator(ref_dir=config_dir / 'ref_images')
         self.ocr_reader = ExpirationOcrReader()
         self._layer_gap_mm = param('layer_gap_mm').value
         self._pose_timeout = param('robot_pose_timeout_sec').value
@@ -385,15 +387,24 @@ class PerceptionNode(Node):
                 )
             )
             u0, v0 = u, v
+            feat_res: FeaturePoseResult | None = None
             if inbound_scan or display_align_scan:
                 # 3단 빼빼로는 진한 초록 상자라 선반 끝 뎁스 낙차 대신 LAB 컬러 실루엣으로 회전각을 정확히 추출한다.
                 use_color = color if (inbound_scan or display_pepero_scan) else None
-                u, v, yaw = self._refine_pose_from_depth_silhouette(
-                    depth, bbox, depth_mm, u, v, yaw,
-                    color=use_color,
-                    mode=mode, fx=fx,
-                    debug_canvas=debug_img,
-                )
+                if use_color is not None and getattr(self, 'feature_pose', None) is not None:
+                    fu, fv, fyaw, feat_res = PerceptionNode._refine_pose_from_feature_matching(
+                        self, use_color, bbox, depth_mm, u, v, yolo_cls,
+                        mode=mode, fx=fx,
+                    )
+                if feat_res is not None and feat_res.matched:
+                    u, v, yaw = fu, fv, fyaw
+                else:
+                    u, v, yaw = self._refine_pose_from_depth_silhouette(
+                        depth, bbox, depth_mm, u, v, yaw,
+                        color=use_color,
+                        mode=mode, fx=fx,
+                        debug_canvas=debug_img,
+                    )
             ref_depth_mm = depth_mm
             if inbound_scan and mode in ('pepero', 'postick'):
                 r_col, r_row = int(round(u)), int(round(v))
@@ -409,11 +420,17 @@ class PerceptionNode(Node):
                 yaw, t_base2gripper, self._t_gripper2camera, directed=(mode is not None),
             )
             if inbound_scan and hasattr(self, 'get_logger'):
+                feat_note = (
+                    f' feat=({feat_res.matched_ref},rot={feat_res.rotation_deg:.1f},'
+                    f'inliers={feat_res.inliers},upright={feat_res.is_upright})'
+                    if (feat_res is not None and feat_res.matched)
+                    else ''
+                )
                 self.get_logger().info(
                     f'[INBOUND_DET] cls={yolo_cls} conf={confidence:.2f} bbox={bbox} '
                     f'uv=({u0:.1f},{v0:.1f})->({u:.1f},{v:.1f}) depth={depth_mm:.1f}mm '
                     f'ref_depth={ref_depth_mm:.1f}mm yaw={yaw:.1f} -> '
-                    f'base={[round(x, 1) for x in p_base.tolist()]} rz={base_rz}'
+                    f'base={[round(x, 1) for x in p_base.tolist()]} rz={base_rz}{feat_note}'
                 )
                 if debug_img is not None:
                     cv2.rectangle(debug_img, (x1, y1), (x2, y2), (255, 180, 0), 2)
@@ -580,6 +597,56 @@ class PerceptionNode(Node):
         response.success = True
         response.error_code = 'OK'
         return response
+
+    def _refine_pose_from_feature_matching(
+        self,
+        color: np.ndarray | None,
+        bbox: list[int],
+        depth_mm: float,
+        u0: float,
+        v0: float,
+        yolo_cls: str,
+        *,
+        mode: str | None = None,
+        fx: float | None = None,
+    ) -> tuple[float, float, float, FeaturePoseResult | None]:
+        """정면 레퍼런스 특징점 매칭으로 360° 회전각과 파지 중심을 추정한다."""
+        feature_pose = getattr(self, 'feature_pose', None)
+        if feature_pose is None or color is None or color.size == 0:
+            return u0, v0, 0.0, None
+        h_img, w_img = color.shape[:2]
+        x1, y1, x2, y2 = bbox
+        bw, bh = x2 - x1, y2 - y1
+        if bw < 20 or bh < 20:
+            return u0, v0, 0.0, None
+        pad = max(12, int(0.10 * max(bw, bh)))
+        px1, py1 = max(0, x1 - pad), max(0, y1 - pad)
+        px2, py2 = min(w_img, x2 + pad), min(h_img, y2 + pad)
+        if py2 - py1 < 20 or px2 - px1 < 20:
+            return u0, v0, 0.0, None
+
+        res = feature_pose.estimate_from_crop(color[py1:py2, px1:px2], yolo_cls)
+        if not res.matched:
+            return u0, v0, 0.0, res
+
+        major_angle = 90.0 + res.rotation_deg
+        u_ref, v_ref = u0, v0
+        if res.center_uv_roi is not None:
+            cand_u = float(px1 + res.center_uv_roi[0])
+            cand_v = float(py1 + res.center_uv_roi[1])
+            if abs(cand_u - u0) <= 0.25 * bw and abs(cand_v - v0) <= 0.25 * bh:
+                u_ref, v_ref = cand_u, cand_v
+
+        if mode in ('pepero', 'bottle') and fx is not None and depth_mm > 0:
+            shift_mm = 30.0 if mode == 'pepero' else 28.0
+            rad = np.deg2rad(major_angle)
+            u_ref += (shift_mm * fx / depth_mm) * float(np.cos(rad))
+            v_ref += (shift_mm * fx / depth_mm) * float(np.sin(rad))
+
+        normalize = normalize_rz_360_deg if mode is not None else normalize_rz_deg
+        rz = round(normalize(major_angle + 90.0), 2)
+        yaw = 180.0 if (mode is not None and rz == -180.0) else rz
+        return u_ref, v_ref, yaw, res
 
     @staticmethod
     def _refine_pose_from_depth_silhouette(

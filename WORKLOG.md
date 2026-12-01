@@ -2043,3 +2043,17 @@
   - 전체 4개 패키지 `pytest`: **598 passed in 48.66s** (0 failed).
   - `colcon build --symlink-install`: **7 packages finished [4.02s]**.
 - **남은 TODO**: 없음.
+
+
+## [2026-12-01 19:47] 2-A 특징점 매칭 기반 360° 회전각·순방향 추정 구현
+
+- **목적 / 배경**: 세그멘테이션 모델·추가 학습 없이 정면으로 놓여 있으나 평면상 회전된 상품(빼빼로·포스틱·토마토주스)의 연속 회전 각도와 0°/180° 방향성을 정확히 판별해 파지 각도 정확도를 높임.
+- **담당 역할**: Codex 위임 시도 중 환경 샌드박스(`bwrap: Operation not permitted`) 오류로 차단되어, Antigravity가 직접 설계·구현·단위 테스트 검증까지 수행.
+- **변경 파일 및 핵심 내용**:
+  - [feature_pose.py](file:///home/ms-04/store_ws/src/store_vision/store_vision/core/feature_pose.py): `FeaturePoseEstimator` 및 `FeaturePoseResult` 신설 (`SIFT` 우선 / `AKAZE`·`ORB` fallback, CLAHE 대비 보정, 알파 마스크 지원, `knnMatch` + Lowe's ratio test + `cv2.estimateAffinePartial2D` RANSAC으로 360° 회전각 `rotation_deg`, `is_upright`, 스케일·중심 투영 좌표 추정).
+  - [perception_node.py](file:///home/ms-04/store_ws/src/store_vision/store_vision/nodes/perception_node.py): `__init__`에 `self.feature_pose` 초기화 및 `_refine_pose_from_feature_matching()` 추가. `inbound_scan`/`display_align_scan`에서 특징점 매칭 성공 시 360° 파지 각도·바닥 방향 오프셋 적용, 실패 시 기존 `_refine_pose_from_depth_silhouette()`로 안전 fallback.
+  - [test_vision_core.py](file:///home/ms-04/store_ws/src/store_vision/tests/test_vision_core.py): 합성 회전/스케일 테스트, 미등록/단색/노이즈 거부 테스트, 실제 `config/ref_images/` 3종(`pepero_almond_front`, `postick_front`, `drink_front`) 회전 복원 테스트, `PerceptionNode._refine_pose_from_feature_matching` 연동/fallback 테스트 4건 추가.
+- **테스트 / 리뷰 결과**:
+  - `pytest -v src/store_vision/tests/test_vision_core.py`: **117 passed in 1.57s** (신규 4건 포함 전체 통과).
+  - `codex exec review --uncommitted`: Codex Linux 샌드박스(`bwrap` user namespace 제한)로 실행 차단됨(직접 `git status` 및 전체 테스트로 검수 대체).
+- **남은 TODO**: 실물 카메라/로봇 환경에서 `inbound` 및 `display` 스캔 시 `/tmp/inbound_det_debug.jpg` 및 `[INBOUND_DET]` 로그(`feat=...`)로 `min_inliers` 실측 튜닝.
