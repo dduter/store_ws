@@ -132,7 +132,9 @@ def test_measured_product_overrides(planner):
     drink = planner.plan_grasp("drink_front")
     assert drink.category == "drink"
     assert drink.reorient_mode == "camera_orbit_scan"
-    assert planner.plan_grasp("ciga") == planner.plan_grasp("cigarette_mock")
+    ciga_plan = planner.plan_grasp("ciga")
+    assert ciga_plan == planner.plan_grasp("cigarette_mock")
+    assert (ciga_plan.grasp_width_mm, ciga_plan.grasp_force_n) == (57.0, 3.0)
 
 
 @pytest.mark.parametrize("offset", [0, -1, float("nan"), float("inf"), "invalid"])

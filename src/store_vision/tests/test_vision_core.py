@@ -339,8 +339,8 @@ def test_perception_node_scan_split_stages():
     ('postick_front', 'postick_front', 'snack_bag', 0.0),
     ('drink_front', 'drink_front', 'bottle', 20.0),
     ('product_back', 'product_back', 'product_back', 40.0),
-    ('ciga', 'ciga', 'ciga', 15.0),
-    ('cigarette_mock', 'ciga', 'ciga', 15.0),
+    ('ciga', 'ciga', 'ciga', 57.0),
+    ('cigarette_mock', 'ciga', 'ciga', 57.0),
 ])
 def test_real_catalog(key, canonical, category, width):
     item = lookup_catalog(load_catalog_index(CONFIG / 'products_catalog.yaml'), key)

@@ -1903,3 +1903,30 @@
   - `pytest -q src/store_web_ui/tests/test_web_ui.py src/store_vision/tests/test_vision_core.py`: **129 passed in 2.09s**.
   - `yolo-detection` 도커 이미지 재빌드·기동 및 `CYCLONEDDS_URI=file:///home/ms-04/store_ws/config/cyclonedds.xml` 통일 기동 후 `/yolo_docker_node`·`/webcam_node`·`/web_ui_node`·`/remote_node` 연결 및 `webcam live: True (15.8 FPS)`, `vest live: True (source: vision)` 확인.
 - **남은 TODO**: 실제 형광조끼를 카메라에 비춰 바운딩박스 표시 및 비밀번호 게이트 자동 오픈 확인.
+
+
+## [2026-12-01 11:27] 모형 담배(`ciga`) 그리퍼 파지 폭·힘 설정 변경
+
+- **목적 / 배경**: 모형 담배(`ciga`) 파지 시 그리퍼 폭을 `57.0 mm`, 잡는 힘을 RG2 최소 힘 `3.0 N`으로 설정하기 위해 중앙 상품 카탈로그와 관련 단위 테스트를 갱신함.
+- **담당 역할**: Antigravity 직접 수정 및 단위 테스트 검증 (`codex exec review --uncommitted`는 샌드박스 bubblewrap/Git 접근 제한으로 직접 diff 검수로 대체).
+- **변경 파일 및 핵심 내용**:
+  - [products_catalog.yaml](file:///home/ms-04/store_ws/config/products_catalog.yaml): `categories.ciga`, `categories.cigarette_mock`, `products.ciga`의 `grasp_width_mm`을 `57.0`, `grasp_force_n`을 `3.0`으로 설정 (`GraspPlanner`의 `aliases.ciga: "cigarette_mock"` 경로와 `catalog_utils.lookup_catalog` 경로 모두 일관 적용).
+  - [test_vision_core.py](file:///home/ms-04/store_ws/src/store_vision/tests/test_vision_core.py): `test_real_catalog`의 `ciga` / `cigarette_mock` 기대 파지 폭을 `57.0`으로 갱신.
+  - [test_grasp_planner.py](file:///home/ms-04/store_ws/src/store_robot_control/tests/test_grasp_planner.py): `test_measured_product_overrides`에서 `ciga` 계획의 `(grasp_width_mm, grasp_force_n) == (57.0, 3.0)` 검증 추가.
+- **테스트 / 리뷰 결과**:
+  - `source /home/ms-04/store_ws/install/setup.bash && pytest /home/ms-04/store_ws/src/store_vision/tests/test_vision_core.py -q`: **87 passed in 0.67s**.
+  - `cd /home/ms-04/store_ws/src/store_robot_control && pytest tests/test_grasp_planner.py -q`: **36 passed in 0.28s**.
+  - `codex exec review --uncommitted`: 샌드박스 bubblewrap 제한으로 Git 트리 접근 불가 → `git diff` 직접 검수 완료.
+- **남은 TODO**: 없음.
+
+
+## [2026-12-01 11:31] 모형 담배(`ciga`) 실측 치수(`60 × 90 × 2.2 mm`) 반영
+
+- **목적 / 배경**: [products_catalog.yaml](file:///home/ms-04/store_ws/config/products_catalog.yaml)의 `products.ciga` 항목에 실측 정면+두께 치수를 추가함.
+- **담당 역할**: Antigravity 직접 수정 및 단위 테스트 검증.
+- **변경 파일 및 핵심 내용**:
+  - [products_catalog.yaml](file:///home/ms-04/store_ws/config/products_catalog.yaml): `products.ciga`에 `size_mm: 60.0`, `width_mm: 60.0`, `height_mm: 90.0`, `depth_mm: 2.2` 추가.
+- **테스트 / 리뷰 결과**:
+  - `source /home/ms-04/store_ws/install/setup.bash && pytest /home/ms-04/store_ws/src/store_vision/tests/test_vision_core.py -q`: **87 passed in 0.67s**.
+  - `cd /home/ms-04/store_ws/src/store_robot_control && pytest tests/test_grasp_planner.py -q`: **36 passed in 0.27s**.
+- **남은 TODO**: 없음.

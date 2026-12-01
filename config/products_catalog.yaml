@@ -56,16 +56,16 @@ categories:
   # Special non-retail task category (ciga + cigarette_mock 호환 유지)
   ciga:
     display_name: "모형 담배 (후순위 원격)"
-    grasp_width_mm: 15.0
+    grasp_width_mm: 57.0
     open_width_mm: 80.0
-    grasp_force_n: 15.0
+    grasp_force_n: 3.0
     grasp_depth_offset_mm: 15.0
     reorient_mode: "none"
   cigarette_mock:
     display_name: "모형 담배 (후순위 원격)"
-    grasp_width_mm: 15.0
+    grasp_width_mm: 57.0
     open_width_mm: 80.0
-    grasp_force_n: 15.0
+    grasp_force_n: 3.0
     grasp_depth_offset_mm: 15.0
     reorient_mode: "none"
   drink_standing:
@@ -193,7 +193,14 @@ products:
     brand: "기타"
     color: "하양"
     taste: "무맛"
+    # 실측 정면+두께 치수: 60 x 90 x 2.2 mm
+    size_mm: 60.0
+    width_mm: 60.0
+    height_mm: 90.0
+    depth_mm: 2.2
     requires_remote_auth: true
+    grasp_width_mm: 57.0
+    grasp_force_n: 3.0
 
 # 비전 YOLO 확정 클래스명 <-> 카탈로그 정규 키 별칭 매핑
 aliases:
