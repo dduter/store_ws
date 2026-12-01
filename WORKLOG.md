@@ -1856,3 +1856,50 @@
   - `pytest -q src/store_llm_agent/tests/test_voice_stt.py`: **3 passed** (0.36s).
   - `git diff --check`: 통과.
 - **남은 TODO**: 없음.
+
+
+## [2026-12-01 10:19] `store_web_ui` `@mediapipe/tasks-vision` `HandLandmarker` 웹캠 손 스켈레톤 제어 및 `/ws/remote/hand_cmd` 구현
+
+- **목적 / 배경**: `store_web_ui` 관리자 원격 조작 화면에서 기존 버튼 조그 외에 브라우저 웹캠 기반 실시간 손 21개 관절 스켈레톤 추종 제어(`@mediapipe/tasks-vision` `HandLandmarker`)와 저지연 WebSocket 명령 전송을 지원하기 위함.
+- **담당 역할**: Codex 위임(`codex exec -s workspace-write`) 시도 시 컨테이너 `bwrap` 샌드박스 오류(`RTM_NEWADDR: Operation not permitted`)가 발생해 Antigravity가 직접 구현·검증 수행.
+- **변경 파일 및 핵심 내용**:
+  - [server.py](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/server.py): `validate_and_publish_hand_cmd()` 공통 헬퍼 추출 및 `@app.websocket("/ws/remote/hand_cmd")` 추가(토큰·원격모드·비상정지 검증 및 스트리밍 중 연결 해제 시 자동 `stop=True` 발행).
+  - [web_ui_node.py](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/web_ui_node.py): 외부 PC 브라우저 `getUserMedia` 허용을 위한 선택적 HTTPS 파라미터(`use_https`, `ssl_certfile`, `ssl_keyfile`, 기본 `use_https=False`) 추가.
+  - [index.html](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/static/index.html), [style.css](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/static/style.css), [app.js](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/static/app.js): `#controls` 내부에 `웹캠 손 스켈레톤 제어` 패널 추가, `@mediapipe/tasks-vision@0.10.18` `HandLandmarker`(GPU→CPU 폴백) 지연 로드, 미러링 캔버스 21점 스켈레톤·방향 화살표·데드존/Z모드 가이드 렌더링, `hand_client.py`와 동일한 XY/Z/그리퍼 제스처 매핑 및 ~15Hz WebSocket 전송(POST 폴백 포함).
+  - [test_web_ui.py](file:///home/ms-04/store_ws/src/store_web_ui/tests/test_web_ui.py): `test_hand_cmd_websocket`, `test_hand_teleop_ui_elements_present` 추가.
+- **테스트 / 리뷰 결과**:
+  - `PYTHONPATH=/home/ms-04/yolo_venv/lib/python3.12/site-packages:$PYTHONPATH python3 -m pytest -v src/store_web_ui/tests/test_web_ui.py`: **41 passed in 1.61s**.
+  - `node --check src/store_web_ui/store_web_ui/static/app.js`: `JS_SYNTAX_OK`, `git diff --check` 통과.
+  - `colcon build --symlink-install --packages-select store_web_ui`: 성공 (`1.50s`).
+  - `codex exec review --uncommitted`: `bwrap` 샌드박스 제한으로 미실행.
+- **남은 TODO**: 실제 브라우저에서 관리자 원격 모드 활성화 후 웹캠 손 스켈레톤 동작 및 `remote_node` 실기 연동 확인.
+
+
+## [2026-12-01 10:37] `store_web_ui` 키오스크/관리자 URL 분리(`?view=kiosk`/`admin`), 형광조끼 인증 게이트 및 좌측 RealSense · 우측 MediaPipe 배치
+
+- **목적 / 배경**: 아이패드(고객 키오스크)와 로봇 PC(직원·관리자 관제)를 단일 웹 UI 서버로 분리 운용하고, 관리자 화면 진입 시 형광조끼 인식 → 비밀번호 인증 → 좌측 RealSense / 우측 MediaPipe 손 스켈레톤 화면 흐름을 적용함.
+- **담당 역할**: Antigravity 단독 수정·검증 (Codex `bwrap` 샌드박스 제한 유지).
+- **변경 파일 및 핵심 내용**:
+  - [index.html](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/static/index.html), [style.css](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/static/style.css): `#admin-gate`(형광조끼 인식용 매장 웹캠 1개 + 조끼 인식 시 관리자 비밀번호 인증 박스) 및 `#admin-workspace`(좌측 `RealSense Eye-in-Hand`, 우측 `MediaPipe 손 제어 · 관리자 원격 조작`) 구성.
+  - [app.js](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/static/app.js): `?view=kiosk` (상단 탭 숨김, 고객 화면 고정) / `?view=admin` 지원, `syncAdminGate()` 및 `submitRemoteVerify()` 공통 헬퍼 구현, `#admin-lock` 잠금 복귀 추가.
+  - [test_web_ui.py](file:///home/ms-04/store_ws/src/store_web_ui/tests/test_web_ui.py): 게이트·잠금 요소 및 `realsense < hand-canvas` 배치 검증 추가.
+- **테스트 / 리뷰 결과**:
+  - `pytest -q src/store_web_ui/tests/test_web_ui.py`: **41 passed in 1.61s**.
+  - `node --check app.js` 및 `git diff --check` 통과.
+  - `web_ui_node` 재기동 후 `http://127.0.0.1:8080/api/state` `200 OK` 확인.
+- **남은 TODO**: 실제 브라우저·아이패드에서 `?view=kiosk` / `?view=admin` 및 형광조끼 인식 → 비밀번호 인증 흐름 실물 확인.
+
+
+## [2026-12-01 10:58] `yolo_docker_node` 조끼 바운딩박스(`vest`) 발행 및 `store_web_ui` 웹캠 오버레이 연동
+
+- **목적 / 배경**: 웹 UI의 형광조끼 인식 카메라(`Store Webcam`) 화면에 `vest` 클래스 바운딩박스와 신뢰도 라벨을 실시간으로 표시하고, 도커 `yolo_docker_node`와 호스트 노드 간 `CYCLONEDDS_URI` 불일치로 형광조끼 상태가 `미연결`로 뜨던 문제를 해결함.
+- **담당 역할**: Antigravity 단독 수정·빌드·검증.
+- **변경 파일 및 핵심 내용**:
+  - [yolo_docker_node.py](file:///home/ms-04/store_ws/docker/vision_ws/store_yolo_docker/store_yolo_docker/yolo_docker_node.py): `on_webcam_image()`에서 `/store/vision/vest_detected` JSON에 `boxes` (`class_name`, `conf`, `bbox_px`) 배열 포함.
+  - [state_store.py](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/core/state_store.py): `parse_vest_boxes()` 및 `_draw_detection_boxes()` 추가, `ros_image_to_jpeg(..., boxes=...)`로 바운딩박스+라벨 렌더링 지원.
+  - [web_ui_node.py](file:///home/ms-04/store_ws/src/store_web_ui/store_web_ui/web_ui_node.py): `_on_vest_detected()`에서 최신 `vest` 박스를 저장하고 1.5초 이내 유효 박스를 `/stream/webcam` 프레임에 오버레이.
+  - [test_web_ui.py](file:///home/ms-04/store_ws/src/store_web_ui/tests/test_web_ui.py): `test_parse_vest_boxes_and_draw_overlay` 추가.
+- **테스트 / 리뷰 결과**:
+  - `pytest -q src/store_web_ui/tests/test_web_ui.py src/store_vision/tests/test_vision_core.py`: **129 passed in 2.09s**.
+  - `yolo-detection` 도커 이미지 재빌드·기동 및 `CYCLONEDDS_URI=file:///home/ms-04/store_ws/config/cyclonedds.xml` 통일 기동 후 `/yolo_docker_node`·`/webcam_node`·`/web_ui_node`·`/remote_node` 연결 및 `webcam live: True (15.8 FPS)`, `vest live: True (source: vision)` 확인.
+- **남은 TODO**: 실제 형광조끼를 카메라에 비춰 바운딩박스 표시 및 비밀번호 게이트 자동 오픈 확인.

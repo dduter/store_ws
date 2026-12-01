@@ -1,4 +1,5 @@
 import json
+import math
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass
@@ -27,6 +28,33 @@ def parse_vest_payload(raw: str) -> tuple[bool, float, str]:
         confidence = 0.0
     source = payload.get("source")
     return payload["detected"], float(confidence), source if isinstance(source, str) and source else "vision"
+
+
+def parse_vest_boxes(raw: str) -> list[dict]:
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return []
+    if not isinstance(payload, dict) or not isinstance(payload.get("boxes"), list):
+        return []
+    boxes = []
+    for item in payload["boxes"]:
+        if not isinstance(item, dict):
+            continue
+        coords = item.get("bbox_px")
+        if not isinstance(coords, list) or len(coords) != 4:
+            continue
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in coords):
+            continue
+        conf = item.get("conf", 0.0)
+        conf_val = float(conf) if type(conf) in (int, float) and math.isfinite(conf) else 0.0
+        cls_name = item.get("class_name") if isinstance(item.get("class_name"), str) else "vest"
+        boxes.append({
+            "class_name": cls_name.strip() or "vest",
+            "conf": max(0.0, min(1.0, conf_val)),
+            "bbox_px": [int(round(v)) for v in coords],
+        })
+    return boxes
 
 
 class StateStore:
@@ -224,7 +252,25 @@ _ENCODINGS = {
 }
 
 
-def ros_image_to_jpeg(width, height, encoding, data, max_width=640, quality=75, *, step=None):
+def _draw_detection_boxes(image: np.ndarray, boxes: list[dict]) -> np.ndarray:
+    canvas = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
+    h, w = canvas.shape[:2]
+    for box in boxes:
+        x1, y1, x2, y2 = box["bbox_px"]
+        x1, y1 = max(0, min(w - 1, x1)), max(0, min(h - 1, y1))
+        x2, y2 = max(0, min(w - 1, x2)), max(0, min(h - 1, y2))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), (106, 235, 172), 2)
+        label = f"{box['class_name']} {box['conf'] * 100:.0f}%"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+        ty = max(th + 6, y1)
+        cv2.rectangle(canvas, (x1, ty - th - 6), (min(w - 1, x1 + tw + 8), ty), (106, 235, 172), -1)
+        cv2.putText(canvas, label, (x1 + 4, ty - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (10, 17, 27), 2, cv2.LINE_AA)
+    return canvas
+
+
+def ros_image_to_jpeg(width, height, encoding, data, max_width=640, quality=75, *, step=None, boxes=None):
     if min(width, height, max_width) <= 0 or encoding not in _ENCODINGS:
         return None
     channels, conversion = _ENCODINGS[encoding]
@@ -242,6 +288,8 @@ def ros_image_to_jpeg(width, height, encoding, data, max_width=640, quality=75, 
             image = image.reshape(height, width, channels)
         if conversion is not None:
             image = cv2.cvtColor(image, conversion)
+        if boxes:
+            image = _draw_detection_boxes(image, boxes)
         if width > max_width:
             image = cv2.resize(
                 image, (max_width, max(1, round(height * max_width / width))),

@@ -172,11 +172,23 @@ class YoloDockerNode(Node):
         except Exception as exc:
             self.get_logger().warning(f'웹캠 조끼 추론 실패: {exc}')
             return
-        confidence = max(result.boxes.conf.tolist(), default=0.0) if result.boxes is not None else 0.0
+        boxes = []
+        confidence = 0.0
+        if result.boxes is not None:
+            for box in result.boxes:
+                conf = float(box.conf[0].item())
+                cls_id = int(box.cls[0].item())
+                cls_name = str(self.vest_model.names.get(cls_id, cls_id))
+                if conf > confidence:
+                    confidence = conf
+                if conf >= self._vest_conf_threshold:
+                    x1, y1, x2, y2 = [int(round(v)) for v in box.xyxy[0].tolist()]
+                    boxes.append({'class_name': cls_name, 'conf': conf, 'bbox_px': [x1, y1, x2, y2]})
         payload = {
             'detected': confidence > 0.0 and confidence >= self._vest_conf_threshold,
             'confidence': float(confidence),
             'source': 'vision',
+            'boxes': boxes,
         }
         self.vest_pub.publish(String(data=json.dumps(payload)))
 

@@ -7,9 +7,25 @@ const statusColors = {OK: "ok", WARN: "warn", ERROR: "error", STALE: "", NORMAL:
 let toastTimer, jogTimer, gripperTimer, pointer, inFlight, gripperInFlight, pendingStop, graphKey, logKey, inventoryKey;
 let gripperGen = 0;
 let remoteEnabled = false;
-let remoteToken = null;
+let remoteToken = sessionStorage.getItem("remoteToken") || null;
 let previousMode;
+let adminUnlocked = sessionStorage.getItem("adminUnlocked") === "1";
+let manualAuthOpen = false;
+let lastVestDetected = false;
+let vestLatched = false;
+const requestedView = new URLSearchParams(location.search).get("view");
 const viewNames = ["customer", "admin"];
+
+function syncAdminGate(vestDetected = lastVestDetected) {
+  lastVestDetected = Boolean(vestDetected);
+  if (lastVestDetected) vestLatched = true;
+  byId("admin-gate").hidden = adminUnlocked;
+  byId("admin-workspace").hidden = !adminUnlocked;
+  byId("gate-auth-box").hidden = adminUnlocked || !(vestLatched || manualAuthOpen);
+  byId("gate-auth-hint").textContent = vestLatched
+    ? "형광조끼가 인식되었습니다. 관리자 비밀번호를 입력하세요."
+    : "관리자 비밀번호를 입력하면 관리자 페이지로 이동합니다.";
+}
 
 function element(tag, value, className) {
   const node = document.createElement(tag);
@@ -185,15 +201,22 @@ function renderCustomerInventory(inventory) {
 }
 
 function render(state) {
-  if (previousMode !== state.mode && byId("auto-follow").checked) {
+  if (requestedView !== "kiosk" && previousMode !== state.mode && byId("auto-follow").checked) {
     if (state.mode === "CUSTOMER") selectView("customer");
     if (state.mode === "EMPLOYEE" || state.mode === "REMOTE") selectView("admin");
   }
   previousMode = state.mode;
   renderRemoteRequest(state.remote_request);
   renderVest(state.vest_status, state.allow_vest_simulation !== false);
+  const vestOrEmployee = Boolean(
+    state.vest_status?.detected || state.mode === "EMPLOYEE" || state.mode === "REMOTE",
+  );
+  syncAdminGate(vestOrEmployee);
   remoteEnabled = state.remote_override;
-  if (!remoteEnabled) remoteToken = null;
+  if (!remoteEnabled) {
+    remoteToken = null;
+    sessionStorage.removeItem("remoteToken");
+  }
   setBadge("mode", state.mode, "info");
   setBadge("estop-state", state.emergency_stop ? "비상 정지 중" : "비상 정지 해제됨", state.emergency_stop ? "error" : "ok");
   setBadge(
@@ -201,7 +224,10 @@ function render(state) {
     !remoteEnabled ? "비활성" : remoteToken ? "활성" : "활성 (웹 인증 필요)",
     !remoteEnabled ? "" : remoteToken ? "ok" : "warn",
   );
-  if (!remoteEnabled || !remoteToken || state.emergency_stop) stopJog(false, false);
+  if (!remoteEnabled || !remoteToken || state.emergency_stop) {
+    stopJog(false, false);
+    if (typeof stopHandCam === "function") stopHandCam(false);
+  }
   byId("controls").disabled = !remoteEnabled || !remoteToken || state.emergency_stop;
   for (const [name, camera] of Object.entries(state.cameras)) {
     setBadge(name, camera.live ? `${camera.fps.toFixed(1)} FPS` : "대기", camera.live ? "ok" : "");
@@ -237,6 +263,7 @@ function connect() {
   socket.onerror = () => socket.close();
   socket.onclose = () => {
     stopJog(false, Boolean(remoteToken), true);
+    if (typeof stopHandCam === "function") stopHandCam(false);
     byId("controls").disabled = true;
     setBadge("socket", "연결 끊김 · 재연결 중", "warn");
     setTimeout(connect, 1200);
@@ -308,18 +335,30 @@ for (const [id, stop] of [["estop", true], ["resume", false]]) {
   });
 }
 
-byId("remote-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const input = byId("admin-key");
+async function submitRemoteVerify(form, inputId, enableRemote, unlockOnGrant = false) {
+  const input = byId(inputId);
   const admin_key = input.value;
   input.value = "";
-  const enable_remote = event.submitter?.value !== "off";
-  if (!enable_remote) stopJog();
-  const buttons = [...event.currentTarget.querySelectorAll("button")];
+  if (!enableRemote) {
+    stopJog();
+    if (typeof stopHandCam === "function") stopHandCam(true);
+  }
+  const buttons = [...form.querySelectorAll("button")];
   buttons.forEach((button) => { button.disabled = true; });
   try {
-    const response = await post("/api/remote/verify", {admin_key, enable_remote});
-    if (response.granted) remoteToken = enable_remote ? (response.remote_token || null) : null;
+    const response = await post("/api/remote/verify", {admin_key, enable_remote: enableRemote});
+    if (response.granted) {
+      remoteToken = enableRemote ? (response.remote_token || null) : null;
+      if (remoteToken) sessionStorage.setItem("remoteToken", remoteToken);
+      else sessionStorage.removeItem("remoteToken");
+      if (unlockOnGrant && enableRemote) {
+        adminUnlocked = true;
+        sessionStorage.setItem("adminUnlocked", "1");
+        manualAuthOpen = false;
+        vestLatched = false;
+        syncAdminGate();
+      }
+    }
     byId("controls").disabled = !remoteEnabled || !remoteToken || byId("estop-state").classList.contains("error");
     setBadge(
       "remote-state",
@@ -329,6 +368,39 @@ byId("remote-form").addEventListener("submit", async (event) => {
     toast(response.reason || (response.granted ? "원격 모드 요청이 승인되었습니다." : "원격 모드 요청이 거절되었습니다."), !response.granted);
   } catch (error) { toast(error.message, true); }
   finally { buttons.forEach((button) => { button.disabled = false; }); }
+}
+
+byId("remote-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  submitRemoteVerify(event.currentTarget, "admin-key", event.submitter?.value !== "off", false);
+});
+
+byId("gate-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  submitRemoteVerify(event.currentTarget, "gate-admin-key", true, true);
+});
+
+byId("gate-manual-toggle").addEventListener("click", () => {
+  manualAuthOpen = !manualAuthOpen;
+  syncAdminGate();
+  if (manualAuthOpen) byId("gate-admin-key").focus();
+});
+
+byId("admin-lock").addEventListener("click", async () => {
+  if (typeof stopHandCam === "function") stopHandCam(true);
+  stopJog();
+  if (remoteToken) {
+    try {
+      await post("/api/remote/deactivate", {}, false, {"X-Remote-Token": remoteToken});
+    } catch {}
+  }
+  adminUnlocked = false;
+  manualAuthOpen = false;
+  vestLatched = false;
+  remoteToken = null;
+  sessionStorage.removeItem("adminUnlocked");
+  sessionStorage.removeItem("remoteToken");
+  syncAdminGate();
 });
 
 const hand = (command) => post(
@@ -388,7 +460,12 @@ window.addEventListener("pointerup", () => stopJog());
 window.addEventListener("pointercancel", () => stopJog());
 window.addEventListener("blur", () => stopJog());
 window.addEventListener("pagehide", () => stopJog());
-document.addEventListener("visibilitychange", () => { if (document.hidden) stopJog(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopJog();
+    if (typeof stopHandCam === "function") stopHandCam(true);
+  }
+});
 byId("step").addEventListener("input", (event) => { byId("step-value").value = `${event.target.value} px`; });
 byId("stop").addEventListener("click", () => stopJog(true));
 for (const [id, gripper_closed] of [["open", false], ["close", true]]) {
@@ -439,4 +516,349 @@ for (const [index, name] of tabs.entries()) {
     byId(`${next}-tab`).focus();
   });
 }
+const HAND_CONNECTIONS = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16],
+  [13, 17], [17, 18], [18, 19], [19, 20],
+  [0, 17],
+];
+const TASKS_VISION_ESM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs";
+const TASKS_VISION_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm";
+const HAND_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+let handLandmarkerPromise = null;
+let handCamStream = null;
+let handCamActive = false;
+let handRafId = 0;
+let handWs = null;
+let handLastSendAt = 0;
+let handLastVideoTime = -1;
+let handPrevGripperClosed = false;
+let handStopSent = false;
+let handFpsFrames = 0;
+let handFpsWindowStart = 0;
+let handCurrentFps = 0;
+
+async function ensureHandLandmarker() {
+  if (!handLandmarkerPromise) {
+    handLandmarkerPromise = (async () => {
+      const vision = await import(TASKS_VISION_ESM);
+      const fileset = await vision.FilesetResolver.forVisionTasks(TASKS_VISION_WASM);
+      try {
+        return await vision.HandLandmarker.createFromOptions(fileset, {
+          baseOptions: {modelAssetPath: HAND_MODEL_URL, delegate: "GPU"},
+          runningMode: "VIDEO",
+          numHands: 1,
+          minHandDetectionConfidence: 0.6,
+          minHandPresenceConfidence: 0.5,
+          minTrackingConfidence: 0.5,
+        });
+      } catch {
+        return await vision.HandLandmarker.createFromOptions(fileset, {
+          baseOptions: {modelAssetPath: HAND_MODEL_URL, delegate: "CPU"},
+          runningMode: "VIDEO",
+          numHands: 1,
+          minHandDetectionConfidence: 0.6,
+          minHandPresenceConfidence: 0.5,
+          minTrackingConfidence: 0.5,
+        });
+      }
+    })().catch((err) => {
+      handLandmarkerPromise = null;
+      throw err;
+    });
+  }
+  return handLandmarkerPromise;
+}
+
+function countExtendedFingers(landmarks, width, height) {
+  const wx = landmarks[0].x * width;
+  const wy = landmarks[0].y * height;
+  let extended = 0;
+  for (const tip of [8, 12, 16, 20]) {
+    const pip = tip - 2;
+    const tipDist = Math.hypot(landmarks[tip].x * width - wx, landmarks[tip].y * height - wy);
+    const pipDist = Math.hypot(landmarks[pip].x * width - wx, landmarks[pip].y * height - wy);
+    if (tipDist > pipDist * 1.15) extended += 1;
+  }
+  return extended;
+}
+
+function edgePanAxis(normVal, margin, maxCmdPx) {
+  if (normVal < margin) return -maxCmdPx * Math.min(1, (margin - normVal) / margin);
+  if (normVal > 1 - margin) return maxCmdPx * Math.min(1, (normVal - (1 - margin)) / margin);
+  return 0;
+}
+
+function computeHandCommand(mirroredLandmarks, width, height, prevGripperClosed) {
+  const edgeMargin = 0.25;
+  const zMargin = 0.30;
+  const maxCmdPx = Number(byId("step")?.value || 60);
+  const palmIndices = [0, 5, 9, 13, 17];
+  let cx = 0;
+  let cy = 0;
+  for (const idx of palmIndices) {
+    cx += mirroredLandmarks[idx].x;
+    cy += mirroredLandmarks[idx].y;
+  }
+  cx /= palmIndices.length;
+  cy /= palmIndices.length;
+
+  const extended = countExtendedFingers(mirroredLandmarks, width, height);
+  let dx = 0;
+  let dy = 0;
+  let dz = 0;
+  let gripperClosed = prevGripperClosed;
+  let mode = "XY";
+
+  if (extended === 1 || extended === 2) {
+    dz = -edgePanAxis(cy, zMargin, maxCmdPx);
+    mode = "Z";
+  } else {
+    gripperClosed = extended === 0;
+    dx = edgePanAxis(cx, edgeMargin, maxCmdPx);
+    dy = -edgePanAxis(cy, edgeMargin, maxCmdPx);
+  }
+  return {
+    command: {dx_px: dx, dy_px: dy, dz_px: dz, gripper_closed: gripperClosed, stop: false},
+    hud: {mode, extended, cx, cy, edgeMargin, zMargin},
+  };
+}
+
+function drawHandOverlay(ctx, width, height, mirroredLandmarks, hud, command) {
+  const marginX = Math.round(width * 0.25);
+  const marginY = Math.round(height * 0.25);
+  const zTop = Math.round(height * 0.30);
+  const zBot = Math.round(height * 0.70);
+  const cx = Math.round(width / 2);
+  const cy = Math.round(height / 2);
+
+  if (hud && hud.mode === "Z") {
+    ctx.strokeStyle = "#ffc16e";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, zTop);
+    ctx.lineTo(width, zTop);
+    ctx.moveTo(0, zBot);
+    ctx.lineTo(width, zBot);
+    ctx.stroke();
+    ctx.fillStyle = "#ffc16e";
+    ctx.font = "bold 16px system-ui";
+    ctx.fillText("UP (+Z)", cx - 32, Math.max(22, zTop - 8));
+    ctx.fillText("DOWN (-Z)", cx - 42, Math.min(height - 10, zBot + 22));
+  } else {
+    ctx.strokeStyle = "rgba(231, 239, 251, 0.55)";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(marginX, marginY, width - marginX * 2, height - marginY * 2);
+  }
+
+  ctx.strokeStyle = "rgba(231, 239, 251, 0.7)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(cx - 8, cy);
+  ctx.lineTo(cx + 8, cy);
+  ctx.moveTo(cx, cy - 8);
+  ctx.lineTo(cx, cy + 8);
+  ctx.stroke();
+
+  if (!mirroredLandmarks) return;
+
+  ctx.strokeStyle = "#62d8f0";
+  ctx.lineWidth = 2.5;
+  for (const [start, end] of HAND_CONNECTIONS) {
+    ctx.beginPath();
+    ctx.moveTo(mirroredLandmarks[start].x * width, mirroredLandmarks[start].y * height);
+    ctx.lineTo(mirroredLandmarks[end].x * width, mirroredLandmarks[end].y * height);
+    ctx.stroke();
+  }
+
+  for (let i = 0; i < mirroredLandmarks.length; i += 1) {
+    const px = mirroredLandmarks[i].x * width;
+    const py = mirroredLandmarks[i].y * height;
+    ctx.fillStyle = i === 8 || i === 12 ? "#6aebac" : "#e7effb";
+    ctx.beginPath();
+    ctx.arc(px, py, i === 8 || i === 12 ? 5 : 3.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const palmX = Math.round(hud.cx * width);
+  const palmY = Math.round(hud.cy * height);
+  const moving = Math.abs(command.dx_px) > 0.5 || Math.abs(command.dy_px) > 0.5 || Math.abs(command.dz_px) > 0.5;
+  ctx.strokeStyle = moving ? "#6aebac" : "#ffc16e";
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(palmX, palmY);
+  ctx.stroke();
+  ctx.fillStyle = moving ? "#6aebac" : "#ffc16e";
+  ctx.beginPath();
+  ctx.arc(palmX, palmY, 6, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function openHandWebSocket() {
+  if (handWs && (handWs.readyState === WebSocket.OPEN || handWs.readyState === WebSocket.CONNECTING)) return;
+  if (!remoteToken) return;
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  handWs = new WebSocket(`${protocol}//${location.host}/ws/remote/hand_cmd?token=${encodeURIComponent(remoteToken)}`);
+  handWs.onclose = () => { handWs = null; };
+  handWs.onerror = () => { handWs?.close(); };
+}
+
+function sendHandRealtime(command) {
+  if (!remoteEnabled || !remoteToken) return;
+  if (handWs && handWs.readyState === WebSocket.OPEN) {
+    handWs.send(JSON.stringify({...command, token: remoteToken}));
+    return "WS";
+  }
+  hand(command).catch(() => {});
+  return "HTTP";
+}
+
+function stopHandCam(sendStop = true) {
+  const wasActive = handCamActive;
+  handCamActive = false;
+  if (handRafId) {
+    cancelAnimationFrame(handRafId);
+    handRafId = 0;
+  }
+  if (sendStop && wasActive && remoteEnabled && remoteToken) {
+    sendHandRealtime(stopCommand);
+  }
+  if (handWs) {
+    try { handWs.close(); } catch {}
+    handWs = null;
+  }
+  if (handCamStream) {
+    for (const track of handCamStream.getTracks()) track.stop();
+    handCamStream = null;
+  }
+  const video = byId("hand-video");
+  if (video) video.srcObject = null;
+  const stage = byId("hand-stage");
+  if (stage) stage.hidden = true;
+  const toggle = byId("hand-cam-toggle");
+  if (toggle) toggle.textContent = "📷 웹캠 손 스켈레톤 제어 시작";
+  setBadge("hand-cam-status", "대기", "");
+  if (byId("hand-telemetry")) byId("hand-telemetry").textContent = "대기 중";
+}
+
+async function startHandCam() {
+  if (byId("controls").disabled || !remoteToken) {
+    toast("먼저 관리자 키로 원격 모드를 활성화하세요.", true);
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    toast("브라우저에서 웹캠을 사용할 수 없습니다 (localhost 또는 HTTPS 필요).", true);
+    return;
+  }
+  setBadge("hand-cam-status", "모델 로딩 중", "warn");
+  byId("hand-cam-toggle").disabled = true;
+  try {
+    const [landmarker, stream] = await Promise.all([
+      ensureHandLandmarker(),
+      navigator.mediaDevices.getUserMedia({video: {width: 640, height: 480, facingMode: "user"}, audio: false}),
+    ]);
+    if (byId("controls").disabled || !remoteToken) {
+      for (const track of stream.getTracks()) track.stop();
+      setBadge("hand-cam-status", "대기", "");
+      return;
+    }
+    handCamStream = stream;
+    const video = byId("hand-video");
+    video.srcObject = stream;
+    await video.play();
+    handCamActive = true;
+    handLastVideoTime = -1;
+    handLastSendAt = 0;
+    handStopSent = false;
+    handFpsFrames = 0;
+    handFpsWindowStart = performance.now();
+    openHandWebSocket();
+
+    byId("hand-stage").hidden = false;
+    byId("hand-cam-toggle").textContent = "⏹️ 웹캠 손 제어 중지";
+    setBadge("hand-cam-status", "실행 중", "ok");
+
+    const canvas = byId("hand-canvas");
+    const ctx = canvas.getContext("2d");
+
+    const loop = (now) => {
+      if (!handCamActive || byId("controls").disabled || !remoteToken) {
+        stopHandCam(false);
+        return;
+      }
+      if (video.readyState >= 2 && video.currentTime !== handLastVideoTime) {
+        handLastVideoTime = video.currentTime;
+        const width = video.videoWidth || 640;
+        const height = video.videoHeight || 480;
+        if (canvas.width !== width || canvas.height !== height) {
+          canvas.width = width;
+          canvas.height = height;
+        }
+        ctx.save();
+        ctx.translate(width, 0);
+        ctx.scale(-1, 1);
+        ctx.drawImage(video, 0, 0, width, height);
+        ctx.restore();
+
+        const result = landmarker.detectForVideo(video, now);
+        const rawLandmarks = result?.landmarks?.[0];
+
+        handFpsFrames += 1;
+        if (now - handFpsWindowStart >= 1000) {
+          handCurrentFps = Math.round((handFpsFrames * 1000) / (now - handFpsWindowStart));
+          handFpsFrames = 0;
+          handFpsWindowStart = now;
+        }
+
+        if (rawLandmarks) {
+          const mirrored = rawLandmarks.map((pt) => ({x: 1 - pt.x, y: pt.y, z: pt.z}));
+          const {command, hud} = computeHandCommand(mirrored, width, height, handPrevGripperClosed);
+          handPrevGripperClosed = command.gripper_closed;
+          handStopSent = false;
+          drawHandOverlay(ctx, width, height, mirrored, hud, command);
+          if (now - handLastSendAt >= 66) {
+            handLastSendAt = now;
+            const transport = sendHandRealtime(command);
+            byId("hand-telemetry").textContent =
+              `${hud.mode} 모드 · dx:${command.dx_px.toFixed(0)} dy:${command.dy_px.toFixed(0)} dz:${command.dz_px.toFixed(0)} · ` +
+              `그리퍼:${command.gripper_closed ? "닫힘" : "열림"} · ${handCurrentFps} FPS (${transport})`;
+          }
+        } else {
+          drawHandOverlay(ctx, width, height, null, null, null);
+          if (!handStopSent) {
+            handStopSent = true;
+            sendHandRealtime(stopCommand);
+          }
+          byId("hand-telemetry").textContent = `손 미감지 · 정지 유지 · ${handCurrentFps} FPS`;
+        }
+      }
+      handRafId = requestAnimationFrame(loop);
+    };
+    handRafId = requestAnimationFrame(loop);
+  } catch (error) {
+    stopHandCam(false);
+    toast(error.message || "웹캠 손 제어를 시작하지 못했습니다.", true);
+  } finally {
+    byId("hand-cam-toggle").disabled = false;
+  }
+}
+
+byId("hand-cam-toggle").addEventListener("click", () => {
+  if (handCamActive) stopHandCam(true);
+  else startHandCam();
+});
+
+if (requestedView === "kiosk") {
+  selectView("customer");
+  const switcher = document.querySelector(".view-switcher");
+  if (switcher) switcher.hidden = true;
+} else if (requestedView === "admin") {
+  selectView("admin");
+}
+syncAdminGate(false);
+
 connect();

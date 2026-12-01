@@ -399,3 +399,75 @@ def test_mjpeg_stream(dashboard, monkeypatch, frame_status):
     assert headers.startswith(b"--frame\r\nContent-Type: image/jpeg")
     assert data.endswith(b"\r\n")
     assert decode(data[:-2]).shape == ((36, 64, 3) if frame_status == "live" else (360, 640, 3))
+
+
+def test_hand_cmd_websocket(dashboard):
+    client, state, bridge, _, app = dashboard
+    state.set_remote_override(True)
+    token = client.post("/api/remote/verify", json={"admin_key": "k", "enable_remote": True}).json()["remote_token"]
+
+    async def exercise():
+        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+        await incoming.put({"type": "websocket.connect"})
+        scope = {
+            "type": "websocket", "path": "/ws/remote/hand_cmd", "root_path": "",
+            "scheme": "ws", "headers": [], "query_string": f"token={token}".encode("ascii"),
+            "subprotocols": [],
+        }
+        task = asyncio.create_task(app(scope, incoming.get, outgoing.put))
+        try:
+            assert (await asyncio.wait_for(outgoing.get(), 2))["type"] == "websocket.accept"
+
+            await incoming.put({
+                "type": "websocket.receive",
+                "text": json.dumps({"dx_px": 15, "dy_px": -10, "dz_px": 0, "gripper_closed": False, "stop": False}),
+            })
+            reply = json.loads((await asyncio.wait_for(outgoing.get(), 2))["text"])
+            assert reply == {"ok": True}
+            bridge.publish_hand_cmd.assert_called_with(15.0, -10.0, 0.0, gripper_closed=False, stop=False)
+
+            await incoming.put({
+                "type": "websocket.receive",
+                "text": json.dumps({"token": "wrong", "dx_px": 5, "dy_px": 0, "dz_px": 0, "stop": False}),
+            })
+            denied = json.loads((await asyncio.wait_for(outgoing.get(), 2))["text"])
+            assert denied["ok"] is False and denied["status"] == 403
+
+            await incoming.put({"type": "websocket.receive", "text": "{bad-json"})
+            bad = json.loads((await asyncio.wait_for(outgoing.get(), 2))["text"])
+            assert bad["ok"] is False and bad["status"] == 400
+        finally:
+            await incoming.put({"type": "websocket.disconnect", "code": 1000})
+            await asyncio.wait_for(task, 2)
+
+    asyncio.run(exercise())
+    bridge.publish_hand_cmd.assert_called_with(0.0, 0.0, 0.0, gripper_closed=None, stop=True)
+
+
+def test_hand_teleop_ui_elements_present(dashboard):
+    client, *_ = dashboard
+    html = client.get("/").text
+    for element_id in (
+        "hand-cam-toggle", "hand-video", "hand-canvas", "hand-telemetry",
+        "admin-gate", "admin-workspace", "gate-auth-box", "gate-form", "gate-manual-toggle", "admin-lock",
+    ):
+        assert f'id="{element_id}"' in html
+    assert html.index('id="realsense"') < html.index('id="hand-canvas"')
+
+
+def test_parse_vest_boxes_and_draw_overlay():
+    raw = json.dumps({
+        "detected": True,
+        "confidence": 0.91,
+        "boxes": [
+            {"class_name": "vest", "conf": 0.91, "bbox_px": [10, 12, 50, 52]},
+            {"class_name": "bad", "bbox_px": [1, 2]},
+        ],
+    })
+    boxes = core.parse_vest_boxes(raw)
+    assert boxes == [{"class_name": "vest", "conf": 0.91, "bbox_px": [10, 12, 50, 52]}]
+    blank = np.zeros((64, 64, 3), dtype=np.uint8)
+    jpeg = core.ros_image_to_jpeg(64, 64, "bgr8", blank.tobytes(), boxes=boxes)
+    decoded = decode(jpeg)
+    assert decoded.shape == (64, 64, 3)
+    assert decoded.sum() > 0

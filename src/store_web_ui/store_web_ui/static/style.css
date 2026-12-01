@@ -25,6 +25,7 @@ h3 { font-size: 13px; color: var(--muted); margin: 0 0 8px; }
 main { max-width: 1392px; margin: auto; padding: 18px 16px 36px; display: grid; gap: 14px; }
 section { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px; min-width: 0; }
 .camera-grid, .workspace, .log-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.camera-stack { display: grid; gap: 14px; }
 figure { margin: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: var(--well); }
 figcaption { display: flex; justify-content: space-between; align-items: center; padding: 9px 12px; font-size: 13px; }
 img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #090e16; }
@@ -109,6 +110,19 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .vest-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .vest-heading h2 { margin: 0; }
 .hint { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.hand-teleop { margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.hand-teleop-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.hand-stage { margin-top: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--well); padding: 8px; }
+#hand-canvas { display: block; width: 100%; aspect-ratio: 4 / 3; border-radius: 6px; background: #090e16; }
+#hand-telemetry { margin: 8px 0 0; font-variant-numeric: tabular-nums; }
+.gate-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(260px, 1fr); gap: 14px; align-items: start; }
+.gate-side { display: grid; gap: 12px; }
+.gate-auth { padding: 14px; border: 1px solid var(--accent); border-radius: 10px; background: var(--well); }
+.gate-auth h3 { color: var(--accent); margin: 0 0 6px; font-size: 15px; }
+.admin-bar { justify-content: flex-end; }
+@media (max-width: 760px) {
+  .gate-grid { grid-template-columns: 1fr; }
+}
 @media (max-width: 440px) {
   .top { padding-block: 9px; gap: 7px; }
   .top h1 { margin-bottom: 5px; }

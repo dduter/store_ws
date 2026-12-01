@@ -192,9 +192,21 @@ def create_app(state_store, bridge, frame_buffer, *, allow_vest_simulation: bool
             state_store.record_event("remote_override", "원격 모드 활성화" if enabled else "원격 모드 해제")
         return {"granted": granted, "reason": reason, "remote_token": token}
 
-    @app.post("/api/remote/hand_cmd")
-    async def hand_cmd(request: Request):
-        body = await read_object(request)
+    @app.post("/api/remote/deactivate")
+    async def deactivate_remote(request: Request):
+        expected = active_remote_token["value"]
+        provided = request.headers.get("x-remote-token", "")
+        if not expected or not secrets.compare_digest(expected, provided):
+            raise HTTPException(403, "웹 원격 조작 권한이 없습니다.")
+        granted, reason = await asyncio.to_thread(bridge.deactivate_remote)
+        if granted:
+            active_remote_token["value"] = None
+            state_store.record_event("remote_override", "원격 모드 해제")
+        return {"granted": granted, "reason": reason}
+
+    def validate_and_publish_hand_cmd(body, provided_token: str):
+        if not isinstance(body, dict):
+            raise HTTPException(422, "JSON 객체가 필요합니다.")
         deltas = [body.get(axis) for axis in ("dx_px", "dy_px", "dz_px")]
         gripper, stop = body.get("gripper_closed"), body.get("stop", False)
         if (not all(map(finite_number, deltas)) or type(stop) is not bool
@@ -204,12 +216,43 @@ def create_app(state_store, bridge, frame_buffer, *, allow_vest_simulation: bool
             active_remote_token["value"] = None
             raise HTTPException(409, "원격 모드가 비활성 상태입니다.")
         expected = active_remote_token["value"]
-        provided = request.headers.get("x-remote-token", "")
-        if not expected or not secrets.compare_digest(expected, provided):
+        if not expected or not secrets.compare_digest(expected, provided_token):
             raise HTTPException(403, "웹 원격 조작 권한이 없습니다. 관리자 키를 다시 인증하세요.")
         if state_store.emergency_stop and not stop:
             raise HTTPException(409, "비상 정지가 활성 상태입니다.")
         bridge.publish_hand_cmd(*map(float, deltas), gripper_closed=gripper, stop=stop)
+
+    @app.post("/api/remote/hand_cmd")
+    async def hand_cmd(request: Request):
+        body = await read_object(request)
+        validate_and_publish_hand_cmd(body, request.headers.get("x-remote-token", ""))
         return {"ok": True}
+
+    @app.websocket("/ws/remote/hand_cmd")
+    async def hand_cmd_socket(socket: WebSocket):
+        await socket.accept()
+        query_token = socket.query_params.get("token", "")
+        active_stream = False
+        try:
+            while True:
+                try:
+                    body = await socket.receive_json()
+                except ValueError:
+                    await socket.send_json({"ok": False, "status": 400, "detail": "올바른 JSON 요청이 필요합니다."})
+                    continue
+                if not isinstance(body, dict):
+                    await socket.send_json({"ok": False, "status": 422, "detail": "JSON 객체가 필요합니다."})
+                    continue
+                provided = body.get("token") if isinstance(body.get("token"), str) else query_token
+                try:
+                    validate_and_publish_hand_cmd(body, provided)
+                except HTTPException as exc:
+                    await socket.send_json({"ok": False, "status": exc.status_code, "detail": exc.detail})
+                    continue
+                active_stream = not body.get("stop", False)
+                await socket.send_json({"ok": True})
+        except (WebSocketDisconnect, OSError):
+            if active_stream and state_store.remote_override and active_remote_token["value"]:
+                bridge.publish_hand_cmd(0.0, 0.0, 0.0, gripper_closed=None, stop=True)
 
     return app

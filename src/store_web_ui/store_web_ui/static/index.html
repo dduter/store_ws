@@ -58,27 +58,78 @@
         <p id="admin-request-details"></p>
         <button id="complete-request" type="button">요청 처리 완료</button>
       </section>
-      <section>
+      <section id="admin-gate">
         <div class="vest-heading">
-          <h2>형광조끼 자동 모드</h2>
-          <span id="vest-status" class="badge">형광조끼: 미연결</span>
+          <h2>형광조끼 인식 대기 <span id="vest-status" class="badge">형광조끼: 미연결</span></h2>
+          <button id="gate-manual-toggle" type="button">직접 비밀번호 입력</button>
         </div>
-        <p class="hint">추후 형광조끼 YOLO 학습 완료 시 <code>/store/vision/vest_detected</code>로 자동 전환됩니다.</p>
-        <div class="actions">
-          <button id="simulate-employee" type="button">직원 모드 전환 (조끼 시뮬)</button>
-          <button id="simulate-customer" type="button">고객 모드 복귀 (조끼 해제 시뮬)</button>
+        <p class="hint">카메라에 형광조끼가 인식되면 관리자 비밀번호 입력창이 열립니다.</p>
+        <div class="gate-grid">
+          <figure class="gate-cam">
+            <figcaption>형광조끼 인식 카메라 <span class="badge" id="webcam">대기</span></figcaption>
+            <img src="/stream/webcam" alt="형광조끼 인식 카메라 영상">
+          </figure>
+          <div class="gate-side">
+            <div id="gate-auth-box" class="gate-auth" hidden>
+              <h3>관리자 인증</h3>
+              <p class="hint" id="gate-auth-hint">형광조끼가 인식되었습니다. 관리자 비밀번호를 입력하세요.</p>
+              <form id="gate-form" class="actions">
+                <input id="gate-admin-key" type="password" autocomplete="off" aria-label="관리자 비밀번호" placeholder="관리자 비밀번호" required>
+                <button class="primary">관리자 페이지 입장</button>
+              </form>
+            </div>
+            <div class="actions">
+              <button id="simulate-employee" type="button">직원 모드 전환 (조끼 시뮬)</button>
+              <button id="simulate-customer" type="button">고객 모드 복귀 (조끼 해제 시뮬)</button>
+            </div>
+          </div>
         </div>
       </section>
-      <section>
-        <h2>실시간 카메라</h2>
-        <div class="camera-grid">
-          <figure><figcaption>RealSense Eye-in-Hand <span class="badge" id="realsense">대기</span></figcaption>
-            <img src="/stream/realsense" alt="RealSense Eye-in-Hand 영상"></figure>
-          <figure><figcaption>매장 웹캠 <span class="badge" id="webcam">대기</span></figcaption>
-            <img src="/stream/webcam" alt="매장 웹캠 영상"></figure>
+      <div id="admin-workspace" class="view" hidden>
+        <div class="actions admin-bar">
+          <button id="admin-lock" type="button">🔒 대기 화면(조끼 인식)으로 돌아가기</button>
         </div>
-      </section>
-      <div class="workspace">
+        <div class="workspace">
+          <section>
+            <h2>매장 · 로봇 카메라 (RealSense) <span class="badge" id="realsense">대기</span></h2>
+            <figure>
+              <img src="/stream/realsense" alt="RealSense Eye-in-Hand 영상">
+            </figure>
+          </section>
+          <section>
+            <h2>MediaPipe 손 제어 · 관리자 원격 조작 <span class="badge" id="remote-state">비활성</span></h2>
+            <p class="hint">모형 담배 전달 / 수동 제어</p>
+            <form id="remote-form" class="actions">
+              <input id="admin-key" type="password" autocomplete="off" aria-label="관리자 키" placeholder="관리자 키" required>
+              <button class="primary" value="on">원격 모드 활성화</button><button value="off">원격 모드 해제</button>
+            </form>
+            <fieldset id="controls" disabled>
+              <legend>손 스켈레톤 · XY/Z 이동</legend>
+              <div class="hand-teleop">
+                <div class="hand-teleop-head">
+                  <button id="hand-cam-toggle" type="button" class="primary">📷 웹캠 손 스켈레톤 제어 시작</button>
+                  <span id="hand-cam-status" class="badge">대기</span>
+                </div>
+                <p class="hint">🖐️ 보(열림)/✊ 주먹(닫힘): 가장자리 XY 이동 · ☝️ 검지/✌️ 브이: 위아래 Z 이동</p>
+                <div class="hand-stage" id="hand-stage" hidden>
+                  <video id="hand-video" autoplay playsinline muted hidden></video>
+                  <canvas id="hand-canvas" width="640" height="480"></canvas>
+                  <p id="hand-telemetry" class="hint">대기 중</p>
+                </div>
+              </div>
+              <label class="step">이동량 <input id="step" type="range" min="20" max="60" value="40"> <output id="step-value" for="step">40 px</output></label>
+              <div class="jog">
+                <button class="up" data-vector="0,1,0" aria-label="위">↑</button>
+                <button class="left" data-vector="-1,0,0" aria-label="왼쪽">←</button>
+                <button class="down" data-vector="0,-1,0" aria-label="아래">↓</button>
+                <button class="right" data-vector="1,0,0" aria-label="오른쪽">→</button>
+                <button class="zplus" data-vector="0,0,1">+Z</button>
+                <button class="zminus" data-vector="0,0,-1">−Z</button>
+              </div>
+              <div class="actions gripper"><span>그리퍼</span><button id="open" type="button">열기</button><button id="close" type="button">닫기</button><button id="stop" type="button" class="danger">즉시 정지 (STOP)</button></div>
+            </fieldset>
+          </section>
+        </div>
         <section>
           <h2>직원 명령 · PTT · 로그</h2>
           <form id="command-form" class="actions">
@@ -96,49 +147,28 @@
           </div>
         </section>
         <section>
-          <h2>관리자 원격 조작 <span class="badge" id="remote-state">비활성</span></h2>
-          <p class="hint">모형 담배 전달 / 수동 제어</p>
-          <form id="remote-form" class="actions">
-            <input id="admin-key" type="password" autocomplete="off" aria-label="관리자 키" placeholder="관리자 키" required>
-            <button class="primary" value="on">원격 모드 활성화</button><button value="off">원격 모드 해제</button>
-          </form>
-          <fieldset id="controls" disabled>
-            <legend>XY/Z 이동</legend>
-            <label class="step">이동량 <input id="step" type="range" min="20" max="60" value="40"> <output id="step-value" for="step">40 px</output></label>
-            <div class="jog">
-              <button class="up" data-vector="0,1,0" aria-label="위">↑</button>
-              <button class="left" data-vector="-1,0,0" aria-label="왼쪽">←</button>
-              <button class="down" data-vector="0,-1,0" aria-label="아래">↓</button>
-              <button class="right" data-vector="1,0,0" aria-label="오른쪽">→</button>
-              <button class="zplus" data-vector="0,0,1">+Z</button>
-              <button class="zminus" data-vector="0,0,-1">−Z</button>
-            </div>
-            <div class="actions gripper"><span>그리퍼</span><button id="open">열기</button><button id="close">닫기</button><button id="stop" class="danger">즉시 정지 (STOP)</button></div>
-          </fieldset>
+          <h2>노드 상태 (Heartbeat)</h2>
+          <div class="health" id="health"></div>
+        </section>
+        <section>
+          <h2>재고 및 폐기 이력</h2>
+          <div class="actions tabs" role="tablist" aria-label="재고 및 폐기 이력">
+            <button id="inventory-tab" role="tab" aria-controls="inventory" aria-selected="true">재고</button>
+            <button id="disposal-tab" role="tab" aria-controls="disposal" aria-selected="false" tabindex="-1">폐기 이력</button>
+          </div>
+          <div id="inventory" role="tabpanel" aria-labelledby="inventory-tab"><table>
+            <thead><tr><th>추적 ID</th><th>상품명</th><th>상태</th><th>깊이</th></tr></thead><tbody id="inventory-rows"></tbody>
+          </table></div>
+          <div id="disposal" role="tabpanel" aria-labelledby="disposal-tab" hidden><table>
+            <thead><tr><th>추적 ID</th><th>폐기 사유</th></tr></thead><tbody id="disposal-rows"></tbody>
+          </table></div>
+        </section>
+        <section>
+          <h2>상품 지식 그래프</h2>
+          <div class="badges" id="kg-stats"></div>
+          <div class="graph-scroll" id="graph"></div>
         </section>
       </div>
-      <section>
-        <h2>노드 상태 (Heartbeat)</h2>
-        <div class="health" id="health"></div>
-      </section>
-      <section>
-        <h2>재고 및 폐기 이력</h2>
-        <div class="actions tabs" role="tablist" aria-label="재고 및 폐기 이력">
-          <button id="inventory-tab" role="tab" aria-controls="inventory" aria-selected="true">재고</button>
-          <button id="disposal-tab" role="tab" aria-controls="disposal" aria-selected="false" tabindex="-1">폐기 이력</button>
-        </div>
-        <div id="inventory" role="tabpanel" aria-labelledby="inventory-tab"><table>
-          <thead><tr><th>추적 ID</th><th>상품명</th><th>상태</th><th>깊이</th></tr></thead><tbody id="inventory-rows"></tbody>
-        </table></div>
-        <div id="disposal" role="tabpanel" aria-labelledby="disposal-tab" hidden><table>
-          <thead><tr><th>추적 ID</th><th>폐기 사유</th></tr></thead><tbody id="disposal-rows"></tbody>
-        </table></div>
-      </section>
-      <section>
-        <h2>상품 지식 그래프</h2>
-        <div class="badges" id="kg-stats"></div>
-        <div class="graph-scroll" id="graph"></div>
-      </section>
     </div>
   </main>
   <output id="toast" role="status" hidden></output>

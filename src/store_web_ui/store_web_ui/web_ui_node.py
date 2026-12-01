@@ -1,5 +1,7 @@
 import json
+from pathlib import Path
 from threading import Event, Thread
+from time import monotonic
 
 import rclpy
 import uvicorn
@@ -12,7 +14,7 @@ from std_msgs.msg import Bool, String
 from store_interfaces.msg import NodeHealth
 from store_interfaces.srv import VerifyRemoteKey
 
-from .core.state_store import FrameBuffer, StateStore, parse_vest_payload, ros_image_to_jpeg
+from .core.state_store import FrameBuffer, StateStore, parse_vest_boxes, parse_vest_payload, ros_image_to_jpeg
 from .server import create_app
 
 
@@ -26,8 +28,23 @@ class WebUiNode(Node):
         self._max_width = self.declare_parameter("stream_max_width", 640).value
         heartbeat_period = self.declare_parameter("heartbeat_period_sec", 2.0).value
         allow_vest_sim = bool(self.declare_parameter("allow_vest_simulation", True).value)
+        use_https = bool(self.declare_parameter("use_https", False).value)
+        ssl_certfile = str(self.declare_parameter("ssl_certfile", "").value).strip()
+        ssl_keyfile = str(self.declare_parameter("ssl_keyfile", "").value).strip()
+        if use_https and (not ssl_certfile or not ssl_keyfile):
+            for base in (Path.cwd(), *Path(__file__).resolve().parents):
+                cert_candidate = base / ".certs" / "cert.pem"
+                key_candidate = base / ".certs" / "key.pem"
+                if cert_candidate.is_file() and key_candidate.is_file():
+                    ssl_certfile = str(cert_candidate)
+                    ssl_keyfile = str(key_candidate)
+                    break
+        self._scheme = "https" if (ssl_certfile and ssl_keyfile) else "http"
         self._state = StateStore(stale_timeout)
         self._frames = FrameBuffer()
+        self._vest_boxes = []
+        self._vest_boxes_at = 0.0
+        self._last_granted_key = ""
         self._shutdown = Event()
         self._callbacks = ReentrantCallbackGroup()
         self._text_pub = self.create_publisher(String, "/store/text_cmd", 10)
@@ -67,10 +84,17 @@ class WebUiNode(Node):
         app = create_app(
             self._state, self, self._frames, allow_vest_simulation=allow_vest_sim,
         )
-        self._server = uvicorn.Server(uvicorn.Config(
-            app, host=self._host, port=self._port, log_level="warning",
-            access_log=False, timeout_graceful_shutdown=1,
-        ))
+        uvicorn_kwargs = {
+            "host": self._host,
+            "port": self._port,
+            "log_level": "warning",
+            "access_log": False,
+            "timeout_graceful_shutdown": 1,
+        }
+        if self._scheme == "https":
+            uvicorn_kwargs["ssl_certfile"] = ssl_certfile
+            uvicorn_kwargs["ssl_keyfile"] = ssl_keyfile
+        self._server = uvicorn.Server(uvicorn.Config(app, **uvicorn_kwargs))
         self._http_thread = Thread(target=self._run_http, name="store-web-ui", daemon=True)
 
     def start_http(self):
@@ -91,7 +115,7 @@ class WebUiNode(Node):
     def _heartbeat(self):
         self._health_pub.publish(NodeHealth(
             node_name=self.get_name(), alive=True, state="OK",
-            message=f"http={self._host}:{self._port}", stamp=self.get_clock().now().to_msg(),
+            message=f"{self._scheme}={self._host}:{self._port}", stamp=self.get_clock().now().to_msg(),
         ))
 
     def _on_health(self, msg):
@@ -100,15 +124,18 @@ class WebUiNode(Node):
         })
 
     def _on_image(self, name, msg):
+        boxes = self._vest_boxes if (name == "webcam" and (monotonic() - self._vest_boxes_at) <= 1.5) else None
         jpeg = ros_image_to_jpeg(
             msg.width, msg.height, msg.encoding, msg.data, self._max_width,
-            self._jpeg_quality, step=msg.step,
+            self._jpeg_quality, step=msg.step, boxes=boxes,
         )
         if jpeg is not None:
             self._frames.update(name, jpeg)
 
     def _on_vest_detected(self, msg):
         self._state.update_vest_detection(*parse_vest_payload(msg.data))
+        self._vest_boxes = parse_vest_boxes(msg.data)
+        self._vest_boxes_at = monotonic()
 
     def publish_ptt_trigger(self):
         self._ptt_pub.publish(Bool(data=True))
@@ -168,7 +195,14 @@ class WebUiNode(Node):
             response = future.result()
         except Exception:
             return False, "원격 키 검증 서비스 호출에 실패했습니다."
+        if response.granted:
+            self._last_granted_key = admin_key if enable_remote else ""
         return response.granted, response.reason.replace(admin_key, "****") if admin_key else response.reason
+
+    def deactivate_remote(self):
+        if not self._last_granted_key:
+            return False, "저장된 원격 인증 키가 없습니다."
+        return self.verify_remote_key(self._last_granted_key, False)
 
 
 def main(args=None):
