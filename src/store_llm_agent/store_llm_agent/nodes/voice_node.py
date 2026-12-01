@@ -93,10 +93,7 @@ class VoiceNode(Node):
             while self._running and rclpy.ok():
                 if self._detector.is_wakeup():
                     self.get_logger().info("호출어 감지 → 음성 녹음 시작")
-                    self._detector.close()
                     self._capture_and_publish("wakeword")
-                    if self._running and rclpy.ok():
-                        self._detector.open()
         except Exception as exc:
             self._health_state = "ERROR"
             self._health_msg = f"WakeWord 루프 중단: {exc}"
