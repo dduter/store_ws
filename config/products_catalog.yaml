@@ -55,14 +55,14 @@ categories:
     reorient_mode: "edge_pivot_flip"
   # Special non-retail task category (ciga + cigarette_mock 호환 유지)
   ciga:
-    display_name: "모형 담배 (후순위 원격)"
+    display_name: "담배 (후순위 원격)"
     grasp_width_mm: 15.0
     open_width_mm: 80.0
     grasp_force_n: 15.0
     grasp_depth_offset_mm: 15.0
     reorient_mode: "none"
   cigarette_mock:
-    display_name: "모형 담배 (후순위 원격)"
+    display_name: "담배 (후순위 원격)"
     grasp_width_mm: 15.0
     open_width_mm: 80.0
     grasp_force_n: 15.0
@@ -185,7 +185,7 @@ products:
     grasp_depth_offset_mm: 45.0
   ciga:
     yolo_class: "ciga"
-    name: "모형 담배"
+    name: "담배"
     aliases: ["ciga_front", "cigarette_mock", "ciga"]
     category: "ciga"
     display_category: "담배"

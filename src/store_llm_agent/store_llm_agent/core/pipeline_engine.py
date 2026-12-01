@@ -427,6 +427,14 @@ class StorePipelineEngine:
                 return trace
 
             if intent == "order":
+                active_items = [item for item in parsed.items if item.quantity > 0]
+                if not active_items:
+                    self._pending_clarification = None
+                    trace.success = True
+                    trace.message = "주문이 철회되어 상품을 출고하지 않습니다."
+                    self._log(trace, "[ORDER_WITHDRAWN] 발화 내 수량 철회로 최종 수량 0 -> 출고 생략")
+                    return trace
+                parsed = parsed.model_copy(update={"items": active_items})
                 if not parsed.items:
                     return self._finish_with_clarification(
                         trace,

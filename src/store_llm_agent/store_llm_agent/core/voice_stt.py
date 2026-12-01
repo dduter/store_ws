@@ -17,7 +17,7 @@ SAMPLE_RATE = 16000
 FRAME_SIZE = 1280
 DEFAULT_MODEL_PATH = find_workspace_root(__file__) / "config" / "voice" / "hello_rokey_8332_32.tflite"
 DEFAULT_STT_PROMPT = (
-    "포스틱, 아몬드 빼빼로, 토마토주스, 병음료, 모형 담배, 농심, 롯데, 웅진식품, "
+    "포스틱, 아몬드 빼빼로, 토마토주스, 병음료, 담배, 한 갑, 두 갑, 갑, 농심, 롯데, 웅진식품, "
     "3단 진열대, 단맛 낮은 순, 단맛 높은 순, 매대 검수, 유통기한, 폐기통, 결제통"
 )
 

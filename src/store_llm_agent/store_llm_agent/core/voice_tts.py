@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 DEFAULT_EDGE_VOICE = "ko-KR-SunHiNeural"
-DEFAULT_SPEED = 1.1
+DEFAULT_SPEED = 1.05
 
 # 한국어 Edge 음성: ko-KR-SunHiNeural(여), ko-KR-InJoonNeural(남), ko-KR-HyunsuMultilingualNeural(남)
 _SYMBOLS_TO_SPACE = re.compile(r"->|=>|[_→←↑↓➔➜⇒⇐▶◀•·*#`|\\/<>\[\]{}^=~\"“”]")

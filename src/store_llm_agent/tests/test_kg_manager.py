@@ -1,4 +1,4 @@
-"""KGManager 단위 테스트 (확정 3종 × 각 3개 실물 = 총 9개 상품 + 모형 담배, mm+deg 기준)."""
+"""KGManager 단위 테스트 (확정 3종 × 각 3개 실물 = 총 9개 상품 + 담배, mm+deg 기준)."""
 
 from pathlib import Path
 
@@ -62,7 +62,7 @@ def test_query_catalog_by_slots_synonyms_and_exclude(kg: KGManager) -> None:
 
     tobacco = kg.query_catalog_by_slots({"category": "담배", "include_remote_auth": True})
     assert len(tobacco) == 1
-    assert tobacco[0]["name"] == "모형 담배"
+    assert tobacco[0]["name"] == "담배"
     assert tobacco[0]["robot_category"] == "ciga"
 
 
@@ -336,7 +336,7 @@ def test_owlrl_reasoning_and_sparql_relations() -> None:
     beverages = kg.query_by_relation("by_class", class_name="Beverage")
     assert [b["name"] for b in beverages] == ["토마토주스"]
     restricted = kg.query_by_relation("remote_restricted")
-    assert [r["name"] for r in restricted] == ["모형 담배"]
+    assert [r["name"] for r in restricted] == ["담배"]
 
     # 2) 동적 스캔 후 OWL 2 RL 전방 연쇄 추론 검증
     kg.sync_from_scan(

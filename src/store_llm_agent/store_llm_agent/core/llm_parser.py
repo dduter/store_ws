@@ -43,10 +43,14 @@ intent 분류 기준:
 - 단일 상품 주문(수량 1개, 특정 상품명 미지정, exclude 없음, '아무거나' 미명시)인데 온톨로지 속성(예: "과자 하나 줘")에 해당하는 상품이 2종 이상('포스틱', '아몬드 빼빼로')인 경우:
   * intent="clarify", candidate_names=["포스틱", "아몬드 빼빼로"], clarification_question에 후보들을 안내하며 어느 상품을 원하는지 확인질문한다.
 - 반대로 다음 경우는 되묻지 말고 즉시 order로 실행한다:
-  1) 공식 상품명 또는 명확한 통칭일 때: "포스틱", "아몬드 빼빼로"(또는 "빼빼로" -> name="아몬드 빼빼로"), "토마토주스"(또는 "토마토 주스"/"병음료"/"음료"/"음료수" -> name="토마토주스"), "모형 담배"
+  1) 공식 상품명 또는 명확한 통칭일 때: "포스틱", "아몬드 빼빼로"(또는 "빼빼로" -> name="아몬드 빼빼로"), "토마토주스"(또는 "토마토 주스"/"병음료"/"음료"/"음료수" -> name="토마토주스"), "담배"
   2) 속성으로 온톨로지상 유일한 1종이 특정될 때 (예: "파란색 과자"·"농심 거"·"봉지과자"·"짠 과자" -> 포스틱 / "초록색 과자"·"롯데 거"·"박스 과자"·"단 과자"·"초콜릿 과자"·"아몬드 과자" -> 아몬드 빼빼로 / "빨간 음료"·"웅진식품 거"·"병음료"·"음료" -> 토마토주스)
   3) "빼고/제외"(exclude) 조건, 2개 이상 복수 수량, "아무거나", 또는 "모든/전부/다/둘 다" 전체 선택이 명시된 주문일 때 (예: "초콜릿 빼고 과자 두 개 줘", "모든 과자 다 가져와" -> intent="order", items=[ItemCondition(name="포스틱", quantity=1), ItemCondition(name="아몬드 빼빼로", quantity=1)])
 - 직전 대화 맥락(previous_clarification)이 주어지고 사용자가 "응", "맞아", "포스틱", "빼빼로", "첫 번째 거" 등으로 응답했다면, 이전 맥락과 결합해 확정 intent(예: order)로 파싱한다.
+- 한 발화 안에서 수량을 제시한 뒤 일부를 빼거나 주지 말라고 하면 앞뒤 숫자를 합산하지 말고 최종 남은 수량만 quantity에 넣는다 (예: "포스틱 두 개 줘, 하나는 주지 마" -> quantity=1).
+- 한 발화 안에서 주문한 수량 전부를 주지 말라고 하거나 취소하면 quantity=0으로 설정한다 (예: "포스틱 하나 줘, 아니 주지 마" -> quantity=0).
+- 수량 단위("개", "갑", "병", "봉지", "상자", "곽" 등)는 모두 품목의 quantity 숫자로 변환한다 (예: "담배 한 갑" -> name="담배", quantity=1 / "담배 두 갑" -> quantity=2).
+- 수량 언급이 없으면 quantity는 1로 둔다.
 
 기타 규칙:
 - "빼고", "말고", "제외" 표현은 해당 item의 exclude 리스트에 넣는다.
@@ -59,13 +63,13 @@ intent 분류 기준:
 class ItemCondition(BaseModel):
     """단일 요청 상품의 검색 조건 슬롯."""
 
-    name: str | None = Field(default=None, description="상품명 (포스틱, 아몬드 빼빼로, 토마토주스, 모형 담배)")
+    name: str | None = Field(default=None, description="상품명 (포스틱, 아몬드 빼빼로, 토마토주스, 담배)")
     brand: str | None = Field(default=None, description="브랜드명 (예: 농심, 롯데)")
     color: str | None = Field(default=None, description="포장 색상 (예: 파랑, 초록)")
     taste: str | None = Field(default=None, description="맛 (예: 짠맛, 감자, 단맛, 초콜릿, 아몬드)")
     category: str | None = Field(default=None, description="카테고리 (예: 봉지과자, 종이상자, 병음료, 과자, 담배)")
     exclude: list[str] = Field(default_factory=list, description="제외할 키워드 목록")
-    quantity: int = Field(default=1, ge=1, description="요청 수량")
+    quantity: int = Field(default=1, ge=0, description="발화 내 철회·정정을 반영한 최종 요청 수량 (전부 철회 시 0)")
 
     def to_slot_dict(self) -> dict[str, Any]:
         """KGManager SPARQL 조회 메서드에 전달할 슬롯 딕셔너리로 변환한다."""
