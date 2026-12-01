@@ -1995,3 +1995,18 @@
 - **테스트 / 리뷰 결과**:
   - `pytest -q src/store_llm_agent/tests/test_voice_stt.py`: **4 passed** (`git diff --check` 통과).
 - **남은 TODO**: 없음.
+
+
+## [2026-12-01 17:05] `perception_node` 다중 프레임(최소 1초) 오염 우선 판정 및 OCR 병렬 처리
+
+- **목적 / 배경**: 단일 프레임 로컬 오염 점수가 `0.004` 미만인 순간에 OCR이 날짜를 먼저 읽어 오염 검사를 건너뛰는 문제를 해결하고, 최소 1초(`contam_window_sec=1.0`) 구간의 여러 프레임(`contam_min_hits=2`)을 확인하면서 OCR은 병렬로 진행하되 오염이 탐지되면 OCR 결과와 무관하게 무조건 오염(`MarkerContaminated`)으로 우선 처리하도록 개선함.
+- **담당 역할**: Antigravity 직접 설계·구현 및 단위 테스트 검증.
+- **변경 파일 및 핵심 내용**:
+  - [perception_node.py](file:///home/ms-04/store_ws/src/store_vision/store_vision/nodes/perception_node.py):
+    - `on_color()`에서 `(time.monotonic(), color)`를 `self._color_frames`에 버퍼링하고 `_collect_contam_frames()`로 최소 1초 구간의 다중 프레임을 균등 샘플링.
+    - `_inspect_products()`에서 `ThreadPoolExecutor`로 OCR을 병렬 실행하는 동시에 다중 프레임 오염 검사를 수행하고, `suspect_hits >= min_hits` 시 OCR 결과를 폐기하고 오염/VLM 판정을 최우선 적용(`confirmed_contam_indices`는 무조건 `MarkerContaminated` 확정).
+  - [test_vision_core.py](file:///home/ms-04/store_ws/src/store_vision/tests/test_vision_core.py): `test_perception_node_multiframe_parallel_contam_priority` 추가 (다중 프레임 오염 시 OCR 정상 날짜 무시 + 1프레임 일시 오탐 필터링 검증).
+- **테스트 / 리뷰 결과**:
+  - `pytest -q src/store_vision/tests/test_vision_core.py`: **88 passed in 0.76s**.
+  - `git diff --check` 통과.
+- **남은 TODO**: 없음.
