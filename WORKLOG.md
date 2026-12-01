@@ -1930,3 +1930,16 @@
   - `source /home/ms-04/store_ws/install/setup.bash && pytest /home/ms-04/store_ws/src/store_vision/tests/test_vision_core.py -q`: **87 passed in 0.67s**.
   - `cd /home/ms-04/store_ws/src/store_robot_control && pytest tests/test_grasp_planner.py -q`: **36 passed in 0.27s**.
 - **남은 TODO**: 없음.
+
+
+## [2026-12-01 12:25] `realsense_node` D435i 기본 스트림 해상도 `1280×720` 상향
+
+- **목적 / 배경**: 높은 `scan_pose_cartesian`(`Z ≈ 489.2 mm`)에서 D435i `640×480` 해상도로 인해 유통기한 라벨·오염 선 판독률이 떨어지는 문제를 개선하기 위해 기본 해상도를 `1280×720 @ 30fps`로 상향하고 ROS 2 파라미터로 조정 가능하게 변경함.
+- **담당 역할**: Antigravity 직접 수정·빌드·단위 테스트 검증.
+- **변경 파일 및 핵심 내용**:
+  - [realsense_node.py](file:///home/ms-04/store_ws/src/store_vision/store_vision/nodes/realsense_node.py): `color_width`/`depth_width` (`1280`), `color_height`/`depth_height` (`720`), `stream_fps` (`30`) 파라미터 선언 및 `_init_realsense()`에 반영.
+- **테스트 / 리뷰 결과**:
+  - `colcon build --packages-select store_vision --symlink-install` 성공.
+  - `pytest src/store_vision/tests/test_vision_core.py -q`: **87 passed in 0.64s**.
+  - 현재 PC에 D435i USB 장치가 연결되어 있지 않아 실기 스트림 확인은 연결 후 진행 필요.
+- **남은 TODO**: D435i 연결 후 `1280×720` 실기 프레임 및 Stage 2(오염·유통기한) 판독 확인.
