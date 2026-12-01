@@ -128,7 +128,6 @@ def main() -> None:
     parser.add_argument("--mode", choices=["CUSTOMER", "EMPLOYEE"], default="CUSTOMER", help="초기 운영 모드")
     parser.add_argument("--voice", action="store_true", help="실제 마이크 녹음(whisper-1)으로 입력")
     parser.add_argument("--text", type=str, default="", help="단발성 텍스트 명령 실행")
-    parser.add_argument("--tts", action="store_true", help="최종 응답 메시지를 스피커 TTS로 재생")
     args = parser.parse_args()
 
     kg = KGManager()
@@ -186,9 +185,6 @@ def main() -> None:
     if trace.parsed:
         print(f"LLM 파싱: {trace.parsed.model_dump()}")
     print(f"최종 메시지: {trace.message}")
-    if args.tts and trace.message:
-        from store_llm_agent.core.voice_tts import SpeechTTS
-        SpeechTTS().speak(trace.message)
     print("\n[생성된 로봇 행동 리스트 (mm + deg)]")
     for i, step in enumerate(trace.executed_actions, 1):
         print(f"  {i}. {step.action_type:20s} | cat={step.product_category or '-':15s} | "
