@@ -41,7 +41,7 @@ Symbolic Planner가 실행할 목표 상태(Subgoal) 리스트(TaskSpec)를 정�
   * 뒷면 상품 폐기는 오직 is_backside == true 이면서 동시에 reorient_count >= 1 일 때만 허용된다.
 - intent == "order":
   * 요청 조건(name/brand/color/taste/category/exclude)에 맞는 status=="Normal" & is_backside==false 상품 중 expiration_raw가 가장 빠른 것(FEFO)부터 quantity개만큼 in_container(track_id, "checkout")를 생성한다.
-  * 요청 조건에 맞는 상품이 Expired/MarkerContaminated/Unreadable/Unjudgeable이면 in_container(track_id, "disposal")를 생성하고, 부족한 수량은 동일 조건(같은 맛/카테고리 우선)의 Normal 대체품으로 in_container(alt_id, "checkout")를 채운다.
+  * 요청 조건에 맞는 상품이 Expired/MarkerContaminated/Unreadable/Unjudgeable이면 손님 모드에서 절대 disposal로 보내지 말고 건너뛴 뒤, 동일 조건의 다른 Normal 상품만 in_container(alt_id, "checkout")로 채운다. 정상 재고가 없으면 subgoals=[]로 두고 unfulfillable_reason에 품절/판매불가 사유를 적는다.
   * 수량이 모자라고 매대에 reorient_count < 1인 뒷면 상품이나 depth_layer >= 2 상품이 있으면 '재고 없음/품절'로 단정(unfulfillable_reason 작성)하지 말고 먼저 front_facing(track_id) 또는 unblock_layer(track_id)를 추가해 정체를 확인한다.
   * 뒷면·2층까지 모두 확인한 뒤에도 어떤 상품/대체품도 찾을 수 없으면 subgoals=[]로 두고 unfulfillable_reason에 사유를 적는다.
 - intent in ("inspect", "dispose"):

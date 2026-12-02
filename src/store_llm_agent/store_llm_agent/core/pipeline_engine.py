@@ -167,6 +167,43 @@ class StorePipelineEngine:
         self._last_containers: list[Any] = []
         self._agent_logs: list[str] = []
         self._pending_clarification: dict[str, Any] | None = None
+        self._pending_disposal_alerts: list[str] = []
+        self._disposal_notice_announced: bool = False
+
+    def _record_pending_disposal_items(self, products: list[Any]) -> None:
+        """손님 주문 중 발견된 폐기 대상 상품을 기록해 직원 모드 전환 시 안내한다."""
+        status_ko = {
+            "Expired": "유통기한 만료",
+            "MarkerContaminated": "오염",
+            "Unreadable": "유통기한 판독불가",
+            "Unjudgeable": "판독불가",
+        }
+        added = False
+        for p in products:
+            if p.location in ("unknown", "inbound_box", "checkout", "disposal"):
+                continue
+            if p.status in status_ko:
+                label = f"{p.name or p.yolo_class}({status_ko[p.status]})"
+                if label not in self._pending_disposal_alerts:
+                    self._pending_disposal_alerts.append(label)
+                    added = True
+        if added:
+            self._disposal_notice_announced = False
+
+    def consume_employee_disposal_notice(self) -> str:
+        """직원 모드 전환 시 손님 주문 중 발견된 폐기 대상 상품 안내문을 반환한다."""
+        if not self._pending_disposal_alerts or self._disposal_notice_announced:
+            return ""
+        self._disposal_notice_announced = True
+        summary = ", ".join(self._pending_disposal_alerts)
+        notice = (
+            f"직원 모드로 전환되었습니다. 확인된 폐기 대상 상품이 있습니다: {summary}. "
+            f"폐기 정리를 진행해 주세요."
+        )
+        self._agent_logs.append(f"[DISPOSAL_ALERT] {notice}")
+        if len(self._agent_logs) > 200:
+            self._agent_logs = self._agent_logs[-200:]
+        return notice
 
     @staticmethod
     def _describe_requested_items(parsed: OrderConditions) -> str:
@@ -402,17 +439,18 @@ class StorePipelineEngine:
         world_state: Any,
         closeup_cache: dict[tuple[str, int, int], tuple[str, str, str]],
         parsed: OrderConditions | None = None,
+        observed_zone: str = "inspect",
     ) -> bool:
         """진열대 스캔에서 Unreadable/Unjudgeable인 정면 상품 중 요청 대상만 낮은 단 순서로 근접 재촬영한다."""
         # 이전/현재 스캔에서 이미 명확히 판정된 진열 상품 결과도 캐시해 재스캔 시 Unreadable 흔들림을 방지한다.
-        # 단, 2단 주스·3단 빼빼로는 원거리 scan_pose에서 작은 유통기한 숫자를 만료로 오인할 수 있으므로
+        # 단, 원거리 scan_pose에서는 작은 유통기한 숫자(예: 2028->2023, 2027->2024)를 만료로 오인할 수 있으므로
         # 원거리 'Expired' 판정은 캐시하지 않고 근접 재스캔으로 재확인한다.
         def _needs_far_expired_confirm(prod: Any) -> bool:
             return (
                 prod.status == "Expired"
                 and (
-                    prod.yolo_class in ("drink_front", "pepero_almond_front")
-                    or prod.robot_product_key in ("drink", "drink_lying", "drink_standing", "pepero_almond")
+                    prod.yolo_class in ("drink_front", "pepero_almond_front", "postick_front")
+                    or prod.robot_product_key in ("drink", "drink_lying", "drink_standing", "pepero_almond", "postick")
                 )
             )
 
@@ -486,7 +524,7 @@ class StorePipelineEngine:
                 updated = True
                 break
         if updated:
-            self.kg.sync_from_scan(self._last_products, self._last_containers, observed_zone="inspect")
+            self.kg.sync_from_scan(self._last_products, self._last_containers, observed_zone=observed_zone)
         return updated
 
     def _prioritize_inbound_subgoals(
@@ -1312,8 +1350,10 @@ class StorePipelineEngine:
                 reorient_counts=reorient_counts,
                 buffer_stack=buffer_stack,
             )
-            if zone == "inspect" and self.enable_closeup_inspect:
-                if self._run_closeup_reinspect(trace, world_state, closeup_cache, parsed=parsed):
+            if zone in ("inspect", "all") and self.enable_closeup_inspect:
+                if self._run_closeup_reinspect(
+                    trace, world_state, closeup_cache, parsed=parsed, observed_zone=zone
+                ):
                     snap = self.kg.get_world_state_snapshot(display_tiers=self._display_tiers)
                     world_state = self.domain.build_world_state(
                         snap,
@@ -1573,6 +1613,36 @@ class StorePipelineEngine:
                 self._log(trace, f"[SANITIZE_WARN] {warn}")
 
             last_unfulfillable = task_spec.unfulfillable_reason
+            if parsed.intent == "order" and self.fsm.mode == "CUSTOMER":
+                # 손님 모드 주문 중에는 진열대 폐기 대상 상품을 직접 버리지 않고 기록만 해둔 뒤,
+                # 정상 재고만 전달하거나 품절/판매불가 안내를 제공한다(직원 모드 전환 시 폐기 필요 안내).
+                defective_in_order = [
+                    p for p in world_state.products
+                    if p.status in ("Expired", "MarkerContaminated", "Unreadable", "Unjudgeable")
+                    and (
+                        self._matches_inspect_filter(p, parsed, trace)
+                        or any(
+                            sg.goal_type == "in_container" and sg.target == "disposal" and sg.track_id == p.track_id
+                            for sg in task_spec.subgoals
+                        )
+                    )
+                ]
+                if defective_in_order:
+                    self._record_pending_disposal_items(defective_in_order)
+                non_disposal_sgs = [
+                    sg for sg in task_spec.subgoals
+                    if not (sg.goal_type == "in_container" and sg.target == "disposal")
+                ]
+                if len(non_disposal_sgs) != len(task_spec.subgoals):
+                    self._log(
+                        trace,
+                        f"[CUSTOMER_NO_DISPOSAL] 손님 모드에서 폐기 서브골 "
+                        f"{len(task_spec.subgoals) - len(non_disposal_sgs)}건 차단(직원 모드 전환 시 안내 예약)",
+                    )
+                    task_spec = task_spec.model_copy(update={"subgoals": non_disposal_sgs})
+                    if not task_spec.subgoals and not last_unfulfillable:
+                        last_unfulfillable = "판매 가능한 정상 재고가 없어 현재 판매 불가(품절) 상태입니다"
+
             if not task_spec.subgoals:
                 trace.cycles.append(cycle_info)
                 exceeded_loops = False
@@ -1829,6 +1899,9 @@ class StorePipelineEngine:
             return trace
 
         trace.success = True
+        if parsed.intent in ("inspect", "dispose"):
+            self._pending_disposal_alerts.clear()
+            self._disposal_notice_announced = False
         if parsed.intent == "inbound":
             trace.message = self._summarize_completion(
                 "입고 3단 진열대 정리를 완료했습니다.", trace.executed_actions

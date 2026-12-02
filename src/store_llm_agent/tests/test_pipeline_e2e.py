@@ -148,11 +148,12 @@ def test_e2e_2_expired_order_with_alternative() -> None:
 
     assert trace.success is True
     assert [a.action_type for a in trace.executed_actions] == [
-        "scan_pose", "pick_place", "pick_place", "home"
+        "scan_pose", "pick_place", "home"
     ]
-    assert trace.executed_actions[1].dest_pose[:3] == [300.0, 250.0, 80.0]   # 폐기통
-    assert trace.executed_actions[2].dest_pose[:3] == [300.0, -250.0, 80.0]  # 결제통
-    assert len(engine.build_ui_snapshot()["disposal_history"]) == 1
+    assert trace.executed_actions[1].dest_pose[:3] == [300.0, -250.0, 80.0]  # 결제통만 실행
+    notice = engine.consume_employee_disposal_notice()
+    assert "포스틱" in notice and "유통기한 만료" in notice
+    assert engine.consume_employee_disposal_notice() == ""  # 중복 안내 방지
 
 
 def test_e2e_3_backside_reorient_then_rescan() -> None:

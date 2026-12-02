@@ -454,17 +454,43 @@ class ExecutorNode(Node):
         reference = self._robot.get_current_joints()
         joints = self._approach_joint_target(pose_6d, current, reference)
         if joints is None:
-            self._move_linear(pose)
-            return
+            try:
+                self._move_linear(pose)
+                return
+            except MotionUnreachableError:
+                self._check_interruption(handle)
+                if not self._dry_run:
+                    self._transit_to_6d(handle, pose_6d)
+                    return
+                raise
         if not self._dry_run:
-            self._check_joint_path_fkin(reference, joints)
+            try:
+                self._check_joint_path_fkin(reference, joints)
+            except ReorientPlanningError:
+                # 외곽 자세 간 직접 관절 이동이 작업 범위(x_max/z_max) 밖으로 부풀면
+                # 작업 공간 중앙 상공 허브(X=450mm, Z>=230mm)를 거쳐 안전하게 재진입한다.
+                hub_y = max(-220.0, min(150.0, 0.5 * (current[1] + pose[1])))
+                hub_z = min(self._guard.bounds["z_max"] - 20.0, max(230.0, pose[2]))
+                hub_6d = [450.0, hub_y, hub_z, 0.0, 180.0, pose[3]]
+                hub_joints = self._solve_transit_ik(hub_6d, reference)
+                self._check_joint_path_fkin(reference, hub_joints)
+                self._move_joint(hub_joints, hub_6d)
+                self._robot.verify_cartesian_arrival(hub_6d)
+                self._check_interruption(handle)
+                reference = self._robot.get_current_joints()
+                joints = self._approach_joint_target(pose_6d, self._robot.get_current_pose_6d(), reference)
+                if joints is None:
+                    self._move_linear(pose)
+                    return
+                self._check_joint_path_fkin(reference, joints)
         self._move_joint(joints, pose_6d)
         if not self._dry_run:
             self._robot.verify_cartesian_arrival(pose_6d)
 
     def _approach_joint_target(self, pose, current, reference):
         tilted = abs(abs(current[4]) - 180.0) > 5.0 or abs(abs(pose[4]) - 180.0) > 5.0
-        if not tilted:
+        outer_reach = hypot(pose[0], pose[1]) >= 580.0 or hypot(current[0], current[1]) >= 580.0
+        if not tilted and not outer_reach:
             if self._dry_run:
                 return None
             try:
@@ -1413,8 +1439,8 @@ class ExecutorNode(Node):
                 else:
                     brz = -90.0 if abs(brz - 90.0) < 1e-6 else (-brz)
             elif tier2_drink_pick:
-                # 2단 진열대 누운 토마토주스(주문·폐기 픽업): 선반 바닥(110mm) 고정면 기준 Z=122.0mm 고정 + 실측 각도(-brz)
-                bz = 122.0 + 45.0
+                # 2단 진열대 누운 토마토주스(주문·폐기 픽업): 선반 바닥(110mm) 고정면 기준 Z=116.0mm 고정 + 실측 각도(-brz)
+                bz = 116.0 + 45.0
                 brz = 180.0 if abs(abs(brz) - 180.0) < 1e-6 else (-brz)
             elif apply_depth and self._apply_depth and grasp.category == "pepero_almond" and by > 100.0 and source_z >= 120.0:
                 # 3단 진열대 빼빼로(선반 바닥 184mm): scan_pose 원거리 Depth(+13mm 들뜸) 편차를 차단하기 위해
@@ -1496,9 +1522,12 @@ class ExecutorNode(Node):
                     corner_flipped = grasp.category == "postick"
 
             if not self._dry_run and apply_depth and self._apply_depth and tier2_drink_pick:
-                # 2단 누운 토마토주스가 외곽(r>648mm)에 놓이면 무게중심을 유지하는 한도(-X 최대 25mm) 안에서
-                # 수직 파지 안전 반경(r<=650mm) 내로 당겨 병목 쏠림·처짐을 막는다.
-                if hypot(px, py) > 648.0:
+                if tier2_pull_pick:
+                    # 2단 외곽 누운 토마토주스는 뚜껑을 앞으로 당긴(tier2_pull_dx) 뒤 직육면체 몸통 중심(무게중심 부근, r<=625mm)을 파지한다.
+                    px = max(560.0, px - tier2_pull_dx + 5.0)
+                elif hypot(px, py) > 648.0:
+                    # 2단 누운 토마토주스가 외곽(r>648mm)에 놓이면 무게중심을 유지하는 한도(-X 최대 25mm) 안에서
+                    # 수직 파지 안전 반경(r<=650mm) 내로 당겨 병목 쏠림·처짐을 막는다.
                     max_x = sqrt(max(0.0, 648.0 ** 2 - py ** 2))
                     px = max(px - 25.0, min(px, max_x))
 
@@ -1549,6 +1578,9 @@ class ExecutorNode(Node):
             not self._dry_run and self._apply_depth and is_drink
             and target[0] >= 500.0 and -220.0 <= target[1] <= 90.0 and source_z >= 115.0
         )
+        tier2_raw_x = float(target[0])
+        tier2_pull_pick = tier2_lying_drink and tier2_raw_x > 615.0
+        tier2_pull_dx = max(35.0, min(60.0, tier2_raw_x - 605.0)) if tier2_pull_pick else 0.0
         standing_drink_pick = (
             is_drink
             and not tier2_lying_drink
@@ -1641,8 +1673,8 @@ class ExecutorNode(Node):
         if standing_drink_pick:
             transit_z = min(self._guard.bounds["z_max"], max(transit_z, 240.0))
         elif tier2_lying_drink:
-            # 2단 누운 병(상단 ~173mm) 픽업 시 옆 병과 충분한 여유(+32mm)를 확보하면서 외곽 수직 도달을 유지한다.
-            transit_z = min(transit_z, max(target[2] + 89.0, dest_base_z + 45.0))
+            # 2단 누운 병(상단 ~173mm) 픽업 시 옆 병과 충분한 여유(+37mm)를 확보하면서 수직 도달을 유지한다.
+            transit_z = min(transit_z, max(target[2] + 94.0, dest_base_z + 45.0))
         elif lying_inbound_drink and dest_base_z >= 50.0:
             transit_z = min(transit_z, dest_base_z + 60.0)
         elif grasp.category == "pepero_almond" and max(effective_source_z, dest_base_z) >= 120.0:
@@ -1930,6 +1962,39 @@ class ExecutorNode(Node):
                 ("descend", self._move_linear_6d, (handle, tgt_6d)),
                 ("grasp", self._gripper.move_mm, move_args),
                 ("lift", self._move_linear_6d, (handle, abv_t_6d)),
+                transit_step,
+                *place_steps,
+            ]
+        elif tier2_pull_pick:
+            # 2단 외곽 누운 토마토주스 2단계 픽업:
+            # 1) 로봇 쪽(-X) 뚜껑·병목(cap_x)을 잡아 선반 위 무게중심을 유지한 채 앞으로(tier2_pull_dx) 천천히 슬라이드
+            # 2) 수직 도달이 여유로운 위치(target, r<=625mm)로 나온 직육면체 몸통을 40N으로 단단히 파지·이송
+            cap_x = max(530.0, min(target[0] - 25.0, tier2_raw_x - 88.0))
+            pull_x = cap_x - tier2_pull_dx
+            cap_z = 128.0
+            pull_z = 130.0
+            slow_pull = (min(self._velocity, 20.0), min(self._acceleration, 20.0))
+            cap_above = self._checked_pose([cap_x, target[1], transit_z, target[3]])
+            cap_grip = self._checked_pose([cap_x, target[1], cap_z, target[3]])
+            cap_pull = self._checked_pose([pull_x, target[1], pull_z, target[3]])
+            cap_lift = self._checked_pose([pull_x, target[1], transit_z, target[3]])
+            self.get_logger().info(
+                f"[TIER2_PULL] raw_x={tier2_raw_x:.1f} pull_dx={tier2_pull_dx:.1f} "
+                f"cap_x={cap_x:.1f} -> pull_x={pull_x:.1f} body_x={target[0]:.1f} "
+                f"y={target[1]:.1f} z_cap={cap_z:.1f} z_body={target[2]:.1f}"
+            )
+            steps = [
+                ("open_cap", self._gripper.open_mm, (75.0, 30.0)),
+                ("approach_cap", self._approach, (handle, cap_above)),
+                ("descend_cap", self._move_linear, (cap_grip,)),
+                ("grasp_cap", self._gripper.move_mm, (22.0, 30.0)),
+                ("pull_bottle", self._move_linear, (cap_pull, *slow_pull)),
+                ("release_cap", self._gripper.open_mm, open_args),
+                ("lift_cap", self._move_linear, (cap_lift,)),
+                ("approach", self._move_linear, (above_target,)),
+                ("descend", self._move_linear, (target,)),
+                ("grasp", self._gripper.move_mm, move_args),
+                ("lift", self._move_linear, (above_target,)),
                 transit_step,
                 *place_steps,
             ]

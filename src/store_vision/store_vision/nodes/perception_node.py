@@ -343,7 +343,7 @@ class PerceptionNode(Node):
             return response
         items = []
         flip_live_zone = request.zone == 'flip_zone' and color is not None and color.size > 0
-        display_live_zone = request.zone in ('display', 'inspect') and color is not None and color.size > 0
+        display_live_zone = request.zone in ('display', 'inspect', 'all') and color is not None and color.size > 0
         debug_img = (
             color.copy()
             if ((inbound_scan or flip_live_zone or display_live_zone) and color is not None and color.size)
@@ -395,7 +395,7 @@ class PerceptionNode(Node):
             )
             if fallback_dets:
                 detections = [*detections, *fallback_dets]
-        if request.zone in ('display', 'inspect') and color is not None and color.shape[0] >= 480 and color.shape[1] >= 1000:
+        if request.zone in ('display', 'inspect', 'all') and color is not None and color.shape[0] >= 480 and color.shape[1] >= 1000:
             existing_boxes = [
                 [int(v) for v in d['bbox_px']]
                 for d in detections
@@ -418,7 +418,7 @@ class PerceptionNode(Node):
                     mode = 'postick'
                 elif yolo_cls.lower() in ('pepero_almond', 'pepero_almond_front'):
                     mode = 'pepero'
-            elif request.zone in ('display', 'inspect') and yolo_cls.lower() in ('postick', 'postick_front'):
+            elif request.zone in ('display', 'inspect', 'all') and yolo_cls.lower() in ('postick', 'postick_front'):
                 # 진열대 1단 포스틱도 입고·Flip Zone과 동일한 정면 특징점(SIFT)+90° 축 복원 파이프라인을 적용한다.
                 mode = 'postick'
             normalize_yaw = normalize_rz_360_deg if mode is not None else normalize_rz_deg
@@ -483,7 +483,7 @@ class PerceptionNode(Node):
             depth_mm = float(np.median(valid))
             flip_live_scan = request.zone == 'flip_zone' and color is not None
             display_color_scan = (
-                request.zone in ('display', 'inspect')
+                request.zone in ('display', 'inspect', 'all')
                 and color is not None
                 and yolo_cls.lower() in (
                     'pepero_almond', 'pepero_almond_front', 'pepero',
@@ -1545,11 +1545,10 @@ class PerceptionNode(Node):
                     best_score = -1.0
                     best_roi = rois[prod_idx]
 
-                    skip_drink_closeup_contam = (
-                        products[prod_idx].track_id == 'closeup_0'
-                        and 'drink' in str(products[prod_idx].yolo_class).lower()
-                    )
-                    if contam_detector is not None and not skip_drink_closeup_contam:
+                    # 근접 확대(closeup_0)에서는 VLM이 유통기한·마커 오염을 직접 선명하게 판독하므로
+                    # 확대 반사·광택으로 인한 ContaminationDetector 오탐을 건너뛴다.
+                    skip_closeup_contam = products[prod_idx].track_id == 'closeup_0'
+                    if contam_detector is not None and not skip_closeup_contam:
                         for frame in frames:
                             f_roi = crop_roi_bgr(
                                 frame,

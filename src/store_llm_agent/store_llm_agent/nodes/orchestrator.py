@@ -223,6 +223,12 @@ class OrchestratorNode(Node):
             new_mode = self._fsm.update_vest_detection(detected, conf)
         if new_mode != prev_mode:
             self.get_logger().info(f"모드 자동 전환: {prev_mode} -> {new_mode}")
+            if new_mode == "EMPLOYEE":
+                notice = self._engine.consume_employee_disposal_notice()
+                if notice:
+                    self.get_logger().info(f"[직원 전환 폐기 안내] {notice}")
+                    if self._tts is not None:
+                        self._tts.speak_async(notice)
             self._publish_mode()
             self._publish_ui_snapshot()
 
