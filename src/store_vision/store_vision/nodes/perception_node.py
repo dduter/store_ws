@@ -418,6 +418,9 @@ class PerceptionNode(Node):
                     mode = 'postick'
                 elif yolo_cls.lower() in ('pepero_almond', 'pepero_almond_front'):
                     mode = 'pepero'
+            elif request.zone in ('display', 'inspect') and yolo_cls.lower() in ('postick', 'postick_front'):
+                # 진열대 1단 포스틱도 입고·Flip Zone과 동일한 정면 특징점(SIFT)+90° 축 복원 파이프라인을 적용한다.
+                mode = 'postick'
             normalize_yaw = normalize_rz_360_deg if mode is not None else normalize_rz_deg
             try:
                 x1, y1, x2, y2 = bbox = [int(value) for value in det['bbox_px']]
@@ -465,6 +468,15 @@ class PerceptionNode(Node):
             col, row = int(u), int(v)
             patch = depth[max(0, row - 2):row + 3, max(0, col - 2):col + 3]
             valid = patch[np.isfinite(patch) & (patch > 0)]
+            if not valid.size:
+                # 유광 포장지(포스틱 등) 정중앙 5x5 픽셀에 IR 반사 홀(depth=0)이 생겨도
+                # 검출 자체를 버리지 않도록 bbox 중앙 50% 영역에서 유효 깊이를 폴백 샘플링한다.
+                bw_d, bh_d = x2 - x1, y2 - y1
+                inner_patch = depth[
+                    max(0, y1 + bh_d // 4):min(height, y2 - bh_d // 4),
+                    max(0, x1 + bw_d // 4):min(width, x2 - bw_d // 4),
+                ]
+                valid = inner_patch[np.isfinite(inner_patch) & (inner_patch > 0)]
             if not valid.size:
                 continue
 
@@ -660,7 +672,7 @@ class PerceptionNode(Node):
                     measured = PerceptionNode._extract_3d_grasp_point(
                         pc_kind, box_pts_img, depth, ref_depth_mm,
                         p_base, base_rz, t_base2gripper, self._t_gripper2camera,
-                        fx, fy, cx, cy,
+                        fx, fy, cx, cy, bbox_px=bbox,
                     )
                     if measured is not None:
                         gx, gy, gz, local_ox, local_oy, n_pts = measured
@@ -1014,6 +1026,7 @@ class PerceptionNode(Node):
         fy: float,
         cx: float,
         cy: float,
+        bbox_px: list[int] | None = None,
     ) -> tuple[float, float, float, float, float, int] | None:
         """실제 Depth+실루엣 minAreaRect 4개 꼭짓점을 로봇 Base 3D 좌표로 직접 역투영해 포스틱 코너 / 빼빼로 하단 모서리 파지점을 측정한다."""
         if box_pts_img is None or np.asarray(box_pts_img).shape != (4, 2) or depth is None or depth.size == 0:
@@ -1056,8 +1069,19 @@ class PerceptionNode(Node):
         ):
             # 기울어진 카메라(scan_inbound_pose 21° / scan_pose 20°)에서 부푼 봉지 상면 깊이로 바닥 납작 코너를
             # 역투영하면 16~51mm 시차가 생기므로, 코너 광선을 실제 바닥 실링 평면(입고 -100mm / 1단 +10mm)과 교차시킨다.
+            # 1단(scan_pose)에서 검은 마커가 상단 실루엣을 끊어 box_pts_img가 y1보다 안쪽으로 10px 이상 축소된 경우
+            # YOLO bbox 4꼭짓점으로 보강해 실제 2단 쪽(+X) 끝선 좌표를 잃지 않도록 한다.
+            is_tier1_postick = float(p_base[1]) >= -335.0
+            proj_uv = pts_uv
+            if is_tier1_postick and bbox_px is not None and len(bbox_px) == 4:
+                bx1, by1, bx2, by2 = (float(v) for v in bbox_px)
+                if float(np.min(pts_uv[:, 1])) > by1 + 10.0:
+                    proj_uv = np.array(
+                        [[bx1, by1], [bx2, by1], [bx2, by2], [bx1, by2]],
+                        dtype=np.float64,
+                    )
             cam_o = t_b2c[:3, 3]
-            dirs_cam = np.stack([(pts_uv[:, 0] - cx) / fx, (pts_uv[:, 1] - cy) / fy, np.ones(4)], axis=1)
+            dirs_cam = np.stack([(proj_uv[:, 0] - cx) / fx, (proj_uv[:, 1] - cy) / fy, np.ones(4)], axis=1)
             dirs_base = dirs_cam @ t_b2c[:3, :3].T
             if np.all(np.abs(dirs_base[:, 2]) > 0.1):
                 z_plane = -100.0 if float(p_base[1]) < -335.0 else 10.0
@@ -1077,13 +1101,18 @@ class PerceptionNode(Node):
         ly = dx * sin_r + dy * cos_r
 
         if kind == 'postick':
-            # 1단(scan_pose) 경사 투영 팽창 및 둥근 봉지 모서리 공파지를 막기 위해 실측 꼭짓점에서
-            # 충분히 안쪽(-24mm X, +18mm Y)으로 당기고, 포스틱 실물 치수(155x225mm) 기준
-            # 납작 실링부 중심(ox<=52mm, oy>=-82mm)으로 클램프한다.
+            # 정방향 base_rz 기준 lx=단축(155mm, ±77.5mm), ly=장축(225mm, ±112.5mm).
+            # 1단(scan_pose)은 경사 원근·마커 잘림 보정으로 실제 +X 끝단(-20mm 안쪽, 최대 -115mm)까지
+            # 허용해 2단 쪽 납작 실링 코너를 정확히 물도록 한다.
             br_idx = int(np.argmax(lx - ly))
             lx_tip, ly_tip = float(lx[br_idx]), float(ly[br_idx])
-            ox = min(lx_tip - 24.0, 52.0)
-            oy = max(ly_tip + 18.0, -82.0)
+            is_tier1_postick = float(p_base[0]) >= 350.0 and float(p_base[1]) >= -335.0 and float(p_base[2]) < 100.0
+            if is_tier1_postick:
+                ox = max(56.0, min(lx_tip - 24.0, 66.0))
+                oy = min(-102.0, max(ly_tip + 20.0, -116.0))
+            else:
+                ox = max(58.0, min(lx_tip - 15.0, 65.0))
+                oy = min(-92.0, max(ly_tip + 14.0, -104.0))
             if not (25.0 <= ox <= 95.0 and -128.0 <= oy <= -45.0):
                 return None
             gx = float(p_base[0]) + ox * cos_r + oy * sin_r
@@ -1310,6 +1339,11 @@ class PerceptionNode(Node):
         feat_sign = 0
         if preferred_major_angle_deg is not None and np.isfinite(preferred_major_angle_deg):
             axis_diff = abs(normalize_rz_360_deg(float(preferred_major_angle_deg) - major_angle))
+            if mode == 'postick' and 45.0 < axis_diff < 135.0:
+                # 정사각형에 가까운 포스틱이 경사 스캔(scan_pose) 원근 축소로 minAreaRect 장/단축이
+                # 90° 뒤바뀐 경우, SIFT 정면 특징점 방향에 맞춰 장축을 90° 복원한다.
+                major_angle += 90.0
+                axis_diff = abs(normalize_rz_360_deg(float(preferred_major_angle_deg) - major_angle))
             if axis_diff <= 45.0:
                 feat_sign = 1
             elif axis_diff >= 135.0:
@@ -1412,6 +1446,19 @@ class PerceptionNode(Node):
                     red = (r > g + 35) & (r > b + 35) & (r > 80)
                     pos_top = np.count_nonzero(white & pos) + 2 * np.count_nonzero(red & pos)
                     neg_top = np.count_nonzero(white & neg) + 2 * np.count_nonzero(red & neg)
+                    if max(rw, rh) / max(1.0, min(rw, rh)) < 1.35:
+                        # 정사각형에 가까운 포스틱이 경사 투영으로 90° 축 역전됐고 SIFT 미매칭인 경우,
+                        # 직교 축의 상·하 빨강/흰색 로고 비대칭이 2배 이상 크면 장축을 90° 교정한다.
+                        proj_p = (xs - cx) * (-dy) + (ys - cy) * dx
+                        half_p = max(1e-6, float(np.max(np.abs(proj_p))))
+                        pos_p = (proj_p >= 0.20 * half_p) & (proj_p <= 0.85 * half_p)
+                        neg_p = (proj_p <= -0.20 * half_p) & (proj_p >= -0.85 * half_p)
+                        p_top = np.count_nonzero(white & pos_p) + 2 * np.count_nonzero(red & pos_p)
+                        n_top = np.count_nonzero(white & neg_p) + 2 * np.count_nonzero(red & neg_p)
+                        if abs(p_top - n_top) > max(40, int(1.8 * abs(pos_top - neg_top))):
+                            dx, dy = -dy, dx
+                            major_angle += 90.0
+                            pos_top, neg_top = p_top, n_top
                 if abs(pos_top - neg_top) >= 15:
                     # 장축 벡터를 로고 반대편인 상품 바닥 쪽으로 맞춘다.
                     if pos_top > neg_top:
@@ -1498,7 +1545,11 @@ class PerceptionNode(Node):
                     best_score = -1.0
                     best_roi = rois[prod_idx]
 
-                    if contam_detector is not None:
+                    skip_drink_closeup_contam = (
+                        products[prod_idx].track_id == 'closeup_0'
+                        and 'drink' in str(products[prod_idx].yolo_class).lower()
+                    )
+                    if contam_detector is not None and not skip_drink_closeup_contam:
                         for frame in frames:
                             f_roi = crop_roi_bgr(
                                 frame,

@@ -1439,15 +1439,19 @@ class ExecutorNode(Node):
                     m_ox = dx_m * cos(rz_rad_m) - dy_m * sin(rz_rad_m)
                     m_oy = dx_m * sin(rz_rad_m) + dy_m * cos(rz_rad_m)
                     if 25.0 <= m_ox <= 95.0 and -128.0 <= m_oy <= -45.0:
-                        # 수직 이송(pick_place)은 얇은 끝단 미끄러짐과 질소 중앙부 압박(actual>=35mm)을 동시에 막기 위해
-                        # 외측일 때만 소폭(4mm) 당기고, 최소 외곽 한계(ox>=56, oy<=-88)를 지킨다.
+                        # 수직 이송(pick_place)은 얇은 끝단 미끄러짐과 질소/과자 중앙부 압박을 동시에 막기 위해
+                        # Flip Zone·1단 진열대 모두 최소 외곽 한계(ox>=58, oy<=-92)를 강제한다.
                         if is_live_flip_scan:
                             if m_ox > 64.0:
                                 m_ox -= 4.0
                             if m_oy < -94.0:
                                 m_oy += 4.0
-                            m_ox = max(56.0, m_ox)
-                            m_oy = min(-88.0, m_oy)
+                            m_ox = max(58.0, min(65.0, m_ox))
+                            m_oy = min(-92.0, max(-104.0, m_oy))
+                        else:
+                            # 1단 진열대는 2단 쪽(+X) 납작 실링 코너까지 충분히 올라가도록 oy -116mm까지 허용한다.
+                            m_ox = max(56.0, min(66.0, m_ox))
+                            m_oy = min(-102.0, max(-116.0, m_oy))
                         ox, oy = m_ox, m_oy
                         measured_local_xy = (m_ox, m_oy)
                         self.get_logger().info(
@@ -1468,13 +1472,13 @@ class ExecutorNode(Node):
                 )
 
             px, py, prz = compute_offset_xy_rz(brz)
-            # Flip Zone(3단 기둥 Y>=95) 및 1단 진열대(3단 기둥 Y>=85 또는 2단 선반 하단 X>=565) 간섭 코너만 열린 반대 코너로 전환한다.
-            # (1단 2번 슬롯 포스틱은 바깥쪽 -Y 코너가 유일한 열린 공간이므로 반경 >550mm 조건으로 반대쪽 인접 포스틱 위로 뒤집지 않는다.)
+            # Flip Zone(3단 기둥 Y>=95) 및 1단 진열대(3단 기둥 Y>=60 또는 2단 선반 앞 모서리 X>=490, RG2 관절 반경 +55mm 고려)
+            # 간섭 코너는 2단 선반·기둥에서 완전히 떨어진 로봇 쪽(-X) 열린 납작 코너로 자동 전환한다.
             flip_near_shelf = is_live_flip_scan and px >= 340.0 and py >= 95.0
             tier1_near_shelf = (
                 not self._dry_run and not is_live_flip_scan and by >= -335.0
-                and source_z < 100.0 and grasp.category == "postick"
-                and (py >= 85.0 or px >= 565.0)
+                and grasp.category == "postick"
+                and (py >= 60.0 or px >= 490.0)
             )
             if (
                 apply_depth
@@ -1485,18 +1489,18 @@ class ExecutorNode(Node):
                 alt_px, alt_py, alt_prz = compute_offset_xy_rz(alt_brz)
                 if (
                     (flip_near_shelf and alt_py < py - 20.0)
-                    or (tier1_near_shelf and alt_py < 85.0 and alt_px < 565.0)
+                    or (tier1_near_shelf and alt_py < 60.0 and alt_px < 490.0)
                     or (not flip_near_shelf and not tier1_near_shelf and hypot(alt_px, alt_py) < hypot(px, py))
                 ):
                     px, py, prz = alt_px, alt_py, alt_prz
                     corner_flipped = grasp.category == "postick"
 
             if not self._dry_run and apply_depth and self._apply_depth and tier2_drink_pick:
-                # 2단 누운 토마토주스가 외곽(r>645mm, 예: X=670, Y=-139)에 놓이면 수직 도달 한계를 넘기므로
-                # 병 몸통(-X 방향, 최대 38mm) 안쪽으로 당겨 수직 파지 안전 반경(r<=647mm) 내에서 몸통을 확실히 잡는다.
-                if hypot(px, py) > 645.0:
-                    max_x = sqrt(max(0.0, 645.0 ** 2 - py ** 2))
-                    px = max(px - 38.0, min(px, max_x))
+                # 2단 누운 토마토주스가 외곽(r>648mm)에 놓이면 무게중심을 유지하는 한도(-X 최대 25mm) 안에서
+                # 수직 파지 안전 반경(r<=650mm) 내로 당겨 병목 쏠림·처짐을 막는다.
+                if hypot(px, py) > 648.0:
+                    max_x = sqrt(max(0.0, 648.0 ** 2 - py ** 2))
+                    px = max(px - 25.0, min(px, max_x))
 
             pz = pose[2]
             if apply_depth and self._apply_depth:
@@ -1514,7 +1518,7 @@ class ExecutorNode(Node):
                     live_floor = -999.0
                     if not self._dry_run:
                         if tier2_drink_pick:
-                            live_floor = 122.0  # 2단 선반 바닥(110mm) 위 12mm 안전 하한
+                            live_floor = 116.0  # 2단 선반 바닥(110mm) 위 6mm(Ø63mm 원통 중심부 확실 파지)
                         elif lying_inbound_drink:
                             live_floor = -106.0
                         elif by < -335.0 and grasp.category == "postick":
@@ -1523,8 +1527,11 @@ class ExecutorNode(Node):
                             live_floor = -126.0  # 닫힘(84mm, +13mm 단축) 손끝 기준 -113mm(입고상자 바닥 위 2mm) 안전 하한
                         elif by >= -335.0 and source_z < 100.0 and grasp.category == "pepero_almond":
                             live_floor = -11.0  # Flip Zone 빼빼로 닫힘(84mm, +13mm 단축) 손끝 기준 +2mm(바닥 -1mm 위 3mm) 안전 하한
-                        elif by >= -335.0 and source_z < 100.0 and grasp.category == "postick":
-                            live_floor = 0.5  # Flip Zone·1단 진열대 수직 포스틱 코너 파지(실측 바닥 -1mm 위 1.5mm 여유)
+                        elif by >= -335.0 and grasp.category == "postick":
+                            # 포스틱은 항상 1단/Flip Zone 바닥 평면에 놓이므로 깊이 튐(예: raw_z=114mm)으로 공중 파지하지 않게 고정한다.
+                            live_floor = 0.5
+                            bz = 1.0
+                            depth_off = 0.0
                         elif by >= -335.0 and source_z < 100.0:
                             live_floor = 3.0  # 작업대·1단·Flip Zone 실측 바닥(-1mm) 위 4mm 안전 하한
                     elif lying_inbound_drink:
@@ -1634,8 +1641,8 @@ class ExecutorNode(Node):
         if standing_drink_pick:
             transit_z = min(self._guard.bounds["z_max"], max(transit_z, 240.0))
         elif tier2_lying_drink:
-            # 2단 누운 병(상단 ~173mm) 픽업 시 240mm 고공 상승 대신 190mm로 이동해 외곽 수직 도달 한계를 확보한다.
-            transit_z = min(transit_z, max(target[2] + 68.0, dest_base_z + 45.0))
+            # 2단 누운 병(상단 ~173mm) 픽업 시 옆 병과 충분한 여유(+32mm)를 확보하면서 외곽 수직 도달을 유지한다.
+            transit_z = min(transit_z, max(target[2] + 89.0, dest_base_z + 45.0))
         elif lying_inbound_drink and dest_base_z >= 50.0:
             transit_z = min(transit_z, dest_base_z + 60.0)
         elif grasp.category == "pepero_almond" and max(effective_source_z, dest_base_z) >= 120.0:
@@ -1838,7 +1845,10 @@ class ExecutorNode(Node):
 
         # drink_lying의 50mm/0mm/40N은 플립존 뚜껑 굴리기(reorient) 전용이므로,
         # 일반 이송(pick_place) 시에는 Ø63mm 몸통 파지 규격(85mm / 20mm / 40N)을 사용합니다.
-        if lying_inbound_drink or tier2_lying_drink:
+        if tier2_lying_drink:
+            # 2단 무거운 토마토주스(500ml) 처짐·미끄러짐을 막기 위해 40N으로 단단히 원통 몸통을 파지한다.
+            transfer_open, transfer_width, transfer_force = 95.0, 35.0, 40.0
+        elif lying_inbound_drink:
             transfer_open, transfer_width, transfer_force = 95.0, 47.0, 28.0
         elif grasp.category == "drink_lying":
             transfer_open = 85.0 if not goal.get("grasp_width_mm") else grasp.open_width_mm

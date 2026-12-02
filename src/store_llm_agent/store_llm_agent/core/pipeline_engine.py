@@ -405,12 +405,24 @@ class StorePipelineEngine:
     ) -> bool:
         """진열대 스캔에서 Unreadable/Unjudgeable인 정면 상품 중 요청 대상만 낮은 단 순서로 근접 재촬영한다."""
         # 이전/현재 스캔에서 이미 명확히 판정된 진열 상품 결과도 캐시해 재스캔 시 Unreadable 흔들림을 방지한다.
+        # 단, 2단 주스·3단 빼빼로는 원거리 scan_pose에서 작은 유통기한 숫자를 만료로 오인할 수 있으므로
+        # 원거리 'Expired' 판정은 캐시하지 않고 근접 재스캔으로 재확인한다.
+        def _needs_far_expired_confirm(prod: Any) -> bool:
+            return (
+                prod.status == "Expired"
+                and (
+                    prod.yolo_class in ("drink_front", "pepero_almond_front")
+                    or prod.robot_product_key in ("drink", "drink_lying", "drink_standing", "pepero_almond")
+                )
+            )
+
         for p in world_state.products:
             if (
                 (p.location.startswith("tier_") or p.location == "display_area")
                 and p.pose_valid
                 and not p.is_backside
                 and p.status in ("Normal", "Expired", "MarkerContaminated")
+                and not _needs_far_expired_confirm(p)
             ):
                 key = (str(p.yolo_class), int(round(p.pose[0] / 30.0)), int(round(p.pose[1] / 30.0)))
                 closeup_cache.setdefault(key, (str(p.status), str(p.expiration_raw or ""), str(p.disposal_reason or "")))
@@ -421,7 +433,7 @@ class StorePipelineEngine:
                 if (p.location.startswith("tier_") or p.location == "display_area")
                 and p.pose_valid
                 and not p.is_backside
-                and p.status in ("Unreadable", "Unjudgeable")
+                and (p.status in ("Unreadable", "Unjudgeable") or _needs_far_expired_confirm(p))
                 and self._matches_inspect_filter(p, parsed, trace)
             ),
             key=self._inspect_tier_rank,
@@ -1613,12 +1625,19 @@ class StorePipelineEngine:
                     )
 
             if zone == "inspect" and task_spec.subgoals:
+                raw_cmd = ((parsed.raw_text if parsed else "") or getattr(trace, "input_text", "") or "").lower()
+                disposal_only = (
+                    any(kw in raw_cmd for kw in ("폐기", "버려", "치워", "유통기한", "오염"))
+                    and not any(kw in raw_cmd for kw in ("뒤집", "반전", "정면", "앞면"))
+                )
                 filtered_sgs = [
                     sg for sg in task_spec.subgoals
                     if sg.goal_type == "buffer_empty"
                     or not sg.track_id
                     or (
                         (p_sg := world_state.get_product(sg.track_id)) is not None
+                        and p_sg.location not in ("unknown", "inbound_box")
+                        and not (disposal_only and sg.goal_type == "front_facing")
                         and self._matches_inspect_filter(p_sg, parsed, trace)
                     )
                 ]
