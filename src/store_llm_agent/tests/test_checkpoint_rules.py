@@ -349,6 +349,12 @@ def test_inbound_skips_vlm_and_subsequent_inspect_runs_vlm() -> None:
 
     trace = engine.handle_command("입고 물품 정리해")
     assert trace.success is True
+    assert calls == [("inbound", False)]
+
+    parser.parse_intent.return_value = OrderConditions(intent="inspect")
+    formalizer.formalize.return_value = (TaskSpec(intent="inspect", subgoals=[]), [])
+    trace_inspect = engine.handle_command("유통기한 지난 상품 검수해")
+    assert trace_inspect.success is True
     assert calls == [("inbound", False), ("inspect", True)]
 
 

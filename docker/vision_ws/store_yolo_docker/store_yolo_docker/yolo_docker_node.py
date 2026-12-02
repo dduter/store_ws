@@ -22,8 +22,10 @@ class YoloDockerNode(Node):
         self.declare_parameter('conf_threshold', 0.40)
         self.declare_parameter('vest_weights_path', '/config/weights/vest.pt')
         self.declare_parameter('vest_conf_threshold', 0.70)
-        self._d435i_vest_estop_enabled = self.declare_parameter('d435i_vest_estop_enabled', True).value
-        self._d435i_vest_conf_threshold = self.declare_parameter('d435i_vest_conf_threshold', 0.70).value
+        self._d435i_vest_estop_enabled = self.declare_parameter('d435i_vest_estop_enabled', False).value
+        self._d435i_vest_conf_threshold = self.declare_parameter('d435i_vest_conf_threshold', 0.85).value
+        self._d435i_vest_min_frames = int(self.declare_parameter('d435i_vest_min_frames', 3).value)
+        self._d435i_vest_hit_streak = 0
 
         weights_path = self.get_parameter('weights_path').get_parameter_value().string_value
         self.conf_threshold = (
@@ -88,12 +90,22 @@ class YoloDockerNode(Node):
     def _has_workspace_vest(self, model, result) -> bool:
         if result.boxes is None:
             return False
-        return any(
-            str(model.names.get(int(box.cls[0].item()), '')).strip().lower()
-            in ('vest', 'fluorescent_vest')
-            and float(box.conf[0].item()) >= self._d435i_vest_conf_threshold
-            for box in result.boxes
-        )
+        frame_shape = getattr(result, 'orig_shape', None)
+        h = int(frame_shape[0]) if frame_shape is not None and len(frame_shape) >= 2 else 0
+        w = int(frame_shape[1]) if frame_shape is not None and len(frame_shape) >= 2 else 0
+        for box in result.boxes:
+            name = str(model.names.get(int(box.cls[0].item()), '')).strip().lower()
+            conf = float(box.conf[0].item())
+            if name not in ('vest', 'fluorescent_vest') or conf < self._d435i_vest_conf_threshold:
+                continue
+            if h >= 240 and w >= 240 and getattr(box, 'xyxy', None) is not None:
+                x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
+                area_ratio = max(0.0, (x2 - x1) * (y2 - y1)) / float(w * h)
+                # 그리퍼 노란 패드(화면 하단 끝) 또는 작은 노란 배경 조각 오탐 제외
+                if y1 >= 0.82 * h or area_ratio < 0.025:
+                    continue
+            return True
+        return False
 
     def on_color_image(self, msg: Image) -> None:
         enabled = self._d435i_vest_estop_enabled
@@ -122,9 +134,17 @@ class YoloDockerNode(Node):
         except Exception as exc:
             self.get_logger().warning(f'D435i YOLO 추론 실패: {exc}')
             return
+        min_frames = int(getattr(self, '_d435i_vest_min_frames', 1))
         if vest_detected:
-            self.estop_pub.publish(Bool(data=True))
-            self.get_logger().warning('D435i 작업공간에서 조끼를 감지해 비상 정지를 요청합니다.')
+            streak = int(getattr(self, '_d435i_vest_hit_streak', 0)) + 1
+            self._d435i_vest_hit_streak = streak
+            if streak >= min_frames:
+                self.estop_pub.publish(Bool(data=True))
+                self.get_logger().warning(
+                    f'D435i 작업공간에서 조끼를 연속 {streak}프레임 감지해 비상 정지를 요청합니다.'
+                )
+        else:
+            self._d435i_vest_hit_streak = 0
         if res is None:
             return
         h, w = frame.shape[:2]

@@ -39,9 +39,9 @@ reorient:
   vertical_edge_offset_mm: 65.0
   vertical_mid_y_offset_mm: 0.0
   vertical_sweep_y_mm: 145.0
-  vertical_lift_delta_mm: 165.0
-  vertical_mid_z_delta_mm: 145.0
-  vertical_release_z_delta_mm: 105.0
+  vertical_lift_delta_mm: 205.0
+  vertical_mid_z_delta_mm: 190.0
+  vertical_release_z_delta_mm: 120.0
 
 gripper:
   type: "rg2"

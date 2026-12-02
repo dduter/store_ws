@@ -1,4 +1,4 @@
-from math import atan2, cos, degrees, hypot, isfinite, radians, sin
+from math import atan2, cos, degrees, hypot, isfinite, radians, sin, sqrt
 from pathlib import Path
 from threading import RLock
 from time import monotonic, sleep
@@ -319,9 +319,55 @@ class ExecutorNode(Node):
         except TaskFailure as exc:
             if exc.code == "J6_LIMIT_VIOLATION":
                 self.get_logger().warning(f"J6 차단: stage={stage}")
+            else:
+                self._log_step_failure(stage, index, total, exc)
             raise
+        except Exception as exc:
+            self._log_step_failure(stage, index, total, exc)
+            raise
+        if (
+            not self._dry_run
+            and stage in ("open_gripper", "repick_open")
+            and args
+            and isinstance(args[0], (int, float))
+            and float(args[0]) >= 30.0
+            and hasattr(self._gripper, "get_width_mm")
+        ):
+            target_open = float(args[0])
+            try:
+                actual_open = float(self._gripper.get_width_mm())
+            except Exception as exc:
+                self.get_logger().warning(f"[GRIPPER_OPEN] stage={stage} 실측 폭 조회 실패: {exc}")
+            else:
+                self.get_logger().info(
+                    f"[GRIPPER_OPEN] stage={stage} target={target_open:.1f}mm actual={actual_open:.1f}mm"
+                )
+                if actual_open < target_open - 25.0:
+                    self.get_logger().error(
+                        f"[GRIPPER_OPEN_FAIL] 그리퍼가 충분히 열리지 않아 하강을 중단합니다 "
+                        f"(target={target_open:.1f}mm, actual={actual_open:.1f}mm)"
+                    )
+                    raise TaskFailure("GRIPPER_NOT_OPEN", True)
         with self._state:
             self._check_interruption(handle)
+
+    def _log_step_failure(self, stage, index, total, exc):
+        pose_text = "unknown"
+        width_text = "unknown"
+        try:
+            cur = self._robot.get_current_pose_6d()
+            pose_text = str([round(float(v), 1) for v in cur])
+        except Exception:
+            pass
+        if not self._dry_run and hasattr(self._gripper, "get_width_mm"):
+            try:
+                width_text = f"{float(self._gripper.get_width_mm()):.1f}mm"
+            except Exception:
+                pass
+        self.get_logger().error(
+            f"[STEP_FAIL] stage={stage} ({index}/{total}) pose={pose_text} "
+            f"rg2_width={width_text} err={exc}"
+        )
 
     def _checked_pose(self, pose):
         check = self._guard.validate_pose(pose)
@@ -362,19 +408,49 @@ class ExecutorNode(Node):
         if current[2] < pose[2] and (raise_at_same_xy or current[:2] != pose[:2]):
             # 현재 XY에서 먼저 상승한 뒤 목표 XY로 이동합니다.
             vertical = self._checked_pose([*current[:2], pose[2], current[5]])
+            if not self._dry_run and not raise_at_same_xy and current[2] >= 225.0:
+                # 이미 3단 상단(207mm) 위 공중에 떠 있는 외곽 자세(예: 근접 스캔 r≈615mm, Z=244mm)에서
+                # 제자리 수직 상승(Z=260mm)이 M0609 상공 돔 한계를 넘으면, 제자리 상승을 생략하고
+                # 후속 관절 이동(_transit_to_6d)으로 안쪽을 향해 상승 이동한다.
+                vertical_6d = [*vertical[:3], current[3], current[4], vertical[3]]
+                try:
+                    self._solve_transit_ik(vertical_6d, list(self._robot.get_current_joints()))
+                except ReorientPlanningError:
+                    self.get_logger().info(
+                        f"[RAISE_SKIP] 현재 Z={current[2]:.1f}mm 외곽({current[0]:.1f},{current[1]:.1f})에서 "
+                        f"수직 상승(Z={pose[2]:.1f}mm) IK 한계 초과 -> 후속 상공 이동으로 전환"
+                    )
+                    return True
             self._check_interruption(handle)
-            if move_6d is None:
-                self._robot.move_linear_4d(
-                    vertical, self._velocity, self._acceleration, rx=current[3], ry=current[4],
-                )
-            else:
-                move_6d([*vertical[:3], *current[3:]])
+            try:
+                if move_6d is None:
+                    self._robot.move_linear_4d(
+                        vertical, self._velocity, self._acceleration, rx=current[3], ry=current[4],
+                    )
+                else:
+                    move_6d([*vertical[:3], *current[3:]])
+            except MotionUnreachableError:
+                self._check_interruption(handle)
+                if (
+                    not self._dry_run and not raise_at_same_xy
+                    and self._robot.get_current_pose_6d()[2] >= 225.0
+                ):
+                    self.get_logger().info(
+                        f"[RAISE_SKIP] 현재 Z={current[2]:.1f}mm 외곽에서 직선 수직 상승(Z={pose[2]:.1f}mm) "
+                        f"미도달 -> 후속 관절 상공 이동(_transit_to_6d)으로 전환"
+                    )
+                    return True
+                raise
+        return False
 
     def _approach(self, handle, pose):
-        self._raise_for_approach(handle, pose)
+        raise_skipped = self._raise_for_approach(handle, pose)
         self._check_interruption(handle)
         current = self._robot.get_current_pose_6d()
         pose_6d = [*pose[:3], 0.0, 180.0, pose[3]]
+        if raise_skipped and not self._dry_run:
+            self._transit_to_6d(handle, pose_6d)
+            return
         reference = self._robot.get_current_joints()
         joints = self._approach_joint_target(pose_6d, current, reference)
         if joints is None:
@@ -387,7 +463,7 @@ class ExecutorNode(Node):
             self._robot.verify_cartesian_arrival(pose_6d)
 
     def _approach_joint_target(self, pose, current, reference):
-        tilted = abs(abs(current[4]) - 180.0) > 5.0
+        tilted = abs(abs(current[4]) - 180.0) > 5.0 or abs(abs(pose[4]) - 180.0) > 5.0
         if not tilted:
             if self._dry_run:
                 return None
@@ -396,7 +472,9 @@ class ExecutorNode(Node):
             except MotionUnreachableError:
                 pass
             else:
-                if abs(pred_j6 - cur_j6) <= 180.0:
+                # 90°를 초과하는 큰 회전(특히 ±180° 부근)을 movel로 실행하면 Doosan 제어기가 반대 방향으로
+                # J6를 감아 +206°처럼 한계(±170°)를 초과할 수 있으므로 movej(IK 명시 각도)로 안전하게 접근한다.
+                if abs(pred_j6 - cur_j6) <= 90.0 and self._guard.check_j6_limit(pred_j6):
                     return None
         if not self._guard.check_j6_limit(reference[5]):
             raise TaskFailure("J6_LIMIT_VIOLATION", True)
@@ -412,6 +490,16 @@ class ExecutorNode(Node):
             max_j2_abs=92.0,
             preserve_wrist_direction=True,
         )
+        if joints is None:
+            # 폐기통(outer_dest_tilt)·근접 스캔 직후 외곽 선반(tier_3_1 등) 이동 시 손목 방향(J4/J5) 전환 허용 폴백(FK/J6 검사 유지)
+            joints = self._robot.solve_continuous_ik(
+                pose, list(reference),
+                max_joint_deltas=(175.0, 130.0, 130.0, 185.0, 150.0, 300.0),
+                max_j3_abs=134.0,
+                j6_limits=(self._guard.j6_min_deg, self._guard.j6_max_deg),
+                max_j2_abs=105.0,
+                preserve_wrist_direction=False,
+            )
         if joints is None:
             raise MotionUnreachableError("상공 접근 자세의 연속 관절 해가 없습니다.")
         return joints
@@ -449,6 +537,15 @@ class ExecutorNode(Node):
             max_j2_abs=92.0,
             preserve_wrist_direction=True,
         )
+        if joints is None:
+            joints = self._robot.solve_continuous_ik(
+                pose, reference,
+                max_joint_deltas=(175.0, 130.0, 130.0, 185.0, 150.0, 300.0),
+                max_j3_abs=134.0,
+                j6_limits=(self._guard.j6_min_deg, self._guard.j6_max_deg),
+                max_j2_abs=105.0,
+                preserve_wrist_direction=False,
+            )
         if joints is None:
             raise ReorientPlanningError("OUT_OF_REACH", "transit의 연속 관절 해가 없습니다.")
         return joints
@@ -499,7 +596,37 @@ class ExecutorNode(Node):
             raise TaskFailure("J6_LIMIT_VIOLATION", True)
 
     def _verify_grasp(self, handle, grasp, above_target, retreat=None):
-        if self._check_grip and not self._gripper.is_grip_detected():
+        if not self._check_grip:
+            return
+        gripped = bool(self._gripper.is_grip_detected())
+        actual_w = None
+        if hasattr(self._gripper, "get_width_mm"):
+            try:
+                actual_w = float(self._gripper.get_width_mm())
+            except Exception:
+                actual_w = None
+        if not self._dry_run or not gripped:
+            tcp_text = "unknown"
+            try:
+                cur = self._robot.get_current_pose_6d()
+                tcp_text = str([round(float(v), 1) for v in cur[:3]])
+            except Exception:
+                pass
+            diag = ""
+            if not gripped and actual_w is not None:
+                if actual_w <= max(5.0, grasp.grasp_width_mm + 5.0):
+                    diag = " hint=허공파지/미끄럼(Z높음 또는 XY이탈)"
+                elif actual_w >= grasp.open_width_mm - 15.0:
+                    diag = " hint=미닫힘/모서리걸림(각도·XY확인)"
+                else:
+                    diag = " hint=약한파지/미감지"
+            w_str = f"{actual_w:.1f}mm" if actual_w is not None else "n/a"
+            self.get_logger().info(
+                f"[GRASP_CHECK] cat={grasp.category} open={grasp.open_width_mm:.1f} "
+                f"target={grasp.grasp_width_mm:.1f} actual={w_str} gripped={gripped} "
+                f"tcp={tcp_text}{diag}"
+            )
+        if not gripped:
             self._step(handle, "grasp_fail_retreat", 0, 1, retreat or self._move_linear, above_target)
             self._step(handle, "grasp_fail_release", 1, 1, self._gripper.open_mm,
                        grasp.open_width_mm, grasp.grasp_force_n)
@@ -761,7 +888,9 @@ class ExecutorNode(Node):
             elif not self._dry_run:
                 raise ReorientPlanningError("OUT_OF_REACH", "관절 이동 경로의 정기구학을 확인할 수 없습니다.")
 
-    def _execute_back_tilt_vertical_flip(self, handle, target, grasp, open_args, move_args):
+    def _execute_back_tilt_vertical_flip(
+        self, handle, target, grasp, open_args, move_args, *, measured_grasp_point=None,
+    ):
         robot = self._robot
         cur_joints = list(robot.get_current_joints())
         params = dict(self._vertical_flip_params)
@@ -781,6 +910,31 @@ class ExecutorNode(Node):
             params["release_z_delta_mm"] = grasp.vertical_release_z_delta_mm
         params["corner_x_offset_mm"] = grasp.vertical_corner_x_offset_mm
         params["entry_axis"] = grasp.vertical_entry_axis
+        if (
+            measured_grasp_point is not None
+            and len(measured_grasp_point) >= 4
+            and all(map(isfinite, measured_grasp_point[:4]))
+            and float(measured_grasp_point[3]) > 0.5
+        ):
+            # 카메라 Depth+실루엣 3D 점군에서 직접 측정한 실제 코너/모서리 좌표를 오프셋 대신 직접 사용한다.
+            rz_rad = radians(float(target[3]))
+            dx_m = float(measured_grasp_point[0]) - float(target[0])
+            dy_m = float(measured_grasp_point[1]) - float(target[1])
+            m_ox = dx_m * cos(rz_rad) - dy_m * sin(rz_rad)
+            m_oy = dx_m * sin(rz_rad) + dy_m * cos(rz_rad)
+            if grasp.vertical_entry_axis == "x" and 25.0 <= m_ox <= 90.0 and -120.0 <= m_oy <= -45.0:
+                params["corner_x_offset_mm"] = m_ox
+                params["edge_offset_mm"] = -m_oy
+                self.get_logger().info(
+                    f"[REORIENT_PC] cat={grasp.category} measured={[round(float(v), 1) for v in measured_grasp_point[:3]]} "
+                    f"-> corner_x={m_ox:.1f}, edge={-m_oy:.1f} (카탈로그 고정 오프셋 대체)"
+                )
+            elif grasp.vertical_entry_axis == "y" and -100.0 <= m_oy <= -55.0:
+                params["edge_offset_mm"] = -m_oy
+                self.get_logger().info(
+                    f"[REORIENT_PC] cat={grasp.category} measured={[round(float(v), 1) for v in measured_grasp_point[:3]]} "
+                    f"-> edge={-m_oy:.1f} (카탈로그 고정 오프셋 대체)"
+                )
         approach, descend, grip, lift, mid, flip, release, reverse, retreat = (
             plan_back_tilt_vertical_flip(target, cur_joints[5], self._guard, **params)
         )
@@ -886,6 +1040,43 @@ class ExecutorNode(Node):
             j_retreat = solve(retreat_6d, j_mid, max_joint_deltas=roll_deltas, stage="retreat")
             joint_set = (j_app, j_grp, j_mid, j_end, j_retreat)
 
+        j_end_pull = None
+        end_pull_6d = None
+        j_end_lift = None
+        end_lift_6d = None
+        if not self._dry_run:
+            # 포스틱(entry_axis='x')·빼빼로(entry_axis='y') 공통 ㄷ자 이탈:
+            # release_flip에서 그리퍼를 최대(110mm)로 끝까지 연 뒤, 진행방향(-tool_Z = +Y/+Z)으로 45mm 더 빼내고
+            # 수직 상승(+Z)해 상품을 전혀 건드리지 않고 복귀한다.
+            rx_f, ry_f = radians(fwd_orientation[0]), radians(fwd_orientation[1])
+            back_vx = -cos(rx_f) * sin(ry_f)
+            back_vy = -sin(rx_f) * sin(ry_f)
+            back_vz = -cos(ry_f)
+            for pull_d in (45.0, 30.0):
+                px_e = end_6d[0] + pull_d * back_vx
+                py_e = end_6d[1] + pull_d * back_vy
+                pz_e = min(self._guard.bounds["z_max"], end_6d[2] + pull_d * back_vz)
+                cand_pull = [px_e, py_e, pz_e, *fwd_orientation]
+                if not self._guard.validate_pose(cand_pull[:4]).ok:
+                    continue
+                cand_jp = robot.solve_continuous_ik(
+                    cand_pull, j_end, j6_limits=j6_limits, max_joint_deltas=roll_deltas,
+                )
+                if cand_jp is not None and self._guard.check_j6_limit(cand_jp[5]):
+                    j_end_pull, end_pull_6d = cand_jp, cand_pull
+                    break
+            lift_ref_6d = end_pull_6d if end_pull_6d is not None else end_6d
+            lift_ref_j = j_end_pull if j_end_pull is not None else j_end
+            for dz in (140.0, 105.0, 75.0):
+                cand_z = min(self._guard.bounds["z_max"], lift_ref_6d[2] + dz)
+                cand_6d = [lift_ref_6d[0], lift_ref_6d[1], cand_z, *fwd_orientation]
+                cand_j = robot.solve_continuous_ik(
+                    cand_6d, lift_ref_j, j6_limits=j6_limits, max_joint_deltas=roll_deltas,
+                )
+                if cand_j is not None and self._guard.check_j6_limit(cand_j[5]):
+                    j_end_lift, end_lift_6d = cand_j, cand_6d
+                    break
+
         if not all(self._guard.check_j6_limit(joints[5]) for joints in joint_set):
             raise TaskFailure("J6_LIMIT_VIOLATION", True)
 
@@ -898,6 +1089,15 @@ class ExecutorNode(Node):
             self._check_joint_path_fkin(j_app, j_grp)
             self._check_joint_path_fkin(j_app, j_mid)
         self._check_joint_path_fkin(j_mid, j_end, fractions=(0.2, 0.4, 0.6, 0.8, 1.0))
+        prev_j = j_end
+        if j_end_pull is not None:
+            self._check_joint_path_fkin(prev_j, j_end_pull)
+            prev_j = j_end_pull
+        if j_end_lift is not None:
+            self._check_joint_path_fkin(prev_j, j_end_lift)
+            prev_j = j_end_lift
+        if prev_j is not j_end:
+            self._check_joint_path_fkin(prev_j, j_mid)
         self._check_joint_path_fkin(j_mid, j_retreat)
 
         speeds = (
@@ -909,6 +1109,8 @@ class ExecutorNode(Node):
             robot.move_joint(joints, *speeds)
             if self._dry_run and sim_pose is not None:
                 robot.set_simulated_reference_pose(sim_pose)
+
+        release_open_args = (110.0, open_args[1]) if not self._dry_run else open_args
 
         if slide_in > 0.0:
             def approach_outside():
@@ -931,7 +1133,7 @@ class ExecutorNode(Node):
             self._step(handle, lift.stage, 6, total, move_joint, j_lift, app_6d)
             self._step(handle, mid.stage, 7, total, move_joint, j_mid, mid_6d)
             self._step(handle, flip.stage, 8, total, move_joint, j_end, end_6d)
-            self._step(handle, release.stage, 9, total, self._gripper.open_mm, *open_args)
+            self._step(handle, release.stage, 9, total, self._gripper.open_mm, *release_open_args)
             self._step(handle, reverse.stage, 10, total, move_joint, j_mid, mid_6d)
             self._step(handle, retreat.stage, 11, total, move_joint, j_retreat, retreat_6d)
             return
@@ -946,7 +1148,12 @@ class ExecutorNode(Node):
             self._check_interruption(handle)
             move_joint(j_app, app_6d)
 
-        total = 10
+        escape_steps = []
+        if j_end_pull is not None:
+            escape_steps.append(("pull_back_flip", j_end_pull, end_pull_6d))
+        if j_end_lift is not None:
+            escape_steps.append(("lift_clear_flip", j_end_lift, end_lift_6d))
+        total = 10 + len(escape_steps)
         self._step(handle, "open_gripper", 1, total, self._gripper.open_mm, *open_args)
         self._step(handle, approach.stage, 2, total, approach_back)
         self._step(handle, descend.stage, 3, total, move_joint, j_grp, grp_6d)
@@ -955,9 +1162,13 @@ class ExecutorNode(Node):
         self._step(handle, lift.stage, 5, total, move_joint, j_app, app_6d)
         self._step(handle, mid.stage, 6, total, move_joint, j_mid, mid_6d)
         self._step(handle, flip.stage, 7, total, move_joint, j_end, end_6d)
-        self._step(handle, release.stage, 8, total, self._gripper.open_mm, *open_args)
-        self._step(handle, reverse.stage, 9, total, move_joint, j_mid, mid_6d)
-        self._step(handle, retreat.stage, 10, total, move_joint, j_retreat, retreat_6d)
+        self._step(handle, release.stage, 8, total, self._gripper.open_mm, *release_open_args)
+        step_i = 9
+        for st_name, st_j, st_6d in escape_steps:
+            self._step(handle, st_name, step_i, total, move_joint, st_j, st_6d)
+            step_i += 1
+        self._step(handle, reverse.stage, step_i, total, move_joint, j_mid, mid_6d)
+        self._step(handle, retreat.stage, step_i + 1, total, move_joint, j_retreat, retreat_6d)
 
     def _execute_camera_orbit_scan(self, handle, target):
         points = plan_camera_orbit_scan(target, self._guard, **self._camera_orbit)
@@ -1067,8 +1278,9 @@ class ExecutorNode(Node):
         source_z = target[2]
         is_flip_zone_target = (
             self._flip_zone is not None
-            and abs(target[0] - float(self._flip_zone[0])) <= 120.0
+            and -130.0 <= (target[0] - float(self._flip_zone[0])) <= 140.0
             and -110.0 <= (target[1] - float(self._flip_zone[1])) <= 270.0
+            and source_z < 130.0
         )
         is_live_flip_scan = (
             not self._dry_run and self._apply_depth and is_flip_zone_target and source_z > 0.0
@@ -1087,9 +1299,17 @@ class ExecutorNode(Node):
                 z_floor += 2.0
             z_retract_for_reorient = rg2_retract if is_live_flip_scan else 0.0
             reorient_z = source_z - z_retract_for_reorient - grasp.grasp_depth_offset_mm
-            if action == "reorient" and is_live_flip_scan and grasp.category == "postick":
-                # 포스틱은 부푼 중앙(+65~80mm) 대비 50° 대각 코너 파지 상한(+26mm)을 유지한다.
-                reorient_z = min(reorient_z, 26.0)
+            if action == "reorient" and not self._dry_run:
+                if grasp.category == "postick":
+                    # 포스틱 50° 대각 코너 파지는 실측 바닥(-1mm) 충돌을 막기 위해 +16~+18mm 범위로 고정한다.
+                    reorient_z = max(16.0, min(reorient_z, 18.0))
+                elif grasp.category in ("pepero_almond", "product_back"):
+                    # Flip Zone 바닥(-1mm)+빼빼로 두께(23mm) 고정면에서 D435i ±8mm Depth 편차로 Z가 공중으로 뜨는 현상을 차단한다.
+                    # 30° 틸트 실파지(98mm→+16mm / 88mm→+12.4mm) 기준 -13.0mm 고정(바닥 -1mm 위 +0.4~4.0mm 여유, z_floor=-16mm).
+                    reorient_z = -13.0 if is_live_flip_scan else max(-13.0, reorient_z)
+                elif grasp.category == "drink_lying":
+                    # 누운 병 뚜껑 수직 파지 시 실측 바닥(-1mm) 충돌 방지(+8mm 하한).
+                    reorient_z = max(8.0, reorient_z)
             target[2] = max(z_floor, reorient_z)
         target = self._checked_pose(target)
         open_args = (grasp.open_width_mm, grasp.grasp_force_n)
@@ -1105,7 +1325,10 @@ class ExecutorNode(Node):
                 f"open={open_args[0]} grasp={move_args[0]} force={move_args[1]}"
             )
             if grasp.reorient_mode == "back_tilt_vertical_flip":
-                self._execute_back_tilt_vertical_flip(handle, target, grasp, open_args, move_args)
+                self._execute_back_tilt_vertical_flip(
+                    handle, target, grasp, open_args, move_args,
+                    measured_grasp_point=goal.get("grasp_point_base"),
+                )
                 return
             if grasp.reorient_mode == "edge_pivot_flip":
                 self._execute_edge_pivot_flip(handle, target, grasp, open_args, move_args)
@@ -1147,13 +1370,22 @@ class ExecutorNode(Node):
             return
 
         from_tilted_scan = abs(abs(self._robot.get_current_pose_6d()[4]) - 180.0) > 5.0
+        measured_gp = goal.get("grasp_point_base")
+        has_measured_gp = (
+            measured_gp is not None
+            and len(measured_gp) >= 4
+            and all(map(isfinite, measured_gp[:4]))
+            and float(measured_gp[3]) > 0.5
+        )
+        measured_local_xy = None
 
         def apply_pick_offset(pose, *, apply_depth=False):
-            nonlocal corner_flipped
+            nonlocal corner_flipped, measured_local_xy
             ox, oy, yaw_off = grasp.pick_offset_x_mm, grasp.pick_offset_y_mm, grasp.pick_yaw_offset_deg
             bx, by, bz, brz = pose[0], pose[1], source_z if apply_depth else pose[2], pose[3]
+            tier2_drink_pick = apply_depth and tier2_lying_drink
             if apply_depth and self._apply_depth and by < -335.0 and (
-                from_tilted_scan or grasp.category == "pepero_almond"
+                from_tilted_scan or grasp.category == "pepero_almond" or not self._dry_run
             ):
                 # 16점 정밀 캘리브레이션 완료: 구역별 XY 카메라 편차 보정 제거,
                 # RG2 4절 링크 단축량(rg2_retract)과 상품 형상 높이만 공통 적용한다.
@@ -1169,27 +1401,61 @@ class ExecutorNode(Node):
                     brz = -90.0 if abs(brz - 90.0) < 1e-6 else (-brz)
             elif apply_depth and self._apply_depth and is_live_flip_scan:
                 # Flip Zone 수직 스캔(scan_flip_pose) 후 진열대 이송 파지:
-                # 포스틱은 바닥(-1mm)에 납작 붙은 실링 코너(-10.0mm), 나머지는 RG2 단축량(rg2_retract)만 적용한다.
+                # 바닥(-1mm) 고정면에서 D435i Depth 편차를 제거하기 위해 포스틱(+1.0mm)·빼빼로(-11.0mm)를 실측 고정 높이로 사용한다.
                 if grasp.category == "postick":
-                    bz = -10.0 + grasp.grasp_depth_offset_mm
+                    bz = 1.0 + grasp.grasp_depth_offset_mm
+                elif grasp.category == "pepero_almond":
+                    bz = -11.0 + grasp.grasp_depth_offset_mm
                 else:
                     bz -= rg2_retract
                 if directed_package or lying_inbound_drink:
                     brz = 180.0 if abs(abs(brz) - 180.0) < 1e-6 else (-brz)
                 else:
                     brz = -90.0 if abs(brz - 90.0) < 1e-6 else (-brz)
+            elif tier2_drink_pick:
+                # 2단 진열대 누운 토마토주스(주문·폐기 픽업): 선반 바닥(110mm) 고정면 기준 Z=122.0mm 고정 + 실측 각도(-brz)
+                bz = 122.0 + 45.0
+                brz = 180.0 if abs(abs(brz) - 180.0) < 1e-6 else (-brz)
             elif apply_depth and self._apply_depth and grasp.category == "pepero_almond" and by > 100.0 and source_z >= 120.0:
-                # 3단 진열대 빼빼로: 16점 캘리브레이션 XY 좌표 그대로 + RG2 단축량(rg2_retract) 적용,
-                # 경사 scan_pose 원근 왜곡(|brz| <= 30°)만 선반 정렬각(0°)으로 스냅한다.
-                bz = max(168.3, source_z - rg2_retract - grasp.grasp_depth_offset_mm) + grasp.grasp_depth_offset_mm
-                if abs(brz) <= 30.0:
-                    brz = 0.0
+                # 3단 진열대 빼빼로(선반 바닥 184mm): scan_pose 원거리 Depth(+13mm 들뜸) 편차를 차단하기 위해
+                # 실기에서는 174.0mm 고정(닫힘 84mm 손끝 187mm = 바닥 위 +3mm, 실파지 97mm 손끝 192mm = 상자 측면 정중앙)으로 파지한다.
+                if not self._dry_run:
+                    bz = 174.0 + grasp.grasp_depth_offset_mm
                 else:
-                    brz = 180.0 if abs(abs(brz) - 180.0) < 1e-6 else (-brz)
+                    bz = max(168.3, source_z - rg2_retract - grasp.grasp_depth_offset_mm) + grasp.grasp_depth_offset_mm
+                brz = 180.0 if abs(abs(brz) - 180.0) < 1e-6 else (-brz)
             elif apply_depth and self._apply_depth and grasp.category == "postick" and by >= -335.0 and source_z < 100.0:
-                # 1단 진열대 포스틱: 봉지 모서리 안쪽을 테이블 바닥 높이(Z=15mm)까지 깊게 집어 들기 중 미끄러짐을 방지합니다.
+                # 1단 진열대 포스틱 수직 픽업(Flip Zone과 동일 바닥 -1mm): 실기에서는 Z=+1.0mm 고정(닫힘 손끝 바닥 위 +2mm)으로 납작 실링 코너를 안정 파지한다.
                 ox, oy = 55.0, -85.0
-                bz = 15.0 + grasp.grasp_depth_offset_mm
+                bz = (1.0 if not self._dry_run else 15.0) + grasp.grasp_depth_offset_mm
+                if not self._dry_run:
+                    brz = 180.0 if abs(abs(brz) - 180.0) < 1e-6 else (-brz)
+
+            if grasp.category == "postick" and has_measured_gp:
+                if apply_depth:
+                    rz_rad_m = radians(brz)
+                    dx_m = float(measured_gp[0]) - bx
+                    dy_m = float(measured_gp[1]) - by
+                    m_ox = dx_m * cos(rz_rad_m) - dy_m * sin(rz_rad_m)
+                    m_oy = dx_m * sin(rz_rad_m) + dy_m * cos(rz_rad_m)
+                    if 25.0 <= m_ox <= 95.0 and -128.0 <= m_oy <= -45.0:
+                        # 수직 이송(pick_place)은 얇은 끝단 미끄러짐과 질소 중앙부 압박(actual>=35mm)을 동시에 막기 위해
+                        # 외측일 때만 소폭(4mm) 당기고, 최소 외곽 한계(ox>=56, oy<=-88)를 지킨다.
+                        if is_live_flip_scan:
+                            if m_ox > 64.0:
+                                m_ox -= 4.0
+                            if m_oy < -94.0:
+                                m_oy += 4.0
+                            m_ox = max(56.0, m_ox)
+                            m_oy = min(-88.0, m_oy)
+                        ox, oy = m_ox, m_oy
+                        measured_local_xy = (m_ox, m_oy)
+                        self.get_logger().info(
+                            f"[PICK_PC] cat=postick measured={[round(float(v), 1) for v in measured_gp[:3]]} "
+                            f"-> local_off=({m_ox:+.1f},{m_oy:+.1f}) (카탈로그 고정 오프셋 대체)"
+                        )
+                elif measured_local_xy is not None:
+                    ox, oy = measured_local_xy
 
             def compute_offset_xy_rz(yaw_deg):
                 if ox == 0.0 and oy == 0.0 and yaw_off == 0.0:
@@ -1202,19 +1468,35 @@ class ExecutorNode(Node):
                 )
 
             px, py, prz = compute_offset_xy_rz(brz)
-            # 포스틱 등 코너 오프셋 파지 시 바깥쪽 코너가 고공 이동 반경(550mm) 또는 상자 벽을 벗어나면
-            # 180° 반대쪽(로봇 몸체 쪽) 코너를 자동 선택합니다.
+            # Flip Zone(3단 기둥 Y>=95) 및 1단 진열대(3단 기둥 Y>=85 또는 2단 선반 하단 X>=565) 간섭 코너만 열린 반대 코너로 전환한다.
+            # (1단 2번 슬롯 포스틱은 바깥쪽 -Y 코너가 유일한 열린 공간이므로 반경 >550mm 조건으로 반대쪽 인접 포스틱 위로 뒤집지 않는다.)
+            flip_near_shelf = is_live_flip_scan and px >= 340.0 and py >= 95.0
+            tier1_near_shelf = (
+                not self._dry_run and not is_live_flip_scan and by >= -335.0
+                and source_z < 100.0 and grasp.category == "postick"
+                and (py >= 85.0 or px >= 565.0)
+            )
             if (
                 apply_depth
                 and (grasp.pick_offset_x_mm != 0.0 or grasp.pick_offset_y_mm != 0.0)
-                and by < -335.0
-                and hypot(px, py) > 550.0
+                and ((by < -335.0 and hypot(px, py) > 550.0) or flip_near_shelf or tier1_near_shelf)
             ):
                 alt_brz = brz - 180.0 if brz >= 0.0 else brz + 180.0
                 alt_px, alt_py, alt_prz = compute_offset_xy_rz(alt_brz)
-                if hypot(alt_px, alt_py) < hypot(px, py):
+                if (
+                    (flip_near_shelf and alt_py < py - 20.0)
+                    or (tier1_near_shelf and alt_py < 85.0 and alt_px < 565.0)
+                    or (not flip_near_shelf and not tier1_near_shelf and hypot(alt_px, alt_py) < hypot(px, py))
+                ):
                     px, py, prz = alt_px, alt_py, alt_prz
                     corner_flipped = grasp.category == "postick"
+
+            if not self._dry_run and apply_depth and self._apply_depth and tier2_drink_pick:
+                # 2단 누운 토마토주스가 외곽(r>645mm, 예: X=670, Y=-139)에 놓이면 수직 도달 한계를 넘기므로
+                # 병 몸통(-X 방향, 최대 38mm) 안쪽으로 당겨 수직 파지 안전 반경(r<=647mm) 내에서 몸통을 확실히 잡는다.
+                if hypot(px, py) > 645.0:
+                    max_x = sqrt(max(0.0, 645.0 ** 2 - py ** 2))
+                    px = max(px - 38.0, min(px, max_x))
 
             pz = pose[2]
             if apply_depth and self._apply_depth:
@@ -1222,29 +1504,60 @@ class ExecutorNode(Node):
                     # 병뚜껑이 RG2 안전 버튼에 닿지 않도록 파지 높이를 올립니다.
                     pz = max(self._guard.z_min_at(px, py), 55.0, bz - 5.0)
                 else:
-                    # 누운 병 몸통의 중심 깊이를 적용해 상자 바닥과의 간섭을 줄입니다.
-                    if lying_inbound_drink:
-                        depth_off = 23.0
+                    # 누운 병 몸통을 확실히 감싸도록 95mm 개방 단축량을 반영해 45mm 깊게 파지(바닥 -115mm 대비 -106mm 안전 하한).
+                    if lying_inbound_drink or tier2_drink_pick:
+                        depth_off = 45.0
                     elif grasp.category == "drink_lying":
                         depth_off = 10.0
                     else:
                         depth_off = grasp.grasp_depth_offset_mm
+                    live_floor = -999.0
+                    if not self._dry_run:
+                        if tier2_drink_pick:
+                            live_floor = 122.0  # 2단 선반 바닥(110mm) 위 12mm 안전 하한
+                        elif lying_inbound_drink:
+                            live_floor = -106.0
+                        elif by < -335.0 and grasp.category == "postick":
+                            live_floor = -111.0  # 입고상자 바닥(-115mm) 위 4mm 안전 하한
+                        elif by < -335.0 and grasp.category == "pepero_almond":
+                            live_floor = -126.0  # 닫힘(84mm, +13mm 단축) 손끝 기준 -113mm(입고상자 바닥 위 2mm) 안전 하한
+                        elif by >= -335.0 and source_z < 100.0 and grasp.category == "pepero_almond":
+                            live_floor = -11.0  # Flip Zone 빼빼로 닫힘(84mm, +13mm 단축) 손끝 기준 +2mm(바닥 -1mm 위 3mm) 안전 하한
+                        elif by >= -335.0 and source_z < 100.0 and grasp.category == "postick":
+                            live_floor = 0.5  # Flip Zone·1단 진열대 수직 포스틱 코너 파지(실측 바닥 -1mm 위 1.5mm 여유)
+                        elif by >= -335.0 and source_z < 100.0:
+                            live_floor = 3.0  # 작업대·1단·Flip Zone 실측 바닥(-1mm) 위 4mm 안전 하한
+                    elif lying_inbound_drink:
+                        live_floor = -103.0
                     pz = max(
                         self._guard.z_min_at(px, py),
-                        -103.0 if lying_inbound_drink else -999.0,
+                        live_floor,
                         bz - depth_off,
                     )
             return self._checked_pose([px, py, pz, prz])
 
         is_drink = grasp.category in ("drink", "drink_lying", "drink_standing")
         lying_inbound_drink = is_drink and target[1] < -335.0 and source_z < -10.0
+        tier2_lying_drink = (
+            not self._dry_run and self._apply_depth and is_drink
+            and target[0] >= 500.0 and -220.0 <= target[1] <= 90.0 and source_z >= 115.0
+        )
         standing_drink_pick = (
             is_drink
+            and not tier2_lying_drink
             and (
                 (target[1] < -335.0 and (
                     source_z >= 0.0 or (grasp.category == "drink_standing" and source_z >= -10.0)
                 ))
-                or (grasp.category != "drink_lying" and source_z >= 15.0 and target[1] >= -335.0)
+                or (
+                    grasp.category == "drink_standing"
+                    and source_z >= 15.0 and target[1] >= -335.0
+                )
+                or (
+                    grasp.category == "drink"
+                    and source_z >= 15.0 and target[1] >= -335.0
+                    and not (not self._dry_run and target[0] >= 500.0 and -220.0 <= target[1] <= 90.0 and source_z >= 115.0)
+                )
             )
         )
         directed_package = grasp.category in ("postick", "pepero_almond")
@@ -1252,8 +1565,10 @@ class ExecutorNode(Node):
         target = apply_pick_offset(target, apply_depth=True)
         dest_pose = self._checked_pose(goal["dest_pose"])
         is_disposal_drop = dest_pose[0] >= 450.0 and dest_pose[1] <= -340.0
-        if is_disposal_drop and (grasp.pick_offset_x_mm != 0.0 or grasp.pick_offset_y_mm != 0.0):
-            # 폐기통 투하 시 코너 오프셋이 외곽 반경(760mm) 밖으로 밀리지 않도록 폐기통 중심에 투하합니다.
+        is_checkout_drop = dest_pose[0] <= 20.0 and dest_pose[1] <= -335.0
+        is_container_drop = is_disposal_drop or is_checkout_drop
+        if is_container_drop and (grasp.pick_offset_x_mm != 0.0 or grasp.pick_offset_y_mm != 0.0):
+            # 폐기통·손님 쇼핑백 투하 시 코너 오프셋으로 외곽/테두리 밖으로 밀리지 않도록 컨테이너 중심에 투하합니다.
             destination = self._checked_pose([
                 dest_pose[0], dest_pose[1], dest_pose[2],
                 (dest_pose[3] + grasp.pick_yaw_offset_deg + 180.0) % 360.0 - 180.0,
@@ -1267,15 +1582,42 @@ class ExecutorNode(Node):
         lay_down = standing_drink_pick and self._flip_zone is not None and hypot(
             destination[0] - self._flip_zone[0], destination[1] - self._flip_zone[1],
         ) <= 55.0
+        same_plane_flip_postick = (
+            not self._dry_run
+            and grasp.category == "postick"
+            and is_live_flip_scan
+            and not is_container_drop
+            and dest_base_z <= 25.0
+            and self._flip_zone is not None
+            and -130.0 <= (dest_pose[0] - float(self._flip_zone[0])) <= 140.0
+            and -110.0 <= (dest_pose[1] - float(self._flip_zone[1])) <= 140.0
+        )
         effective_place_offset = grasp.place_z_offset_mm
         if lay_down or (standing_drink_pick and effective_place_offset == 0.0):
             effective_place_offset = 160.0
         elif lying_inbound_drink and dest_base_z >= 50.0:
-            # 16점 캘리브레이션 2단 선반 바닥(110mm) + 누운 토마토주스 반경(31.5mm) - RG2 단축(3.8mm) ≈ 137.7mm -> 140mm 투하
-            effective_place_offset = 20.0
+            # 16점 캘리브레이션 2단 선반 바닥(110mm) 기준 125mm 투하(15mm 여유로 부드럽게 안착).
+            effective_place_offset = 5.0
+        elif is_checkout_drop and is_drink and not standing_drink_pick:
+            # 무거운 토마토주스를 손님 쇼핑백에 넣을 때는 -5mm 공중 낙하 대신 -40mm 안쪽까지 천천히 내려 부드럽게 놓는다(z_min=-55mm 안전).
+            effective_place_offset = 0.0
+        elif tier2_lying_drink and is_disposal_drop:
+            # 2단 누운 토마토주스를 폐기통에 버릴 때는 drink_standing(160mm) 대신 75mm(Z=65mm)로 안정 투하한다.
+            effective_place_offset = 75.0
         elif is_drink and not standing_drink_pick and effective_place_offset == 0.0:
             # Ø63 mm 병의 중심을 배치면보다 35 mm 높게 유지합니다.
             effective_place_offset = 35.0
+        elif same_plane_flip_postick:
+            # 같은 Flip Zone 평면 내 살짝 이동/재정렬은 20mm에서 부드럽게 안착(공중 낙하 회전 방지).
+            effective_place_offset = 5.0
+        elif (
+            grasp.category == "postick"
+            and not is_disposal_drop
+            and dest_base_z <= 25.0
+            and destination[1] >= -150.0
+        ):
+            # 포스틱 1단 진열대·Flip Zone 안착 시 투하 높이를 110mm -> 70mm(바닥 위 ~7cm)로 낮춰 낙하 회전 편차를 줄인다.
+            effective_place_offset = min(effective_place_offset, 55.0)
         if effective_place_offset > 0.0:
             place_z = dest_base_z + effective_place_offset
             if place_z > self._guard.bounds["z_max"]:
@@ -1291,19 +1633,23 @@ class ExecutorNode(Node):
         transit_z = self._guard.safe_transit_z(max(effective_source_z, dest_base_z))
         if standing_drink_pick:
             transit_z = min(self._guard.bounds["z_max"], max(transit_z, 240.0))
+        elif tier2_lying_drink:
+            # 2단 누운 병(상단 ~173mm) 픽업 시 240mm 고공 상승 대신 190mm로 이동해 외곽 수직 도달 한계를 확보한다.
+            transit_z = min(transit_z, max(target[2] + 68.0, dest_base_z + 45.0))
         elif lying_inbound_drink and dest_base_z >= 50.0:
             transit_z = min(transit_z, dest_base_z + 60.0)
         elif grasp.category == "pepero_almond" and max(effective_source_z, dest_base_z) >= 120.0:
             cap_offset = 30.0 if hypot(target[0], target[1]) >= 635.0 else 45.0
             transit_z = min(transit_z, max(effective_source_z, dest_base_z) + cap_offset)
         if grasp.pick_transit_z_mm is not None:
-            # 포스틱 310mm 고공 이동은 1단→폐기통(2단 선반 넘기) 전용이며,
-            # 입고상자(Y<-335) 출발 시에는 260mm로 유지해 M0609 IK 도달 한계를 지킨다.
-            eff_transit = (
-                min(grasp.pick_transit_z_mm, 260.0)
-                if (grasp.category == "postick" and target[1] < -335.0 and not is_disposal_drop)
-                else grasp.pick_transit_z_mm
-            )
+            # 포스틱 이동 높이: Flip Zone 평면 내 160mm, 입고상자 출발·폐기통/쇼핑백 투하 260mm(2단 173mm/3단 207mm 여유 + 외곽 IK 안정),
+            # 그 외 일반 고공 이동은 카탈로그 기본값(310mm)을 사용한다.
+            if same_plane_flip_postick:
+                eff_transit = 160.0
+            elif grasp.category == "postick" and (target[1] < -335.0 or is_container_drop):
+                eff_transit = min(grasp.pick_transit_z_mm, 260.0)
+            else:
+                eff_transit = grasp.pick_transit_z_mm
             transit_z = min(self._guard.bounds["z_max"], max(transit_z, eff_transit))
         if destination[2] > transit_z:
             if grasp.pick_transit_z_mm is not None:
@@ -1313,6 +1659,27 @@ class ExecutorNode(Node):
         def wrap_rz(angle):
             return (angle + 180.0) % 360.0 - 180.0
 
+        # 3단 우측 외곽 빼빼로(r>=660mm, tier_3_1) 픽업 시 수직(ry=180°) 도달 한계를 회피하기 위해
+        # 실제 RG2 두 손가락 축(tool_X)을 완벽 수평(tool_X Z=0.00mm)으로 유지한 채 손목만 -Y(로봇 앞 열린 공간)로 25° 기울인다.
+        outer_src_tilt = (
+            not self._dry_run
+            and grasp.category == "pepero_almond"
+            and target[0] >= 580.0
+            and target[1] >= 100.0
+            and target[2] >= 120.0
+            and hypot(target[0], target[1]) >= 660.0
+        )
+
+        def src_zyz(t_pose):
+            if not outer_src_tilt:
+                return [0.0, 180.0, t_pose[3]]
+            a = wrap_rz(90.0 - t_pose[3])
+            c = 90.0
+            if sin(radians(a)) < 0.0:
+                a = wrap_rz(a + 180.0)
+                c = -90.0
+            return [a, 155.0, c]
+
         # 우측 외곽 폐기통 구역(X>=450, Y<=-340, r>=595mm) 또는 외곽 진열대(r>=660mm) 고공 이동(Z>=120mm, transit>=200mm) 시
         # 수직 팔꿈치 특이점·도달 한계 회피를 위해 손목을 바깥으로 25° 기울입니다.
         outer_dest_tilt = (
@@ -1320,7 +1687,7 @@ class ExecutorNode(Node):
             and (destination[1] <= -340.0 or hypot(destination[0], destination[1]) >= 660.0)
             and (destination[2] >= 120.0 or is_disposal_drop)
             and hypot(destination[0], destination[1]) >= 595.0
-            and transit_z >= 200.0
+            and (transit_z >= 200.0 or is_disposal_drop)
         )
 
         def dest_zyz(d_pose):
@@ -1368,7 +1735,7 @@ class ExecutorNode(Node):
             current = self._robot.get_current_pose_6d()
             reference = self._robot.get_current_joints()
             current_j6 = reference[5]
-            abv_t = [*t_pose[:2], transit_z, 0.0, 180.0, t_pose[3]]
+            abv_t = [*t_pose[:2], transit_z, *src_zyz(t_pose)]
             d_ori = dest_zyz(d_pose)
             abv_d = [*d_pose[:2], transit_z, *d_ori]
             joint_target = self._approach_joint_target(abv_t, current, reference)
@@ -1430,11 +1797,11 @@ class ExecutorNode(Node):
         chosen_side_sign = select_transfer_side(target, destination)
         if chosen_side_sign is None and (
             lying_inbound_drink or standing_drink_pick or target[1] < -335.0
-            or is_disposal_drop
+            or is_container_drop or is_live_flip_scan
             or (grasp.pick_yaw_offset_deg != 0.0 and abs(target[3]) > 90.0)
         ):
-            if is_disposal_drop:
-                # 폐기통 투하는 최종 각도 제약이 없으므로 파지/투하 각도 조합을 넓게 탐색합니다.
+            if is_container_drop:
+                # 폐기통·손님 쇼핑백 투하는 최종 각도 제약이 없으므로 파지/투하 각도 조합을 넓게 탐색합니다.
                 offsets = [
                     (t, d) for t in (0.0, 180.0) for d in (0.0, 180.0, 90.0, -90.0) if t or d
                 ]
@@ -1471,7 +1838,7 @@ class ExecutorNode(Node):
 
         # drink_lying의 50mm/0mm/40N은 플립존 뚜껑 굴리기(reorient) 전용이므로,
         # 일반 이송(pick_place) 시에는 Ø63mm 몸통 파지 규격(85mm / 20mm / 40N)을 사용합니다.
-        if lying_inbound_drink:
+        if lying_inbound_drink or tier2_lying_drink:
             transfer_open, transfer_width, transfer_force = 95.0, 47.0, 28.0
         elif grasp.category == "drink_lying":
             transfer_open = 85.0 if not goal.get("grasp_width_mm") else grasp.open_width_mm
@@ -1494,9 +1861,12 @@ class ExecutorNode(Node):
             retreat_step = ("retreat", self._move_linear_6d, (handle, [*above_destination[:3], *d_ori]))
         else:
             transit_step = ("transit", self._move_linear, (above_destination,))
+            slow_drink_place = (lying_inbound_drink and dest_base_z >= 50.0) or (
+                is_checkout_drop and is_drink and not standing_drink_pick
+            )
             place_args = (
                 (destination, min(self._velocity, 20.0), min(self._acceleration, 20.0))
-                if (lying_inbound_drink and dest_base_z >= 50.0) else (destination,)
+                if slow_drink_place else (destination,)
             )
             place_step = ("place", self._move_linear, place_args)
             retreat_step = ("retreat", self._move_linear, (above_destination,))
@@ -1518,19 +1888,61 @@ class ExecutorNode(Node):
                     side_retreat_pose = pose
                 elif stage == "side_grip":
                     place_steps.append(("grasp_body", self._gripper.move_mm, (60.0, 40.0)))
-        steps = [
-            ("open_gripper", self._gripper.open_mm, open_args),
-            ("approach", self._approach, (handle, above_target)),
-            ("descend", self._move_linear, (target,)),
-            ("grasp", self._gripper.move_mm, move_args),
-            ("lift", self._move_linear, (above_target,)),
-            transit_step,
-            *place_steps,
-        ]
+        if same_plane_flip_postick:
+            # 같은 Flip Zone 바닥 평면 이동: 45mm 저고도 슬라이드로 옮겨 20mm에 부드럽게 놓고 100mm 개방 후 160mm 복귀
+            slow_slide = (min(self._velocity, 22.0), min(self._acceleration, 22.0))
+            low_lift = self._checked_pose([*target[:2], 45.0, target[3]])
+            low_dest = self._checked_pose([*destination[:2], 45.0, destination[3]])
+            steps = [
+                ("open_gripper", self._gripper.open_mm, open_args),
+                ("approach", self._approach, (handle, above_target)),
+                ("descend", self._move_linear, (target,)),
+                ("grasp", self._gripper.move_mm, move_args),
+                ("lift", self._move_linear, (low_lift, *slow_slide)),
+                ("transit", self._move_linear, (low_dest, *slow_slide)),
+                ("place", self._move_linear, (destination, *slow_slide)),
+                ("release", self._gripper.open_mm, (100.0, transfer_force)),
+                ("retreat", self._move_linear, (above_destination,)),
+            ]
+        elif outer_src_tilt:
+            s_ori = src_zyz(target)
+            abv_t_6d = [*above_target[:3], *s_ori]
+            tgt_6d = [*target[:3], *s_ori]
+
+            def approach_outer_src():
+                self._raise_for_approach(handle, above_target)
+                self._check_interruption(handle)
+                self._transit_to_6d(handle, abv_t_6d)
+
+            steps = [
+                ("open_gripper", self._gripper.open_mm, open_args),
+                ("approach", approach_outer_src, ()),
+                ("descend", self._move_linear_6d, (handle, tgt_6d)),
+                ("grasp", self._gripper.move_mm, move_args),
+                ("lift", self._move_linear_6d, (handle, abv_t_6d)),
+                transit_step,
+                *place_steps,
+            ]
+        else:
+            steps = [
+                ("open_gripper", self._gripper.open_mm, open_args),
+                ("approach", self._approach, (handle, above_target)),
+                ("descend", self._move_linear, (target,)),
+                ("grasp", self._gripper.move_mm, move_args),
+                ("lift", self._move_linear, (above_target,)),
+                transit_step,
+                *place_steps,
+            ]
         for index, (stage, command, args) in enumerate(steps, 1):
             self._step(handle, stage, index, len(steps), command, *args)
             if stage == "grasp":
-                self._verify_grasp(handle, grasp, above_target)
+                if outer_src_tilt:
+                    self._verify_grasp(
+                        handle, grasp, abv_t_6d,
+                        retreat=lambda pose_6d: self._move_linear_6d(handle, pose_6d),
+                    )
+                else:
+                    self._verify_grasp(handle, grasp, above_target)
             elif stage == "grasp_body" and self._check_grip and not self._gripper.is_grip_detected():
                 self._step(handle, "grasp_fail_release", 1, 2, self._gripper.open_mm, *wide_open)
                 self._step(handle, "grasp_fail_retreat", 2, 2, self._move_linear_6d, handle, side_retreat_pose, *slow)
@@ -1543,7 +1955,7 @@ class ExecutorNode(Node):
         slow = (min(self._velocity, 20.0), min(self._acceleration, 20.0))
         open_args = (108.0, 10.0) if pepero else (95.0, 28.0)
         grip_args = (84.0, 10.0) if pepero else (47.0, 28.0)
-        grasp_z = dest_z if pepero else (dest_z + 20.0)
+        grasp_z = dest_z if pepero else (dest_z + 10.0)
         outer_dest_tilt = (
             pepero and dest_x >= 450.0 and hypot(dest_x, dest_y) >= 660.0
             and dest_z >= 120.0 and transit_z >= 200.0
@@ -1564,7 +1976,10 @@ class ExecutorNode(Node):
         # 스캔 미매칭 시 파이프라인은 슬롯 자세 자체를 전달한다.
         if pepero and obs == goal["dest_pose"]:
             observed = False
-        obs_x, obs_y, _, obs_rz = obs if observed else (dest_x, dest_y, dest_z, dest_rz)
+        obs_x, obs_y, obs_z, obs_rz = obs if observed else (dest_x, dest_y, dest_z, dest_rz)
+        if pepero and observed and not self._dry_run and self._apply_depth:
+            # 16점 캘리브레이션 + RG2 단축량으로 3단 경사 선반에서도 바닥 충돌 없이 정확히 재파지한다.
+            grasp_z = max(dest_z, obs_z - self._rg2_z_retraction_mm(open_args[0]) - 15.0)
         # 빼빼로 재정렬은 이미 정방향 배치된 상자의 각도만 펴므로, ±180° 대신 J6 여유가 큰 0° 등가각을 사용한다.
         align_rz = 0.0 if (pepero and abs(abs(dest_rz) - 180.0) < 1e-6) else dest_rz
         # 빼빼로는 하단 30mm 파지 보정으로 dest_y가 앞당겨져 있으므로 실제 상자 중심은 dest_y + 30mm다.
@@ -1574,15 +1989,14 @@ class ExecutorNode(Node):
         dy = obs_y - target_center_y
         # 진열대 영상은 상품의 장축만 제공하므로 슬롯에 가장 가까운 등가 각도를 사용한다.
         axis_err = (obs_rz_zyz - align_rz + 90.0) % 180.0 - 90.0
-        pick_y = target_center_y + max(-35.0, min(35.0, dy))
-        pick_x = dest_x + max(-35.0, min(35.0 if pepero else 10.0, obs_x - dest_x))
+        pick_y = target_center_y + max(-45.0 if pepero else -35.0, min(45.0 if pepero else 35.0, dy))
+        pick_x = dest_x + max(-45.0 if pepero else -35.0, min(45.0 if pepero else 10.0, obs_x - dest_x))
         steps = []
         if observed:
-            # 35° 초과 비전 이상치(선반 끝 배경 오인)는 무시해 상자 한가운데를 가로로 누르지 않게 보호한다.
             if pepero:
                 pick_rz = (
                     ((align_rz + axis_err + 180.0) % 360.0) - 180.0
-                    if 15.0 < abs(axis_err) <= 35.0 else align_rz
+                    if 5.0 < abs(axis_err) <= 60.0 else align_rz
                 )
             else:
                 pick_rz = (
@@ -1607,28 +2021,22 @@ class ExecutorNode(Node):
                 ("replace_release", self._gripper.open_mm, open_args),
                 linear("replace_retreat", place_above),
             ])
-        if pepero:
-            push_x = dest_x if observed else pick_x
-            start_xy = (push_x, target_center_y - 125.0)
-            end_xy = (push_x, target_center_y - 75.0)
-            push_z = dest_z + 24.0  # 닫힘(0mm) 손가락 신장 보정 및 이전 밀기 높이(192.3mm) 유지
-            push_open = open_args
-        else:
+        if not pepero:
             push_y = dest_y if observed else pick_y
             start_xy = (dest_x - 165.0, push_y)
             end_xy = (dest_x - 85.0, push_y)
             push_z = dest_z + 25.0
             push_open = (95.0, 20.0)
-        push_pre = shelf_pose(*start_xy, transit_z, align_rz)
-        steps.extend([
-            linear("push_pre", push_pre) if observed else
-            ("push_pre", self._transit_to_6d, (handle, push_pre, 15.0, 15.0)),
-            ("push_close", self._gripper.move_mm, (0.0, 20.0)),
-            linear("push_down", shelf_pose(*start_xy, push_z, align_rz)),
-            linear("push_forward", shelf_pose(*end_xy, push_z, align_rz)),
-            linear("push_retreat", shelf_pose(*end_xy, transit_z, align_rz)),
-            ("push_open", self._gripper.open_mm, push_open),
-        ])
+            push_pre = shelf_pose(*start_xy, transit_z, align_rz)
+            steps.extend([
+                linear("push_pre", push_pre) if observed else
+                ("push_pre", self._transit_to_6d, (handle, push_pre, 15.0, 15.0)),
+                ("push_close", self._gripper.move_mm, (0.0, 20.0)),
+                linear("push_down", shelf_pose(*start_xy, push_z, align_rz)),
+                linear("push_forward", shelf_pose(*end_xy, push_z, align_rz)),
+                linear("push_retreat", shelf_pose(*end_xy, transit_z, align_rz)),
+                ("push_open", self._gripper.open_mm, push_open),
+            ])
         for index, (stage, command, args) in enumerate(steps, 1):
             self._step(handle, stage, index, len(steps), command, *args)
             if stage == "repick_grip" and self._check_grip and not self._gripper.is_grip_detected():
@@ -1669,10 +2077,12 @@ class ExecutorNode(Node):
     def _scan_flip_pose(self, handle):
         """Flip Zone 중심(-Y 포스틱 하단~+Y 반전 착지 구역 전체)을 수직 하향 촬영(카메라 높이 약 535mm)한다."""
         fz = self._flip_zone if self._flip_zone is not None else [275.1, 0.1, 15.0, 0.0]
-        fx, fy, fz_mm = float(fz[0]), float(fz[1]) + 20.0, float(fz[2])
+        # +Y 빼빼로 착지 상단(Y≈+266mm)과 -Y 포스틱 하단(Y≈-140mm)을 동시에 여유 있게 담기 위해
+        # 시야 중심은 +60mm, 카메라 높이는 580mm(TCP Z=379mm < z_max=400mm)로 설정한다.
+        fx, fy, fz_mm = float(fz[0]), float(fz[1]) + 60.0, float(fz[2])
         # 16점 캘리브레이션 실측 T_gripper2camera 병진 오프셋([+31.60, +78.72, -215.91]mm) 역산
         gx, gy, gz = 31.60, 78.72, -215.91
-        hover_z = min(self._guard.bounds["z_max"], max(fz_mm + 535.0 + gz, 260.0))
+        hover_z = min(self._guard.bounds["z_max"], max(fz_mm + 580.0 + gz, 260.0))
         candidates = []
         for rz in (0.0, 90.0, -90.0):
             rad = radians(rz)
@@ -1790,6 +2200,87 @@ class ExecutorNode(Node):
                 self._transit_to_6d, handle, hover_6d, 25.0, 25.0,
             )
 
+    def _align_postick(self, handle, goal):
+        """1단 진열대 포스틱 각도 정렬: 바닥에 눕힌 채 코너만 38mm 살짝 들어 제자리 회전 슬라이드 후 18mm에서 안착."""
+        dest_x, dest_y, dest_z, dest_rz = self._checked_pose(goal["dest_pose"])
+        obs = goal["target_pose"]
+        if len(obs) != 4 or not all(map(isfinite, obs)):
+            return
+        obs_x, obs_y, _, obs_rz = (float(obs[i]) for i in range(4))
+        obs_rz_zyz = 180.0 if abs(abs(obs_rz) - 180.0) < 1e-6 else (-obs_rz)
+        axis_err = (obs_rz_zyz - dest_rz + 90.0) % 180.0 - 90.0
+        if abs(axis_err) <= 12.0:
+            return
+
+        ox, oy, yaw_off = 58.0, -90.0, -45.0
+        measured_gp = goal.get("grasp_point_base")
+        if (
+            measured_gp is not None
+            and len(measured_gp) >= 4
+            and all(map(isfinite, measured_gp[:4]))
+            and float(measured_gp[3]) > 0.5
+        ):
+            rz_m = radians(obs_rz_zyz)
+            dx_m, dy_m = float(measured_gp[0]) - obs_x, float(measured_gp[1]) - obs_y
+            m_ox = dx_m * cos(rz_m) - dy_m * sin(rz_m)
+            m_oy = dx_m * sin(rz_m) + dy_m * cos(rz_m)
+            if 25.0 <= m_ox <= 90.0 and -120.0 <= m_oy <= -45.0:
+                ox = max(56.0, m_ox)
+                oy = min(-88.0, m_oy)
+
+        def corner_pose(cx, cy, yaw_deg, z_mm):
+            r = radians(yaw_deg)
+            px = cx + ox * cos(r) + oy * sin(r)
+            py = cy - ox * sin(r) + oy * cos(r)
+            prz = (yaw_deg + yaw_off + 180.0) % 360.0 - 180.0
+            return [px, py, z_mm, prz]
+
+        # 3단 진열대 기둥(Y>=85)과 외곽 반경을 피해 2개 대각 코너 중 가장 안전한 코너를 선택한다.
+        grasp_z = 1.0 if not self._dry_run else max(dest_z, 15.0)
+        low_lift_z = 38.0
+        settle_z = 18.0
+        transit_z = 160.0
+        best = None
+        for shift in (0.0, 180.0):
+            p_yaw = (obs_rz_zyz + shift + 180.0) % 360.0 - 180.0
+            g_yaw = (p_yaw - axis_err + 180.0) % 360.0 - 180.0
+            p_pick = corner_pose(obs_x, obs_y, p_yaw, grasp_z)
+            p_goal = corner_pose(obs_x, obs_y, g_yaw, low_lift_z)
+            if not (self._guard.validate_pose(p_pick).ok and self._guard.validate_pose(p_goal).ok):
+                continue
+            j6_wrap = abs(p_goal[3] - p_pick[3]) > 105.0 or max(abs(p_pick[3]), abs(p_goal[3])) > 165.0
+            near_t3 = p_pick[1] >= 80.0 or p_goal[1] >= 80.0 or p_pick[0] < 350.0 or p_goal[0] < 350.0
+            score = (1 if j6_wrap else 0, 1 if near_t3 else 0, max(hypot(p_pick[0], p_pick[1]), hypot(p_goal[0], p_goal[1])))
+            if best is None or score < best[0]:
+                best = (score, p_pick, p_goal)
+        if best is None:
+            raise ReorientPlanningError("OUT_OF_REACH", "1단 포스틱 각도 정렬을 위한 안전 코너 경로가 없습니다.")
+
+        _, p_pick, p_goal = best
+        above_pick = self._checked_pose([p_pick[0], p_pick[1], transit_z, p_pick[3]])
+        low_pick = self._checked_pose([p_pick[0], p_pick[1], low_lift_z, p_pick[3]])
+        slide_goal = self._checked_pose([p_goal[0], p_goal[1], low_lift_z, p_goal[3]])
+        settle_goal = self._checked_pose([p_goal[0], p_goal[1], settle_z, p_goal[3]])
+        above_goal = self._checked_pose([p_goal[0], p_goal[1], transit_z, p_goal[3]])
+        self.get_logger().info(
+            f"[ALIGN_POSTICK] err={axis_err:+.1f}° pick={[round(v, 1) for v in p_pick]} "
+            f"-> goal={[round(v, 1) for v in settle_goal]} (저고도 Z={low_lift_z:.0f}mm 슬라이드)"
+        )
+        slow = (min(self._velocity, 20.0), min(self._acceleration, 20.0))
+        steps = [
+            ("open_gripper", self._gripper.open_mm, (70.0, 18.0)),
+            ("approach", self._approach, (handle, above_pick)),
+            ("descend", self._move_linear, (p_pick, *slow)),
+            ("grasp", self._gripper.move_mm, (0.0, 18.0)),
+            ("low_lift", self._move_linear, (low_pick, *slow)),
+            ("rotate_slide", self._move_linear, (slide_goal, *slow)),
+            ("settle_down", self._move_linear, (settle_goal, *slow)),
+            ("release", self._gripper.open_mm, (100.0, 18.0)),
+            ("retreat", self._move_linear, (above_goal,)),
+        ]
+        for idx, (stage, cmd, args) in enumerate(steps, 1):
+            self._step(handle, stage, idx, len(steps), cmd, *args)
+
     def _nudge_from_wall(self, handle, goal):
         """입고상자 벽 또는 진열대 근처에 붙어 작업 공간이 부족한 상품을 상면 마찰 드래그로 여유 공간으로 끌어온다."""
         tx, ty, tz, _ = (float(goal["target_pose"][i]) for i in range(4))
@@ -1829,6 +2320,7 @@ class ExecutorNode(Node):
             "action_type": action, "product_category": request.product_category,
             "target_pose": list(request.target_pose), "dest_pose": list(request.dest_pose),
             "grasp_width_mm": request.grasp_width_mm, "grasp_force_n": request.grasp_force_n,
+            "grasp_point_base": list(getattr(request, "grasp_point_base", [0.0, 0.0, 0.0, 0.0])),
         }
         self.get_logger().info(
             f"작업 시작: action={action}, category={request.product_category}, "
@@ -1866,6 +2358,8 @@ class ExecutorNode(Node):
                 self._scan_flip_pose(handle)
             elif action in ("align_drink", "align_pepero"):
                 self._align_display_product(handle, goal)
+            elif action == "align_postick":
+                self._align_postick(handle, goal)
             elif action == "closeup_inspect":
                 self._closeup_inspect(handle, goal)
             elif action == "nudge_from_wall":

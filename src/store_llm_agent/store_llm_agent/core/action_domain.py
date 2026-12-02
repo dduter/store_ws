@@ -35,6 +35,7 @@ class RobotActionStep:
     grasp_width_mm: float = 0.0
     grasp_force_n: float = 0.0
     reason: str = ""
+    grasp_point_base: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
 
 
 def is_valid_pose(pose: Any, min_len: int = 3) -> bool:
@@ -78,6 +79,7 @@ class ProductState:
     disposal_reason: str = ""
     reorient_count: int = 0
     robot_product_key: str = ""
+    grasp_point_base: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
 
 
     @property
@@ -260,11 +262,14 @@ class ActionDomain:
             return "unknown"
 
         x, y, z, _ = pose
-        # 0) 고정 Flip Zone 근접 확인 (180° 반전 시 +Y 방향 착지 이동까지 수용, X<380으로 3단 진열대와 분리)
+        # 0) 고정 Flip Zone 근접 확인 (180° 반전 시 +Y/+X 착지 이동 수용, Z<130mm 조건으로 3단 진열대와 분리)
         if self.flip_zone_pose is not None:
             dx_fz = x - self.flip_zone_pose[0]
             dy_fz = y - self.flip_zone_pose[1]
-            if math.hypot(dx_fz, dy_fz) <= 95.0 or (abs(dx_fz) <= 105.0 and -100.0 <= dy_fz <= 260.0):
+            if (
+                math.hypot(dx_fz, dy_fz) <= 95.0
+                or (-130.0 <= dx_fz <= 135.0 and -100.0 <= dy_fz <= 260.0 and z < 130.0)
+            ):
                 return "flip_zone"
 
         # 1) 버퍼 슬롯 근접 확인 (XY <= 55mm)
@@ -315,6 +320,8 @@ class ActionDomain:
             raw_pose = raw.get("pose_3d_base")
             p_valid = is_valid_pose(raw_pose, min_len=3)
             pose4 = pad_pose4(raw_pose) if p_valid else (0.0, 0.0, 0.0, 0.0)
+            raw_gp = raw.get("grasp_point_base")
+            gp4 = pad_pose4(raw_gp) if is_valid_pose(raw_gp, min_len=4) else (0.0, 0.0, 0.0, 0.0)
             loc = self.classify_location(tid, pose4, p_valid, b_stack)
             if loc.startswith("tier_") or loc.startswith("buffer_") or loc == "flip_zone":
                 occupied.add(loc)
@@ -336,6 +343,7 @@ class ActionDomain:
                     disposal_reason=str(raw.get("disposal_reason", "")),
                     reorient_count=int(counts.get(tid, 0)),
                     robot_product_key=str(raw.get("robot_product_key", "")),
+                    grasp_point_base=gp4,
                 )
             )
 
@@ -599,6 +607,7 @@ class ActionDomain:
                     grasp_width_mm=0.0,
                     grasp_force_n=self.default_grasp_force_n,
                     reason=action.reason or f"pick_place ({prod.name or prod.track_id} -> {action.dest_id})",
+                    grasp_point_base=list(prod.grasp_point_base),
                 ),
                 "OK",
             )
@@ -615,6 +624,7 @@ class ActionDomain:
                     grasp_width_mm=0.0,
                     grasp_force_n=self.default_grasp_force_n,
                     reason=action.reason or f"move_to_buffer ({prod.track_id} -> {action.dest_id}, {action.purpose})",
+                    grasp_point_base=list(prod.grasp_point_base),
                 ),
                 "OK",
             )
@@ -630,6 +640,7 @@ class ActionDomain:
                     grasp_width_mm=0.0,
                     grasp_force_n=self.default_grasp_force_n,
                     reason=action.reason or f"reorient ({prod.track_id})",
+                    grasp_point_base=list(prod.grasp_point_base),
                 ),
                 "OK",
             )

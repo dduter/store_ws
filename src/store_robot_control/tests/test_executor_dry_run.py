@@ -328,13 +328,13 @@ def test_postick_front_pick_place_offsets(node, tmp_path, monkeypatch):
     goal = GoalHandle("pick_place", category="postick_front")
     assert run_goal(node, goal).success
     above_target = [405.0, -65.0, 310.0, -45.0]
-    above_destination = [485.0, -300.0, 310.0, -45.0]
+    above_destination = [480.0, -292.0, 310.0, -45.0]
     assert poses == [
         above_target,
         [405.0, -65.0, 15.0, -45.0],
         above_target,
         above_destination,
-        [485.0, -300.0, 135.0, -45.0],
+        [480.0, -292.0, 135.0, -45.0],
         above_destination,
     ]
 
@@ -472,7 +472,7 @@ def test_outer_high_transit_drop_uses_25deg_outward_tilt(node, zoned_workspace, 
     tilted = poses_6d[3:]
     assert [pose[2] for pose in tilted] == [310.0, 210.0, 310.0]
     assert all(pose[4] == pytest.approx(155.0) for pose in tilted)
-    assert all(pose[0] == pytest.approx(524.4) and pose[1] == pytest.approx(-429.4) for pose in tilted)
+    assert all(pose[0] == pytest.approx(519.4) and pose[1] == pytest.approx(-421.4) for pose in tilted)
 
     # [P1] 쇼핑백 외곽 좌표(X < 450, 낮은 투하)는 반경이 595mm 이상이어도 기존 수직(ry=180°)을 유지합니다.
     poses_6d.clear()
@@ -1014,10 +1014,10 @@ def test_back_tilt_vertical_flip_execution(node, monkeypatch, grip_detected, edg
     handle = GoalHandle("reorient", target=[300.0, 0.0, 40.0, 0.0], category="pepero_almond")
     result = run_goal(node, handle)
     assert [(pose, ref_j) for pose, ref_j, _ in ik_calls] == [
-        ([300, expected_y, 190, 90, -150, 90], [0, 0, 90, 0, 90, 0]),
+        ([300, expected_y, 230, 90, -150, 90], [0, 0, 90, 0, 90, 0]),
         ([300, expected_y, 25, 90, -150, 90], app),
-        ([300, 0, 170, 0, 180, 0], app),
-        ([300, 145, 130, 90, -125, 90], mid),
+        ([300, 0, 215, 0, 180, 0], app),
+        ([300, 145, 145, 90, -125, 90], mid),
         ([300, 0, 260, 0, 180, 0], mid),
     ]
     assert node._vertical_flip_params == original_params
@@ -1025,7 +1025,7 @@ def test_back_tilt_vertical_flip_execution(node, monkeypatch, grip_detected, edg
     assert all(kw["j6_limits"] == (-150.0, 150.0) for _, _, kw in ik_calls)
     assert commands[:6] == [
         ("open", 108.0, 3.0),
-        ("raise", [380, 0, 190, 0, 180, 0], 20.0, 30.0),
+        ("raise", [380, 0, 230, 0, 180, 0], 20.0, 30.0),
         ("joint", app, 20.0, 30.0),
         ("joint", grip, 20.0, 30.0),
         ("grasp", 84.0, 3.0),
@@ -1072,7 +1072,7 @@ def test_postick_front_vertical_flip_execution(node, monkeypatch):
     ]
     assert [pose[3:] for pose in ik_poses] == [
         [-45.0, -130.0, -90.0], [-45.0, -130.0, -90.0],
-        [0.0, 180.0, 0.0], [90.0, -130.0, 90.0], [0.0, 180.0, 0.0],
+        [0.0, 180.0, 0.0], [90.0, -112.0, 90.0], [0.0, 180.0, 0.0],
     ]
     assert gripper_commands == [("open", 70.0, 18.0), ("grasp", 0.0, 18.0), ("open", 70.0, 18.0)]
 
@@ -1149,8 +1149,8 @@ def test_back_tilt_vertical_flip_checks_approach_arc_before_first_movej(node, mo
     def predict(joints):
         nonlocal fk_count
         fk_count += 1
-        # 사전 경로 검사(4+4+5+4=17회) 통과 후, approach_back FK에서 범위 이탈
-        if fk_count > 17:
+        # 사전 경로 검사(4+4+5+4+4+4+4=29회, ㄷ자 이탈 포함) 통과 후, approach_back FK에서 범위 이탈
+        if fk_count > 29:
             return [725.0, 0.0, 180.0, 0.0, 140.0, 0.0]
         return [350.0, 0.0, 180.0, 0.0, 140.0, 0.0]
 
@@ -1516,7 +1516,7 @@ def test_postick_inbound_selects_inner_corner_and_equivalent_dest_rz(node, monke
     # poses[0]은 scan_inbound_pose에서 Z=260 수직 상승, poses[1]이 실제 파지 하강점(안쪽 코너 +94.06°)
     assert hypot(poses[1][0], poses[1][1]) < 610.0
     assert poses[1][3] == pytest.approx(94.06)
-    assert pick_res.final_pose[:2] == pytest.approx([175.1, -64.9])
+    assert pick_res.final_pose[:2] == pytest.approx([183.1, -59.9])
     assert pick_res.final_pose[3] == pytest.approx(45.0)
 
 
@@ -1702,7 +1702,7 @@ def test_standing_drink_orients_side_with_checked_joint_move(
 
 @pytest.mark.parametrize("category", ["drink", "drink_lying", "drink_standing"])
 @pytest.mark.parametrize("x, y", [(655.0, 9.8), (645.0, -126.8)])
-@pytest.mark.parametrize("source_z, pick_z", [(-57.02, -80.02), (-45.0, -68.0)])
+@pytest.mark.parametrize("source_z, pick_z", [(-57.02, -102.02), (-45.0, -90.0)])
 def test_lying_drink_from_inbound_box_to_tier_2(node, monkeypatch, category, x, y, source_z, pick_z):
     from store_robot_control.nodes.mock_robot import find_config_dir
 
@@ -1729,7 +1729,7 @@ def test_lying_drink_from_inbound_box_to_tier_2(node, monkeypatch, category, x, 
     assert result.success, result.error_code
     assert poses["descend"][2] == pytest.approx(pick_z)
     assert poses["transit"] == pytest.approx([x, y, 180.0, 0.0, 180.0, 90.0])
-    assert poses["place"] == pytest.approx([x, y, 140.0, 0.0, 180.0, 90.0])
+    assert poses["place"] == pytest.approx([x, y, 125.0, 0.0, 180.0, 90.0])
     assert poses["retreat"] == poses["transit"]
     assert poses["release"] == poses["place"]
     assert not any(stage.startswith("push_") for stage in poses)
@@ -1793,11 +1793,11 @@ def test_align_drink_from_scan_pose(node, monkeypatch, observation, push_y, repi
             "repick_pre", "repick_open", "repick_down", "repick_grip", "repick_lift",
             "replace_pre", "replace_down", "replace_release", "replace_retreat",
         ]
-        assert steps["repick_down"][0] == pytest.approx([x, y, 140.0, 0.0, 180.0, rz])
+        assert steps["repick_down"][0] == pytest.approx([x, y, 130.0, 0.0, 180.0, rz])
         assert steps["repick_pre"][0] == pytest.approx([x, y, 180.0, 0.0, 180.0, rz])
-        assert steps["repick_lift"][0] == pytest.approx([x, y, 160.0, 0.0, 180.0, rz])
-        assert steps["replace_down"][0] == pytest.approx([655.0, 9.8, 140.0, 0.0, 180.0, 90.0])
-        assert steps["replace_pre"][0] == pytest.approx([655.0, 9.8, 160.0, 0.0, 180.0, 90.0])
+        assert steps["repick_lift"][0] == pytest.approx([x, y, 150.0, 0.0, 180.0, rz])
+        assert steps["replace_down"][0] == pytest.approx([655.0, 9.8, 130.0, 0.0, 180.0, 90.0])
+        assert steps["replace_pre"][0] == pytest.approx([655.0, 9.8, 150.0, 0.0, 180.0, 90.0])
         assert steps["replace_retreat"][0] == pytest.approx([655.0, 9.8, 180.0, 0.0, 180.0, 90.0])
         assert steps["repick_open"][2] == steps["replace_release"][2] == (95.0, 28.0)
         assert steps["repick_grip"][2] == (47.0, 28.0)

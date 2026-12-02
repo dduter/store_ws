@@ -1083,6 +1083,16 @@ class KGManager:
                     best_key = key
         return best_key
 
+    def clear_observed_keys(self, keys: set[str] | list[str]) -> int:
+        """지정된 track_id의 이전 관측 메모리를 제거한다(예: 새 입고 시작 시 이전 실패 실행의 잔류 Flip Zone 기억 정리)."""
+        removed = 0
+        for key in list(keys):
+            if key in self._observed_memory:
+                self._observed_memory.pop(key, None)
+                self._posture_by_track.pop(key, None)
+                removed += 1
+        return removed
+
     def apply_robot_move(
         self,
         track_id: str,
@@ -1141,6 +1151,7 @@ class KGManager:
             track_id = str(_get_field(prod, "track_id", f"unk_{idx}"))
             product_name = str(_get_field(prod, "product_name", yolo_class))
             pose_raw = [float(v) for v in _get_field(prod, "pose_3d_base", [0.0, 0.0, 0.0, 0.0])]
+            grasp_point_raw = [float(v) for v in _get_field(prod, "grasp_point_base", [0.0, 0.0, 0.0, 0.0])]
             depth_layer = int(_get_field(prod, "depth_layer", 1))
             is_backside = bool(_get_field(prod, "is_backside", False)) or (yolo_class.lower() == "product_back")
 
@@ -1167,12 +1178,15 @@ class KGManager:
                     # 정면 스캔은 앞면 표면 좌표를 주므로, 파지·슬롯 매칭용 기존 상단 좌표가 있으면 보존
                     if is_enrichment and len(prev_rec.get("pose_3d_base") or []) >= 3:
                         pose_raw = list(prev_rec["pose_3d_base"])
+                    if is_enrichment and len(prev_rec.get("grasp_point_base") or []) >= 4:
+                        grasp_point_raw = list(prev_rec["grasp_point_base"])
 
             self._observed_memory[track_id] = {
                 "track_id": track_id,
                 "product_name": product_name,
                 "yolo_class": yolo_class,
                 "pose_3d_base": pose_raw,
+                "grasp_point_base": grasp_point_raw,
                 "depth_layer": depth_layer,
                 "is_backside": is_backside,
                 "status": str(_get_field(prod, "status", "Unjudgeable")),
@@ -1325,6 +1339,10 @@ class KGManager:
                 "sweetness_rank": int(row.sweetnessRank),
                 "expiration_raw": str(row.expirationRaw),
                 "pose_3d_base": json.loads(str(row.pose3d)),
+                "grasp_point_base": list(
+                    (self._observed_memory.get(str(row.trackId)) or {}).get("grasp_point_base")
+                    or [0.0, 0.0, 0.0, 0.0]
+                ),
                 "depth_layer": int(row.depthLayer),
                 "grasp_width_mm": float(row.graspWidth),
                 "requires_remote_auth": bool(row.remoteAuth.toPython()),
@@ -1375,6 +1393,10 @@ class KGManager:
                 "expiration_raw": str(row.expirationRaw),
                 "disposal_reason": str(row.disposalReason),
                 "pose_3d_base": json.loads(str(row.pose3d)),
+                "grasp_point_base": list(
+                    (self._observed_memory.get(tid_str) or {}).get("grasp_point_base")
+                    or [0.0, 0.0, 0.0, 0.0]
+                ),
                 "depth_layer": int(row.depthLayer),
                 "entailed_types": entailed,
             })

@@ -600,7 +600,7 @@ def test_scan_uses_fresh_matched_depth_and_scan_pose(zone, yolo_class, mode):
         args, kwargs = refine.call_args
         np.testing.assert_array_equal(args[0], matched_depth)
         assert args[1:] == (bbox, 500.0, 5.0, 5.0, 0.0)
-        assert kwargs == {'color': None, 'mode': mode, 'fx': 500.0}
+        assert kwargs == {'color': None, 'mode': mode, 'fx': 500.0, 'out_meta': {}}
 
 
 @pytest.mark.parametrize('body_on_right', [True, False])
@@ -978,3 +978,169 @@ def test_perception_node_multiframe_parallel_contam_priority():
 
     assert products[0].status == 'MarkerContaminated'
     assert products[1].status == 'Normal' and products[1].expiration_raw == '2099.12.31'
+
+
+def _make_textured_reference(width: int = 240, height: int = 340) -> np.ndarray:
+    import cv2
+    img = np.full((height, width, 3), 235, dtype=np.uint8)
+    cv2.rectangle(img, (12, 12), (width - 12, height - 12), (30, 110, 45), 4)
+    cv2.putText(img, 'SNACK', (32, 72), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (20, 40, 180), 4)
+    cv2.putText(img, 'TOP', (68, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (10, 10, 10), 2)
+    cv2.circle(img, (75, 200), 34, (40, 140, 220), -1)
+    cv2.circle(img, (170, 230), 24, (190, 50, 50), 3)
+    pts = np.array([[45, 290], [120, 240], [195, 305]], dtype=np.int32)
+    cv2.fillPoly(img, [pts], (60, 80, 160))
+    for i in range(0, width, 24):
+        cv2.line(img, (i, 145), (i + 10, 160), (90, 90, 90), 2)
+    return img
+
+
+def _rotate_and_scale_canvas(
+    img: np.ndarray, angle_cw_deg: float, scale: float = 1.0, canvas_size: int = 560
+) -> np.ndarray:
+    import cv2
+    h, w = img.shape[:2]
+    # OpenCV getRotationMatrix2D uses counter-clockwise positive angles, so negate for CW rotation.
+    m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), -angle_cw_deg, scale)
+    m[0, 2] += canvas_size / 2.0 - w / 2.0
+    m[1, 2] += canvas_size / 2.0 - h / 2.0
+    return cv2.warpAffine(img, m, (canvas_size, canvas_size), borderValue=(210, 210, 210))
+
+
+def test_feature_pose_estimator_rotations_and_scales(tmp_path):
+    import cv2
+    from store_vision.core.coordinate_math import normalize_rz_360_deg
+    from store_vision.core.feature_pose import FeaturePoseEstimator
+
+    ref_dir = tmp_path / 'ref_images' / 'snack_front'
+    ref_dir.mkdir(parents=True)
+    ref = _make_textured_reference()
+    cv2.imwrite(str(ref_dir / 'ref_0.png'), ref)
+
+    est = FeaturePoseEstimator(tmp_path / 'ref_images', min_inliers=12, upright_tol_deg=15.0)
+    assert est.loaded_classes == ['snack_front']
+
+    cases = [
+        (0.0, 1.0, True),
+        (35.0, 0.85, False),
+        (90.0, 1.15, False),
+        (135.0, 0.75, False),
+        (180.0, 1.0, False),
+        (-90.0, 1.2, False),
+        (-45.0, 0.9, False),
+    ]
+    for expected_deg, scale, expected_upright in cases:
+        warped = _rotate_and_scale_canvas(ref, expected_deg, scale=scale)
+        res = est.estimate_from_crop(warped, 'snack')
+        assert res.matched, f'failed to match at {expected_deg} deg'
+        err = abs(normalize_rz_360_deg(res.rotation_deg - expected_deg))
+        assert err <= 5.0, f'expected {expected_deg}, got {res.rotation_deg} (err={err})'
+        assert res.is_upright is expected_upright
+        assert res.center_uv_roi is not None
+        assert abs(res.center_uv_roi[0] - 280.0) <= 12.0
+        assert abs(res.center_uv_roi[1] - 280.0) <= 12.0
+
+
+def test_feature_pose_estimator_rejects_unknown_and_textureless(tmp_path):
+    import cv2
+    from store_vision.core.feature_pose import FeaturePoseEstimator
+
+    ref_dir = tmp_path / 'ref_images' / 'snack_front'
+    ref_dir.mkdir(parents=True)
+    cv2.imwrite(str(ref_dir / 'ref_0.png'), _make_textured_reference())
+
+    est = FeaturePoseEstimator(tmp_path / 'ref_images', min_inliers=12)
+    assert not est.estimate_from_crop(_make_textured_reference(), 'unknown_product').matched
+    assert not est.estimate_from_crop(np.full((120, 120, 3), 128, dtype=np.uint8), 'snack_front').matched
+    assert not est.estimate_from_crop(np.zeros((15, 15, 3), dtype=np.uint8), 'snack_front').matched
+
+    rng = np.random.default_rng(42)
+    noise = rng.integers(0, 255, size=(240, 240, 3), dtype=np.uint8)
+    assert not est.estimate_from_crop(noise, 'snack_front').matched
+
+
+def test_feature_pose_estimator_real_ref_images():
+    import cv2
+    from store_vision.core.coordinate_math import normalize_rz_360_deg
+    from store_vision.core.feature_pose import FeaturePoseEstimator
+
+    est = FeaturePoseEstimator(CONFIG / 'ref_images', min_inliers=12)
+    for cls_name in ('pepero_almond_front', 'postick_front', 'drink_front'):
+        ref_path = CONFIG / 'ref_images' / cls_name / 'ref_0.png'
+        if not ref_path.exists():
+            continue
+        img = cv2.imread(str(ref_path))
+        assert img is not None
+        for expected_deg in (-90.0, 0.0, 90.0, 180.0):
+            warped = _rotate_and_scale_canvas(img, expected_deg, scale=1.0, canvas_size=640)
+            res = est.estimate_from_crop(warped, cls_name)
+            assert res.matched, f'{cls_name} failed at {expected_deg} deg'
+            err = abs(normalize_rz_360_deg(res.rotation_deg - expected_deg))
+            assert err <= 5.0, f'{cls_name} expected {expected_deg}, got {res.rotation_deg}'
+
+
+def test_perception_node_feature_pose_refine_and_fallback(tmp_path):
+    import cv2
+    from store_vision.core.coordinate_math import normalize_rz_360_deg
+    from store_vision.core.feature_pose import FeaturePoseEstimator
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    ref_dir = tmp_path / 'ref_images' / 'pepero_almond_front'
+    ref_dir.mkdir(parents=True)
+    ref = _make_textured_reference()
+    cv2.imwrite(str(ref_dir / 'ref_0.png'), ref)
+
+    node = SimpleNamespace(feature_pose=FeaturePoseEstimator(tmp_path / 'ref_images', min_inliers=12))
+    canvas_0 = _rotate_and_scale_canvas(ref, 0.0, scale=1.0, canvas_size=600)
+    u0, v0, yaw0, res0 = PerceptionNode._refine_pose_from_feature_matching(
+        node, canvas_0, [140, 100, 460, 500], 500.0, 300.0, 300.0,
+        'pepero_almond_front', mode='pepero', fx=600.0,
+    )
+    assert res0 is not None and res0.matched
+    assert abs(normalize_rz_360_deg(yaw0 - 180.0)) <= 5.0
+    assert v0 > 300.0  # 바닥(+Y) 방향으로 오프셋 이동
+
+    canvas_90 = _rotate_and_scale_canvas(ref, 90.0, scale=1.0, canvas_size=600)
+    _, _, yaw90, res90 = PerceptionNode._refine_pose_from_feature_matching(
+        node, canvas_90, [100, 140, 500, 460], 500.0, 300.0, 300.0,
+        'pepero_almond_front', mode='pepero', fx=600.0,
+    )
+    assert res90 is not None and res90.matched
+    assert abs(yaw90 - (-90.0)) <= 5.0
+
+    _, _, yaw_fail, res_fail = PerceptionNode._refine_pose_from_feature_matching(
+        node, np.full((600, 600, 3), 120, dtype=np.uint8), [100, 100, 300, 300],
+        500.0, 200.0, 200.0, 'pepero_almond_front', mode='pepero', fx=600.0,
+    )
+    assert res_fail is not None and not res_fail.matched
+    assert yaw_fail == 0.0
+
+
+def test_depth_silhouette_disambiguates_180_with_feature_pose_and_preserves_box_pts():
+    from store_vision.core.coordinate_math import normalize_rz_360_deg
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    depth = np.full((480, 640), 500.0, dtype=np.float32)
+    depth[140:340, 270:370] = 460.0  # 100x200 vertical box centered at (320, 240)
+    color = np.full((480, 640, 3), 210, dtype=np.uint8)
+    color[140:340, 270:370] = (30, 120, 40)
+
+    meta_up: dict = {}
+    _, v_up, yaw_up = PerceptionNode._refine_pose_from_depth_silhouette(
+        depth, [265, 135, 375, 345], 460.0, 320.0, 240.0, 0.0,
+        color=color, mode='pepero', fx=600.0, out_meta=meta_up,
+        preferred_major_angle_deg=90.0,  # upright (rot=0 -> major=90 -> yaw=180)
+    )
+    assert 'box_pts_img' in meta_up and meta_up['box_pts_img'].shape == (4, 2)
+    assert abs(normalize_rz_360_deg(yaw_up - 180.0)) <= 2.0
+    assert v_up > 240.0
+
+    meta_down: dict = {}
+    _, v_down, yaw_down = PerceptionNode._refine_pose_from_depth_silhouette(
+        depth, [265, 135, 375, 345], 460.0, 320.0, 240.0, 0.0,
+        color=color, mode='pepero', fx=600.0, out_meta=meta_down,
+        preferred_major_angle_deg=270.0,  # upside-down (rot=180 -> major=270 -> yaw=0)
+    )
+    assert 'box_pts_img' in meta_down and meta_down['box_pts_img'].shape == (4, 2)
+    assert abs(normalize_rz_360_deg(yaw_down - 0.0)) <= 2.0
+    assert v_down < 240.0

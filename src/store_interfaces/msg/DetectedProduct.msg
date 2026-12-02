@@ -11,3 +11,5 @@ uint8 depth_layer
 string expiration_raw
 string status
 string disposal_reason
+# [gx, gy, gz, valid]: camera Depth+mask directly measured 3D grasp point in Base mm (valid>0.5 when measured)
+float64[4] grasp_point_base

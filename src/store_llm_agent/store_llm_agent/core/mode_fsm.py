@@ -101,7 +101,9 @@ class ModeFSM:
         return self._mode
 
     def exit_remote(self) -> str:
-        """REMOTE 모드를 종료하고 기본 CUSTOMER 모드로 복귀한다."""
+        """REMOTE 모드를 종료하고 기본 CUSTOMER 모드로 복귀한다. (REMOTE 상태가 아니면 현재 모드 유지)"""
+        if self._mode != MODE_REMOTE:
+            return self._mode
         self._mode = MODE_CUSTOMER
         self._consecutive_vest_frames = 0
         self._last_vest_seen_time = None

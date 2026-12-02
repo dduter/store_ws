@@ -41,6 +41,7 @@ from store_vision.core.coordinate_math import (
 from store_vision.core.contamination_detector import ContaminationDetector
 from store_vision.core.depth_layer import assign_depth_layers
 from store_vision.core.expiration_ocr import ExpirationOcrReader, build_vlm_composite
+from store_vision.core.feature_pose import FeaturePoseEstimator, FeaturePoseResult
 from store_vision.core.vision_vlm import VlmInspector, crop_roi_bgr, resolve_vlm_status
 from store_vision.nodes.image_utils import image_msg_to_numpy
 
@@ -59,7 +60,7 @@ class PerceptionNode(Node):
             ('vlm_enabled', True), ('vlm_model', 'gpt-4o'), ('vlm_timeout_sec', 12.0),
             ('vlm_max_workers', 4), ('vlm_roi_pad_ratio', 0.05),
             ('contam_window_sec', 1.0), ('contam_min_hits', 2),
-            ('d435i_vest_estop_enabled', True), ('d435i_vest_conf_threshold', 0.70),
+            ('d435i_vest_estop_enabled', False), ('d435i_vest_conf_threshold', 0.70),
             ('layer_gap_mm', 25.0), ('heartbeat_period_sec', 2.0),
             ('fx', 615.0), ('fy', 615.0), ('cx', 320.0), ('cy', 240.0),
         ])
@@ -90,6 +91,7 @@ class PerceptionNode(Node):
             model=self._vlm_model, timeout_sec=self._vlm_timeout
         )
         self.contam_detector = ContaminationDetector(ref_dir=config_dir / 'ref_images')
+        self.feature_pose = FeaturePoseEstimator(ref_dir=config_dir / 'ref_images')
         self.ocr_reader = ExpirationOcrReader()
         self._layer_gap_mm = param('layer_gap_mm').value
         self._pose_timeout = param('robot_pose_timeout_sec').value
@@ -341,7 +343,18 @@ class PerceptionNode(Node):
             return response
         items = []
         flip_live_zone = request.zone == 'flip_zone' and color is not None and color.size > 0
-        debug_img = color.copy() if ((inbound_scan or flip_live_zone) and color is not None and color.size) else None
+        display_live_zone = request.zone in ('display', 'inspect') and color is not None and color.size > 0
+        debug_img = (
+            color.copy()
+            if ((inbound_scan or flip_live_zone or display_live_zone) and color is not None and color.size)
+            else None
+        )
+        t_cam2base = None
+        if debug_img is not None:
+            try:
+                t_cam2base = np.linalg.inv(t_base2gripper @ self._t_gripper2camera)
+            except np.linalg.LinAlgError:
+                t_cam2base = None
         if len(detections) > 1:
             # 동일 상품에 서로 다른 클래스(예: product_back 0.92 + postick_front 0.89)가 IoU>=0.65로
             # 중복 검출된 경우 높은 신뢰도 1개만 유지한다.
@@ -382,6 +395,15 @@ class PerceptionNode(Node):
             )
             if fallback_dets:
                 detections = [*detections, *fallback_dets]
+        if request.zone in ('display', 'inspect') and color is not None and color.shape[0] >= 480 and color.shape[1] >= 1000:
+            existing_boxes = [
+                [int(v) for v in d['bbox_px']]
+                for d in detections
+                if isinstance(d, dict) and isinstance(d.get('bbox_px'), list) and len(d['bbox_px']) == 4
+            ]
+            tier2_drinks = PerceptionNode._detect_unmatched_tier2_drinks(color, existing_boxes)
+            if tier2_drinks:
+                detections = [*detections, *tier2_drinks]
         for idx, det in enumerate(detections):
             if not isinstance(det, dict):
                 continue
@@ -406,6 +428,7 @@ class PerceptionNode(Node):
             if x1 >= x2 or y1 >= y2 or not np.isfinite(confidence):
                 continue
             forced_pepero_back = False
+            forced_postick_back = False
             if (
                 color is not None
                 and yolo_cls.lower() in ('pepero_almond', 'pepero_almond_front')
@@ -421,6 +444,21 @@ class PerceptionNode(Node):
                         f'[BACK_GUARD] zone={request.zone} pepero_almond_front(conf={confidence:.2f}) '
                         f'-> product_back(pepero_almond) 색상 교정 bbox={bbox}'
                     )
+            elif (
+                color is not None
+                and yolo_cls.lower() in ('postick', 'postick_front')
+                and PerceptionNode._is_postick_backside_by_color(color, bbox)
+            ):
+                forced_postick_back = True
+                yolo_cls = 'product_back'
+                mode = None
+                yaw = normalize_rz_deg(det.get('yaw_deg', 0.0))
+                _lg = self.get_logger() if hasattr(self, 'get_logger') else None
+                if _lg is not None and hasattr(_lg, 'info'):
+                    _lg.info(
+                        f'[BACK_GUARD] zone={request.zone} postick_front(conf={confidence:.2f}) '
+                        f'-> product_back(postick) 하늘색 뒷면 교정 bbox={bbox}'
+                    )
             u, v = (x1 + x2) / 2.0, (y1 + y2) / 2.0
             if not (0 <= u < width and 0 <= v < height):
                 continue
@@ -432,35 +470,73 @@ class PerceptionNode(Node):
 
             depth_mm = float(np.median(valid))
             flip_live_scan = request.zone == 'flip_zone' and color is not None
-            display_pepero_scan = (
+            display_color_scan = (
                 request.zone in ('display', 'inspect')
-                and yolo_cls.lower() in ('pepero_almond', 'pepero_almond_front', 'pepero', 'product_back')
+                and color is not None
+                and yolo_cls.lower() in (
+                    'pepero_almond', 'pepero_almond_front', 'pepero',
+                    'postick', 'postick_front',
+                    'drink', 'drink_lying', 'drink_front', 'drink_back',
+                    'product_back',
+                )
             )
-            display_align_scan = flip_live_scan or display_pepero_scan or (
+            display_align_scan = flip_live_scan or display_color_scan or (
                 request.zone == 'display'
                 and yolo_cls.lower() in (
-                    'drink', 'drink_lying', 'drink_front', 'drink_back', 'product_back',
+                    'drink', 'drink_lying', 'drink_front', 'drink_back',
+                    'pepero_almond', 'pepero_almond_front', 'pepero', 'product_back',
                 )
             )
             u0, v0 = u, v
             refine_meta: dict = {}
+            feat_res: FeaturePoseResult | None = None
             is_back_det = bool(det.get('is_backside', False)) or yolo_cls.lower() == 'product_back'
             if inbound_scan or display_align_scan:
-                # 3단 빼빼로·Flip Zone은 LAB 컬러 실루엣으로 중심과 회전각을 정밀 추출한다.
-                use_color = color if (inbound_scan or display_pepero_scan or flip_live_scan) else None
-                refine_kwargs: dict = {'color': use_color, 'mode': mode, 'fx': fx}
-                if is_back_det and use_color is not None:
-                    refine_kwargs['out_meta'] = refine_meta
+                # 입고·진열대(1/2/3단)·Flip Zone은 LAB 컬러 실루엣으로 중심·회전각·3D 파지점을 정밀 추출한다.
+                use_color = color if (inbound_scan or display_color_scan or flip_live_scan) else None
+                refine_kwargs: dict = {'color': use_color, 'mode': mode, 'fx': fx, 'out_meta': refine_meta}
+                if (
+                    not is_back_det
+                    and mode in ('pepero', 'postick', 'bottle')
+                    and use_color is not None
+                    and getattr(self, 'feature_pose', None) is not None
+                ):
+                    # 정면 레퍼런스 특징점 매칭은 실루엣/3D 파지점(box_pts_img·GRASP_PC)을 유지한 채
+                    # 180° 상·하 방향 판별 보정기로만 사용한다.
+                    _, _, _, feat_res = PerceptionNode._refine_pose_from_feature_matching(
+                        self, use_color, bbox, depth_mm, u0, v0, yolo_cls,
+                        mode=mode, fx=fx,
+                    )
+                    if feat_res is not None and feat_res.matched:
+                        refine_kwargs['preferred_major_angle_deg'] = 90.0 + feat_res.rotation_deg
                 if debug_img is not None:
                     refine_kwargs['debug_canvas'] = debug_img
                 refine_fn = getattr(
                     self, '_refine_pose_from_depth_silhouette',
                     PerceptionNode._refine_pose_from_depth_silhouette,
                 )
+                if flip_live_scan and color is not None and color.shape[0] >= 480 and color.shape[1] >= 1000:
+                    # scan_flip_pose(+75mm 전방 시야) 고정 우상단(3단 진열대 파란 다리/선반 모서리)이 포스틱 실루엣과 병합되지 않도록 제외한다.
+                    masked_depth = depth.copy()
+                    masked_depth[:220, 940:] = 0
+                else:
+                    masked_depth = depth
                 u, v, yaw = refine_fn(
-                    depth, bbox, depth_mm, u, v, yaw,
+                    masked_depth, bbox, depth_mm, u, v, yaw,
                     **refine_kwargs,
                 )
+                if (
+                    flip_live_scan
+                    and mode == 'pepero'
+                    and y1 <= 8
+                    and (y2 - y1) < (x2 - x1) * 1.35
+                    and fx > 0 and fy > 0
+                ):
+                    # 상단 경계(y1<=8)에 잘려 장축이 단축보다 짧아진 빼빼로의 90° 각도 역전·중심 치우침을 2중 방어한다.
+                    half_long_px = 81.0 * float(fy) / max(depth_mm, 200.0)
+                    v = float(y2) - half_long_px
+                    if abs(abs(yaw) - 90.0) <= 35.0:
+                        yaw = normalize_yaw(yaw + 90.0 if yaw < 0 else yaw - 90.0)
             ref_depth_mm = depth_mm
             if (inbound_scan and (mode in ('pepero', 'postick') or yolo_cls.lower().endswith('_back'))) or flip_live_scan:
                 r_col, r_row = int(round(u)), int(round(v))
@@ -472,50 +548,70 @@ class PerceptionNode(Node):
                         ref_depth_mm = cand_depth
             p_cam = pixel_to_camera_3d(u, v, ref_depth_mm, fx, fy, cx, cy)
             p_base = camera_to_base_3d(p_cam, t_base2gripper, self._t_gripper2camera)
+            if flip_live_scan and float(p_base[0]) < 145.0:
+                # 로봇 베이스 본체·플랜지(X < 145mm)가 Flip Zone 상품으로 오검출되는 것을 차단한다.
+                continue
             base_rz = camera_yaw_to_base_rz(
                 yaw, t_base2gripper, self._t_gripper2camera, directed=(mode is not None),
             )
             logger = self.get_logger() if hasattr(self, 'get_logger') else None
             if (inbound_scan or flip_live_scan) and logger is not None and hasattr(logger, 'info'):
                 tag = 'FLIP_DET' if flip_live_scan else 'INBOUND_DET'
+                feat_note = (
+                    f' feat=({feat_res.matched_ref},rot={feat_res.rotation_deg:.1f},'
+                    f'inliers={feat_res.inliers},upright={feat_res.is_upright})'
+                    if (feat_res is not None and feat_res.matched)
+                    else ''
+                )
                 logger.info(
                     f'[{tag}] cls={yolo_cls} conf={confidence:.2f} bbox={bbox} '
                     f'uv=({u0:.1f},{v0:.1f})->({u:.1f},{v:.1f}) depth={depth_mm:.1f}mm '
                     f'ref_depth={ref_depth_mm:.1f}mm yaw={yaw:.1f} -> '
-                    f'base={[round(x, 1) for x in p_base.tolist()]} rz={base_rz}'
+                    f'base={[round(x, 1) for x in p_base.tolist()]} rz={base_rz}{feat_note}'
                 )
-                if debug_img is not None:
-                    cv2.rectangle(debug_img, (x1, y1), (x2, y2), (255, 180, 0), 2)
-                    cv2.circle(debug_img, (int(round(u0)), int(round(v0))), 5, (0, 255, 255), -1)
-                    cv2.line(
-                        debug_img,
-                        (int(round(u0)), int(round(v0))),
-                        (int(round(u)), int(round(v))),
-                        (0, 255, 255), 2,
+            if debug_img is not None:
+                cv2.rectangle(debug_img, (x1, y1), (x2, y2), (255, 180, 0), 2)
+                cv2.circle(debug_img, (int(round(u0)), int(round(v0))), 5, (0, 255, 255), -1)
+                cv2.line(
+                    debug_img,
+                    (int(round(u0)), int(round(v0))),
+                    (int(round(u)), int(round(v))),
+                    (0, 255, 255), 2,
+                )
+                cv2.drawMarker(
+                    debug_img, (int(round(u)), int(round(v))),
+                    (0, 0, 255), cv2.MARKER_CROSS, 22, 2,
+                )
+                # 2D 파지 방향(자홍색) + 실제 3D Doosan ZYZ(0,180,-base_rz) 두 핑거 착지점(빨간선·점)
+                yr = np.deg2rad(yaw)
+                cv2.line(
+                    debug_img,
+                    (int(round(u - 35 * np.cos(yr))), int(round(v - 35 * np.sin(yr)))),
+                    (int(round(u + 35 * np.cos(yr))), int(round(v + 35 * np.sin(yr)))),
+                    (255, 0, 255), 2,
+                )
+                if t_cam2base is not None and fx > 0 and fy > 0:
+                    open_w = float(lookup_catalog(self._catalog, yolo_cls).get('open_width_mm', 100.0))
+                    if yolo_cls.lower() in ('drink', 'drink_lying', 'drink_front'):
+                        open_w = 95.0
+                    PerceptionNode._draw_gripper_3d_overlay(
+                        debug_img, p_base, base_rz, open_w, t_cam2base, fx, fy, cx, cy,
                     )
-                    cv2.drawMarker(
-                        debug_img, (int(round(u)), int(round(v))),
-                        (0, 0, 255), cv2.MARKER_CROSS, 22, 2,
-                    )
-                    # 파지 방향(그리퍼 양 핑거 열림 축 = yaw)을 자홍색 선으로 표시
-                    yr = np.deg2rad(yaw)
-                    cv2.line(
-                        debug_img,
-                        (int(round(u - 35 * np.cos(yr))), int(round(v - 35 * np.sin(yr)))),
-                        (int(round(u + 35 * np.cos(yr))), int(round(v + 35 * np.sin(yr)))),
-                        (255, 0, 255), 2,
-                    )
-                    label = f'{yolo_cls} yaw={yaw:.1f} rz={base_rz:.1f} xy=({p_base[0]:.0f},{p_base[1]:.0f})'
-                    cv2.putText(
-                        debug_img, label, (x1, max(20, y1 - 8)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2, cv2.LINE_AA,
-                    )
+                label = f'{yolo_cls} yaw={yaw:.1f} rz={base_rz:.1f} z={p_base[2]:.0f} xy=({p_base[0]:.0f},{p_base[1]:.0f})'
+                cv2.putText(
+                    debug_img, label, (x1, max(20, y1 - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2, cv2.LINE_AA,
+                )
             backside = bool(det.get('is_backside', False)) or yolo_cls.lower() == 'product_back'
             info = lookup_catalog(self._catalog, yolo_cls)
             unknown_backside = backside and (not info or yolo_cls.lower() == 'product_back')
             product_name = info.get('name') or info.get('display_name') or yolo_cls
             if forced_pepero_back:
                 product_name = 'pepero_almond'
+                info = lookup_catalog(self._catalog, product_name)
+                yolo_cls = 'product_back'
+            elif forced_postick_back:
+                product_name = 'postick'
                 info = lookup_catalog(self._catalog, product_name)
                 yolo_cls = 'product_back'
             elif unknown_backside:
@@ -546,6 +642,48 @@ class PerceptionNode(Node):
                 yolo_cls = 'drink_front'
             else:
                 yolo_cls = info.get('yolo_class', yolo_cls)
+            grasp_point_base = [0.0, 0.0, 0.0, 0.0]
+            box_pts_img = refine_meta.get('box_pts_img')
+            if box_pts_img is not None and fx > 0 and fy > 0:
+                is_postick_prod = (
+                    'postick' in yolo_cls.lower()
+                    or 'postick' in product_name.lower()
+                    or '포스틱' in product_name
+                )
+                is_pepero_prod = (
+                    'pepero' in yolo_cls.lower()
+                    or 'pepero' in product_name.lower()
+                    or '빼빼로' in product_name
+                )
+                pc_kind = 'postick' if is_postick_prod else ('pepero' if (is_pepero_prod and flip_live_scan) else None)
+                if pc_kind is not None:
+                    measured = PerceptionNode._extract_3d_grasp_point(
+                        pc_kind, box_pts_img, depth, ref_depth_mm,
+                        p_base, base_rz, t_base2gripper, self._t_gripper2camera,
+                        fx, fy, cx, cy,
+                    )
+                    if measured is not None:
+                        gx, gy, gz, local_ox, local_oy, n_pts = measured
+                        grasp_point_base = [gx, gy, gz, 1.0]
+                        if logger is not None and hasattr(logger, 'info'):
+                            logger.info(
+                                f'[GRASP_PC] zone={request.zone} kind={pc_kind} '
+                                f'center={[round(v, 1) for v in p_base.tolist()]} '
+                                f'measured={[round(gx, 1), round(gy, 1), round(gz, 1)]} '
+                                f'local_off=({local_ox:+.1f},{local_oy:+.1f}) pts={n_pts}'
+                            )
+                        if debug_img is not None and t_cam2base is not None:
+                            gp_c = t_cam2base @ np.array([gx, gy, gz, 1.0], dtype=np.float64)
+                            if np.isfinite(gp_c).all() and gp_c[2] > 50.0:
+                                gu = int(round(fx * gp_c[0] / gp_c[2] + cx))
+                                gv = int(round(fy * gp_c[1] / gp_c[2] + cy))
+                                cv2.circle(debug_img, (gu, gv), 10, (0, 165, 255), 3)
+                                cv2.drawMarker(debug_img, (gu, gv), (0, 255, 255), cv2.MARKER_CROSS, 20, 2)
+                                cv2.putText(
+                                    debug_img, f'PC({gx:.0f},{gy:.0f})',
+                                    (gu + 12, gv - 6), cv2.FONT_HERSHEY_SIMPLEX,
+                                    0.55, (0, 165, 255), 2, cv2.LINE_AA,
+                                )
             product = DetectedProduct(
                 track_id=f'det_{idx}', yolo_class=yolo_cls, product_name=product_name,
                 is_backside=backside, confidence=confidence, bbox_px=bbox,
@@ -553,13 +691,20 @@ class PerceptionNode(Node):
                 pose_3d_base=[*p_base.tolist(), base_rz],
                 grasp_width_mm=float(info.get('grasp_width_mm', 60.0)),
                 status='NeedsReorientation' if backside else 'Normal',
+                grasp_point_base=grasp_point_base,
             )
             items.append(dict(depth_mm=depth_mm, xy=(float(p_base[0]), float(p_base[1])), product=product))
 
         if debug_img is not None:
             try:
-                debug_path = '/tmp/flip_zone_debug.jpg' if flip_live_zone else '/tmp/inbound_det_debug.jpg'
+                if flip_live_zone:
+                    debug_path = '/tmp/flip_zone_debug.jpg'
+                elif inbound_scan:
+                    debug_path = '/tmp/inbound_det_debug.jpg'
+                else:
+                    debug_path = '/tmp/display_grasp_debug.jpg'
                 cv2.imwrite(debug_path, debug_img)
+                cv2.imwrite('/tmp/last_grasp_debug.jpg', debug_img)
             except Exception:
                 pass
         items = assign_depth_layers(items, layer_gap_mm=self._layer_gap_mm)
@@ -606,6 +751,68 @@ class PerceptionNode(Node):
         return pale >= 0.40 and brown <= 0.025 and dark_green <= 0.25
 
     @staticmethod
+    def _is_postick_backside_by_color(color: np.ndarray, bbox: list[int]) -> bool:
+        """YOLO가 포스틱 뒷면(하늘색 영역+영양성분표)을 postick_front로 오분류한 경우 고유 하늘색 패널 분포로 보정한다."""
+        if color is None or color.ndim != 3 or color.size == 0:
+            return False
+        h_img, w_img = color.shape[:2]
+        x1, y1, x2, y2 = bbox
+        rx1, ry1 = max(0, x1), max(0, y1)
+        rx2, ry2 = min(w_img, x2), min(h_img, y2)
+        if rx2 - rx1 < 25 or ry2 - ry1 < 25:
+            return False
+        hsv = cv2.cvtColor(color[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2HSV)
+        h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        if float(np.std(v_ch)) < 10.0:
+            return False
+        # 포스틱 뒷면 고유 하늘색 패널(실측: 앞면 sky<=0.022 / sky_sh<=0.117, 뒷면 sky>=0.136 / sky_sh>=0.354)
+        sky = float(np.mean(
+            (h_ch >= 92) & (h_ch <= 105) & (s_ch >= 65) & (s_ch <= 235) & (v_ch >= 115) & (v_ch <= 245)
+        ))
+        deep = float(np.mean((h_ch >= 106) & (h_ch <= 128) & (s_ch >= 90)))
+        sky_share = sky / max(sky + deep, 1e-6)
+        return sky >= 0.065 and sky_share >= 0.24
+
+    @staticmethod
+    def _detect_unmatched_tier2_drinks(
+        color: np.ndarray,
+        existing_boxes: list[list[int]],
+    ) -> list[dict]:
+        """scan_pose 2단 진열대 위 누운 토마토주스를 YOLO가 놓친 경우 붉은 병 몸통 색차로 보완 검출한다."""
+        h_img, w_img = color.shape[:2]
+        sx, sy = w_img / 1280.0, h_img / 720.0
+        rx1, ry1 = int(round(520 * sx)), int(round(70 * sy))
+        rx2, ry2 = int(round(1030 * sx)), int(round(390 * sy))
+        if rx2 - rx1 < 80 or ry2 - ry1 < 80:
+            return []
+        roi = color[ry1:ry2, rx1:rx2]
+        b, g, r = roi[:, :, 0].astype(np.int16), roi[:, :, 1].astype(np.int16), roi[:, :, 2].astype(np.int16)
+        red = ((r > g + 28) & (r > b + 35) & (r > 70)).astype(np.uint8) * 255
+        red = cv2.morphologyEx(red, cv2.MORPH_CLOSE, np.ones((45, 45), dtype=np.uint8))
+        red = cv2.morphologyEx(red, cv2.MORPH_OPEN, np.ones((7, 7), dtype=np.uint8))
+        contours, _ = cv2.findContours(red, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        found: list[dict] = []
+        for cnt in contours:
+            if cv2.contourArea(cnt) < 3000.0 * sx * sy:
+                continue
+            x, y, w, h = cv2.boundingRect(cnt)
+            cx_c, cy_c = rx1 + x + w / 2.0, ry1 + y + h / 2.0
+            if any(ex1 <= cx_c <= ex2 and ey1 <= cy_c <= ey2 for ex1, ey1, ex2, ey2 in existing_boxes):
+                continue
+            bx1 = max(rx1, int(round(rx1 + x - 55 * sx)))
+            by1 = max(ry1, int(round(ry1 + y - 75 * sy)))
+            bx2 = min(rx2, int(round(rx1 + x + w + 55 * sx)))
+            by2 = min(h_img - 1, int(round(ry1 + y + h + 65 * sy)))
+            found.append({
+                'class_name': 'drink_front',
+                'conf': 0.85,
+                'bbox_px': [bx1, by1, bx2, by2],
+                'yaw_deg': 0.0,
+                'is_backside': False,
+            })
+        return found
+
+    @staticmethod
     def _detect_unmatched_inbound_back_boxes(
         color: np.ndarray,
         existing_boxes: list[list[int]],
@@ -615,7 +822,8 @@ class PerceptionNode(Node):
         """입고상자 또는 Flip Zone에서 YOLO가 놓친 뒷면(product_back) 상품을 LAB 색차 실루엣으로 보완 검출한다."""
         h_img, w_img = color.shape[:2]
         if zone == 'flip_zone':
-            rx1, ry1 = int(0.22 * w_img), int(0.15 * h_img)
+            # 좌측 x < 0.32*w 영역은 로봇 베이스 플랜지(X≈84mm)가 찍히므로 탐색에서 제외한다.
+            rx1, ry1 = int(0.32 * w_img), int(0.15 * h_img)
             rx2, ry2 = int(0.78 * w_img), int(0.85 * h_img)
         else:
             rx1, ry1 = int(0.24 * w_img), int(0.20 * h_img)
@@ -687,6 +895,12 @@ class PerceptionNode(Node):
                     lambda: getattr(self, '_color_seq', 0) >= seq_start + 6,
                     timeout=3.0,
                 )
+                if getattr(self, '_color_seq', 0) == seq_start:
+                    self.get_logger().warning(
+                        '근접 스캔 중 새 컬러 프레임이 수신되지 않았습니다 (RealSense 스트림 중단 확인).'
+                    )
+                    response.error_code = 'STALE_COLOR_FRAME'
+                    return response
             color = None if self._latest_color is None else self._latest_color.copy()
             detections = self._latest_detections.copy()
 
@@ -757,6 +971,192 @@ class PerceptionNode(Node):
         return response
 
     @staticmethod
+    def _draw_gripper_3d_overlay(
+        canvas: np.ndarray,
+        p_base: np.ndarray,
+        base_rz_deg: float,
+        open_width_mm: float,
+        t_cam2base: np.ndarray,
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+    ) -> None:
+        """실제 Doosan 하향 ZYZ(0, 180, -base_rz) 기준 RG2 두 핑거 끝단(±open/2)을 영상에 투영해 그린다."""
+        cmd_rad = np.deg2rad(-float(base_rz_deg))
+        # Rz(0) @ Ry(180) @ Rz(cmd_rz)의 tool_X = [-cos(cmd), +sin(cmd), 0]
+        tool_x = np.array([-np.cos(cmd_rad), np.sin(cmd_rad), 0.0], dtype=np.float64)
+        half_w = max(15.0, float(open_width_mm) * 0.5)
+        pts_px = []
+        for sign in (-1.0, 1.0):
+            p_b = np.array([*(p_base + sign * half_w * tool_x), 1.0], dtype=np.float64)
+            p_c = t_cam2base @ p_b
+            if not np.isfinite(p_c).all() or p_c[2] <= 50.0:
+                return
+            pu = int(round(fx * p_c[0] / p_c[2] + cx))
+            pv = int(round(fy * p_c[1] / p_c[2] + cy))
+            pts_px.append((pu, pv))
+        cv2.line(canvas, pts_px[0], pts_px[1], (0, 0, 255), 3)
+        cv2.circle(canvas, pts_px[0], 6, (0, 0, 255), -1)
+        cv2.circle(canvas, pts_px[1], 6, (0, 0, 255), -1)
+
+    @staticmethod
+    def _extract_3d_grasp_point(
+        kind: str,
+        box_pts_img: np.ndarray,
+        depth: np.ndarray,
+        ref_depth_mm: float,
+        p_base: np.ndarray,
+        base_rz_deg: float,
+        t_base2gripper: np.ndarray,
+        t_gripper2camera: np.ndarray,
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+    ) -> tuple[float, float, float, float, float, int] | None:
+        """실제 Depth+실루엣 minAreaRect 4개 꼭짓점을 로봇 Base 3D 좌표로 직접 역투영해 포스틱 코너 / 빼빼로 하단 모서리 파지점을 측정한다."""
+        if box_pts_img is None or np.asarray(box_pts_img).shape != (4, 2) or depth is None or depth.size == 0:
+            return None
+        h_img, w_img = depth.shape[:2]
+        pts_uv = np.asarray(box_pts_img, dtype=np.float64)
+        # 각 꼭짓점 주변(안쪽 12px 보정)의 유효 Depth를 샘플링하되, 반사 홀이면 ref_depth_mm를 사용한다.
+        center_uv = np.mean(pts_uv, axis=0)
+        ds = np.empty(4, dtype=np.float64)
+        for i in range(4):
+            vec = center_uv - pts_uv[i]
+            norm = float(np.hypot(vec[0], vec[1]))
+            sample_uv = pts_uv[i] + (vec / norm) * min(18.0, norm * 0.2) if norm > 1e-3 else pts_uv[i]
+            su = int(np.clip(round(sample_uv[0]), 0, w_img - 1))
+            sv = int(np.clip(round(sample_uv[1]), 0, h_img - 1))
+            patch = depth[max(0, sv - 4):min(h_img, sv + 5), max(0, su - 4):min(w_img, su + 5)]
+            valid = patch[np.isfinite(patch) & (patch > 50.0) & (np.abs(patch - float(ref_depth_mm)) <= 95.0)]
+            ds[i] = float(np.median(valid)) if valid.size >= 3 else float(ref_depth_mm)
+
+        # XY 투영은 ref_depth_mm(상품 평면)로 통일해 원근 왜곡을 막고, 실측 Z는 각 코너 Depth에서 보존한다.
+        pts_cam_xy = np.stack(
+            [(pts_uv[:, 0] - cx) * float(ref_depth_mm) / fx, (pts_uv[:, 1] - cy) * float(ref_depth_mm) / fy,
+             np.full(4, float(ref_depth_mm))],
+            axis=1,
+        )
+        pts_cam_z = np.stack(
+            [(pts_uv[:, 0] - cx) * ds / fx, (pts_uv[:, 1] - cy) * ds / fy, ds],
+            axis=1,
+        )
+        t_b2c = t_base2gripper @ t_gripper2camera
+        pts_base = pts_cam_xy @ t_b2c[:3, :3].T + t_b2c[:3, 3]
+        pts_base_z = (pts_cam_z @ t_b2c[:3, :3].T + t_b2c[:3, 3])[:, 2]
+        if (
+            kind == 'postick'
+            and abs(float(t_b2c[2, 2])) < 0.98
+            and (
+                (float(p_base[1]) < -335.0 and float(p_base[2]) < -20.0)
+                or (float(p_base[0]) >= 350.0 and float(p_base[1]) >= -335.0 and float(p_base[2]) < 100.0)
+            )
+        ):
+            # 기울어진 카메라(scan_inbound_pose 21° / scan_pose 20°)에서 부푼 봉지 상면 깊이로 바닥 납작 코너를
+            # 역투영하면 16~51mm 시차가 생기므로, 코너 광선을 실제 바닥 실링 평면(입고 -100mm / 1단 +10mm)과 교차시킨다.
+            cam_o = t_b2c[:3, 3]
+            dirs_cam = np.stack([(pts_uv[:, 0] - cx) / fx, (pts_uv[:, 1] - cy) / fy, np.ones(4)], axis=1)
+            dirs_base = dirs_cam @ t_b2c[:3, :3].T
+            if np.all(np.abs(dirs_base[:, 2]) > 0.1):
+                z_plane = -100.0 if float(p_base[1]) < -335.0 else 10.0
+                ts = (z_plane - float(cam_o[2])) / dirs_base[:, 2]
+                if np.all(ts > 100.0):
+                    pts_base = cam_o + ts[:, None] * dirs_base
+                    pts_base_z = np.full(4, z_plane, dtype=np.float64)
+                    p_base[0] = float(np.mean(pts_base[:, 0]))
+                    p_base[1] = float(np.mean(pts_base[:, 1]))
+
+        # Doosan ZYZ(0, 180, -base_rz) 기준 상품 로컬 축(lx: 우측 +X, ly: 상단 +Y)으로 투영한다.
+        zyz_rad = np.deg2rad(-float(base_rz_deg))
+        cos_r, sin_r = float(np.cos(zyz_rad)), float(np.sin(zyz_rad))
+        dx = pts_base[:, 0] - float(p_base[0])
+        dy = pts_base[:, 1] - float(p_base[1])
+        lx = dx * cos_r - dy * sin_r
+        ly = dx * sin_r + dy * cos_r
+
+        if kind == 'postick':
+            # 1단(scan_pose) 경사 투영 팽창 및 둥근 봉지 모서리 공파지를 막기 위해 실측 꼭짓점에서
+            # 충분히 안쪽(-24mm X, +18mm Y)으로 당기고, 포스틱 실물 치수(155x225mm) 기준
+            # 납작 실링부 중심(ox<=52mm, oy>=-82mm)으로 클램프한다.
+            br_idx = int(np.argmax(lx - ly))
+            lx_tip, ly_tip = float(lx[br_idx]), float(ly[br_idx])
+            ox = min(lx_tip - 24.0, 52.0)
+            oy = max(ly_tip + 18.0, -82.0)
+            if not (25.0 <= ox <= 95.0 and -128.0 <= oy <= -45.0):
+                return None
+            gx = float(p_base[0]) + ox * cos_r + oy * sin_r
+            gy = float(p_base[1]) - ox * sin_r + oy * cos_r
+            gz = float(pts_base_z[br_idx])
+            return gx, gy, gz, ox, oy, 4
+
+        if kind == 'pepero':
+            # 실제 측정된 하단 2개 꼭짓점(ly 최소 2개)의 중점으로 하단 모서리 끝단을 직접 측정한다.
+            bottom_idx = np.argsort(ly)[:2]
+            ly_edge = float(np.mean(ly[bottom_idx]))
+            # 상자 끝단 접힘부 미끄러짐을 막으면서 지렛대 효율을 유지하도록 실측 끝단 +5.0mm 안쪽(edge≈77.5mm)에 둔다.
+            ly_tcp = ly_edge + 5.0
+            if not (-100.0 <= ly_tcp <= -55.0):
+                return None
+            gx = float(p_base[0]) + ly_tcp * sin_r
+            gy = float(p_base[1]) + ly_tcp * cos_r
+            gz = float(np.mean(pts_base_z[bottom_idx]))
+            return gx, gy, gz, 0.0, ly_tcp, 4
+
+        return None
+
+    def _refine_pose_from_feature_matching(
+        self,
+        color: np.ndarray | None,
+        bbox: list[int],
+        depth_mm: float,
+        u0: float,
+        v0: float,
+        yolo_cls: str,
+        *,
+        mode: str | None = None,
+        fx: float | None = None,
+    ) -> tuple[float, float, float, FeaturePoseResult | None]:
+        """정면 레퍼런스 특징점 매칭으로 360° 회전각과 파지 중심을 추정한다."""
+        feature_pose = getattr(self, 'feature_pose', None)
+        if feature_pose is None or color is None or color.size == 0:
+            return u0, v0, 0.0, None
+        h_img, w_img = color.shape[:2]
+        x1, y1, x2, y2 = bbox
+        bw, bh = x2 - x1, y2 - y1
+        if bw < 20 or bh < 20:
+            return u0, v0, 0.0, None
+        pad = max(12, int(0.10 * max(bw, bh)))
+        px1, py1 = max(0, x1 - pad), max(0, y1 - pad)
+        px2, py2 = min(w_img, x2 + pad), min(h_img, y2 + pad)
+        if py2 - py1 < 20 or px2 - px1 < 20:
+            return u0, v0, 0.0, None
+
+        res = feature_pose.estimate_from_crop(color[py1:py2, px1:px2], yolo_cls)
+        if not res.matched:
+            return u0, v0, 0.0, res
+
+        major_angle = 90.0 + res.rotation_deg
+        u_ref, v_ref = u0, v0
+        if res.center_uv_roi is not None:
+            cand_u = float(px1 + res.center_uv_roi[0])
+            cand_v = float(py1 + res.center_uv_roi[1])
+            if abs(cand_u - u0) <= 0.25 * bw and abs(cand_v - v0) <= 0.25 * bh:
+                u_ref, v_ref = cand_u, cand_v
+
+        if mode in ('pepero', 'bottle') and fx is not None and depth_mm > 0:
+            shift_mm = 30.0 if mode == 'pepero' else 28.0
+            rad = np.deg2rad(major_angle)
+            u_ref += (shift_mm * fx / depth_mm) * float(np.cos(rad))
+            v_ref += (shift_mm * fx / depth_mm) * float(np.sin(rad))
+
+        normalize = normalize_rz_360_deg if mode is not None else normalize_rz_deg
+        rz = round(normalize(major_angle + 90.0), 2)
+        yaw = 180.0 if (mode is not None and rz == -180.0) else rz
+        return u_ref, v_ref, yaw, res
+
+    @staticmethod
     def _refine_pose_from_depth_silhouette(
         depth: np.ndarray,
         bbox: list[int],
@@ -771,6 +1171,7 @@ class PerceptionNode(Node):
         fx: float | None = None,
         debug_canvas: np.ndarray | None = None,
         out_meta: dict | None = None,
+        preferred_major_angle_deg: float | None = None,
     ) -> tuple[float, float, float]:
         """상자 바닥 배경과의 색차(LAB) 또는 기울기 보정 깊이로 상품 외곽 볼록껍질(convexHull)의 중심과 파지 각도를 계산한다.
 
@@ -800,6 +1201,7 @@ class PerceptionNode(Node):
 
         fg = None
         elev_map = None
+        floor_plane_map = None
         roi_depth_raw = depth[py1:py2, px1:px2].astype(np.float32)
         valid_d_raw = np.isfinite(roi_depth_raw) & (roi_depth_raw > 0)
         border_bg = border
@@ -808,6 +1210,16 @@ class PerceptionNode(Node):
             near_border = border & valid_d_raw & (np.abs(roi_depth_raw - depth_mm) <= 70.0)
             if np.count_nonzero(near_border) >= 30:
                 border_bg = near_border
+        border_valid_raw = valid_d_raw & border_bg
+        if np.count_nonzero(border_valid_raw) >= 20:
+            by_idx, bx_idx = np.nonzero(border_valid_raw)
+            bz_val = roi_depth_raw[border_valid_raw]
+            if float(np.percentile(bz_val, 90) - np.percentile(bz_val, 10)) <= 35.0:
+                A = np.column_stack([bx_idx, by_idx, np.ones_like(bx_idx)])
+                coeffs, _, _, _ = np.linalg.lstsq(A, bz_val, rcond=None)
+                yy, xx = np.indices((rh_px, rw_px), dtype=np.float32)
+                floor_plane_map = coeffs[0] * xx + coeffs[1] * yy + coeffs[2]
+                elev_map = floor_plane_map - roi_depth_raw
         if bottle_fx is None and color is not None and color.shape[:2] == depth.shape[:2] and np.count_nonzero(border_bg) >= 30:
             roi_bgr = color[py1:py2, px1:px2]
             roi_lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
@@ -816,38 +1228,38 @@ class PerceptionNode(Node):
             d_l = np.abs(roi_lab[:, :, 0] - bg_med[0])
             bg_ab_p95 = float(np.percentile(d_ab[border_bg], 95))
             bg_l_p95 = float(np.percentile(d_l[border_bg], 95))
-            cand = ((d_ab > max(12.0, bg_ab_p95 + 8.0)) | (d_l > max(35.0, bg_l_p95 + 15.0))).astype(np.uint8) * 255
-            inner = np.zeros_like(cand)
-            inner[iy1:iy2, ix1:ix2] = 255
-            cand = cv2.bitwise_and(cand, inner)
-            # 적층·혼재 시 아래층 상품이나 상자 바닥이 LAB 마스크에 섞이지 않도록 중심 깊이(±45mm)로 게이팅한다.
-            if np.isfinite(depth_mm) and depth_mm > 0 and np.count_nonzero(valid_d_raw) >= 20:
-                depth_consistent = (~valid_d_raw) | (np.abs(roi_depth_raw - depth_mm) <= 45.0)
-                gated = cv2.bitwise_and(cand, depth_consistent.astype(np.uint8) * 255)
-                if np.count_nonzero(gated) >= int(0.18 * max(1, bw * bh)):
-                    cand = gated
-            cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((5, 5), dtype=np.uint8))
-            cand = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, np.ones((15, 15), dtype=np.uint8))
-            fill = float(np.count_nonzero(cand)) / float(max(1, bw * bh))
-            if 0.25 <= fill <= 0.96:
-                fg = cand
+            # 혼재 시 bbox 테두리에 옆 상품 색상이 섞여 배경 분산이 크면 LAB 대신 깊이 슬라이스로 넘긴다.
+            if bg_ab_p95 <= 30.0:
+                cand = ((d_ab > max(12.0, bg_ab_p95 + 8.0)) | (d_l > max(35.0, bg_l_p95 + 15.0))).astype(np.uint8) * 255
+                inner = np.zeros_like(cand)
+                inner[iy1:iy2, ix1:ix2] = 255
+                cand = cv2.bitwise_and(cand, inner)
+                # 경사 선반 평면보다 8mm 이상 솟아오른 픽셀만 남겨 선반 아래 받침 블록·테이블 볼트 구멍 혼입을 원천 차단한다.
+                elev_gated = False
+                if elev_map is not None and np.count_nonzero(valid_d_raw) >= 20:
+                    above_floor = (~valid_d_raw) | ((elev_map >= 8.0) & (elev_map <= 110.0))
+                    gated = cv2.bitwise_and(cand, above_floor.astype(np.uint8) * 255)
+                    if np.count_nonzero(gated) >= int(0.18 * max(1, bw * bh)):
+                        cand = gated
+                        elev_gated = True
+                # 평면 피팅 미적용 시에는 중심 깊이(±45mm)로 적층·하층 혼입을 게이팅한다.
+                if not elev_gated and np.isfinite(depth_mm) and depth_mm > 0 and np.count_nonzero(valid_d_raw) >= 20:
+                    depth_consistent = (~valid_d_raw) | (np.abs(roi_depth_raw - depth_mm) <= 45.0)
+                    gated = cv2.bitwise_and(cand, depth_consistent.astype(np.uint8) * 255)
+                    if np.count_nonzero(gated) >= int(0.18 * max(1, bw * bh)):
+                        cand = gated
+                cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((5, 5), dtype=np.uint8))
+                cand = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, np.ones((15, 15), dtype=np.uint8))
+                fill = float(np.count_nonzero(cand)) / float(max(1, bw * bh))
+                if 0.25 <= fill <= 0.96:
+                    fg = cand
 
         if fg is None:
             roi = roi_depth_raw
             valid = valid_d_raw
-            border_valid = valid & border_bg
-            if np.count_nonzero(border_valid) >= 20:
-                # 카메라 기울기에 의한 Y축 방향 배경 깊이 구배를 선형 피팅해 제거한다.
-                by_idx, bx_idx = np.nonzero(border_valid)
-                bz_val = roi[border_valid]
-                A = np.column_stack([bx_idx, by_idx, np.ones_like(bx_idx)])
-                coeffs, _, _, _ = np.linalg.lstsq(A, bz_val, rcond=None)
-                yy, xx = np.indices((rh_px, rw_px), dtype=np.float32)
-                floor_plane = coeffs[0] * xx + coeffs[1] * yy + coeffs[2]
+            if elev_map is not None:
                 # 상자 바닥 평면보다 12mm 이상 카메라 쪽으로 솟아오른 영역이 상품 실루엣이다.
-                elev = floor_plane - roi
-                elev_map = elev
-                cand = (valid & (elev >= 12.0) & (elev <= 90.0)).astype(np.uint8) * 255
+                cand = (valid & (elev_map >= 12.0) & (elev_map <= 90.0)).astype(np.uint8) * 255
                 inner = np.zeros_like(cand)
                 inner[iy1:iy2, ix1:ix2] = 255
                 cand = cv2.bitwise_and(cand, inner)
@@ -856,6 +1268,19 @@ class PerceptionNode(Node):
                 fill = float(np.count_nonzero(cand)) / float(max(1, bw * bh))
                 if 0.15 <= fill <= 0.94:
                     fg = cand
+            if fg is None:
+                # 혼재·적층으로 테두리 배경이 오염된 경우, bbox 내부 최상단 깊이 슬라이스(d_top..d_top+28mm)로 맨 위 물체만 분리한다.
+                inner_mask = np.zeros((rh_px, rw_px), dtype=bool)
+                inner_mask[iy1:iy2, ix1:ix2] = True
+                inner_valid = valid & inner_mask
+                if np.count_nonzero(inner_valid) >= 30:
+                    d_top = float(np.percentile(roi[inner_valid], 15))
+                    cand = (inner_valid & (roi <= d_top + 28.0)).astype(np.uint8) * 255
+                    cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8))
+                    cand = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, np.ones((9, 9), dtype=np.uint8))
+                    fill = float(np.count_nonzero(cand)) / float(max(1, bw * bh))
+                    if 0.15 <= fill <= 0.94:
+                        fg = cand
 
         if fg is None:
             return u0, v0, fallback_yaw
@@ -868,8 +1293,10 @@ class PerceptionNode(Node):
         hull = cv2.convexHull(largest)
         rect = cv2.minAreaRect(hull)
         (cx, cy), (rw, rh), angle = rect
-        if out_meta is not None and rw > 0 and rh > 0:
-            out_meta['rotated_wh_px'] = [float(min(rw, rh)), float(max(rw, rh))]
+        if out_meta is not None:
+            if rw > 0 and rh > 0:
+                out_meta['rotated_wh_px'] = [float(min(rw, rh)), float(max(rw, rh))]
+            out_meta['box_pts_img'] = cv2.boxPoints(((cx + px1, cy + py1), (rw, rh), angle)).astype(np.float64)
         if debug_canvas is not None:
             offset_cnt = largest + np.array([[[px1, py1]]], dtype=largest.dtype)
             cv2.drawContours(debug_canvas, [offset_cnt], -1, (255, 255, 0), 2)
@@ -880,12 +1307,28 @@ class PerceptionNode(Node):
         v_ref = float(py1 + cy)
         if abs(u_ref - u0) > 0.25 * bw or abs(v_ref - v0) > 0.25 * bh:
             u_ref, v_ref = u0, v0
+        feat_sign = 0
+        if preferred_major_angle_deg is not None and np.isfinite(preferred_major_angle_deg):
+            axis_diff = abs(normalize_rz_360_deg(float(preferred_major_angle_deg) - major_angle))
+            if axis_diff <= 45.0:
+                feat_sign = 1
+            elif axis_diff >= 135.0:
+                feat_sign = -1
         if bottle_fx is not None:
+            rad = np.deg2rad(major_angle)
+            dx, dy = np.cos(rad), np.sin(rad)
+            if feat_sign != 0:
+                if feat_sign < 0:
+                    dx, dy = -dx, -dy
+                    major_angle += 180.0
+                shift_px = 28.0 * bottle_fx / depth_mm
+                u_ref += shift_px * dx
+                v_ref += shift_px * dy
+                rz = round(normalize_rz_360_deg(major_angle + 90.0), 2)
+                return u_ref, v_ref, 180.0 if rz == -180.0 else rz
             silhouette = np.zeros_like(fg)
             cv2.drawContours(silhouette, [largest], -1, 255, cv2.FILLED)
             ys, xs = np.nonzero(silhouette)
-            rad = np.deg2rad(major_angle)
-            dx, dy = np.cos(rad), np.sin(rad)
             proj = (xs - cx) * dx + (ys - cy) * dy
             half_len = max(float(np.max(proj)), float(-np.min(proj)))
             balance = 0
@@ -934,6 +1377,18 @@ class PerceptionNode(Node):
             rz = round(normalize_rz_360_deg(major_angle + 90.0), 2)
             return u_ref, v_ref, 180.0 if rz == -180.0 else rz
         if mode in ('postick', 'pepero'):
+            if feat_sign != 0:
+                rad = np.deg2rad(major_angle)
+                dx, dy = np.cos(rad), np.sin(rad)
+                if feat_sign < 0:
+                    dx, dy = -dx, -dy
+                    major_angle += 180.0
+                if mode == 'pepero' and fx is not None:
+                    shift_px = 30.0 * fx / depth_mm
+                    u_ref += shift_px * dx
+                    v_ref += shift_px * dy
+                rz = round(normalize_rz_360_deg(major_angle + 90.0), 2)
+                return u_ref, v_ref, 180.0 if rz == -180.0 else rz
             if color is not None and color.shape[:2] == depth.shape[:2]:
                 silhouette = np.zeros_like(fg)
                 # 밝은 나무 작업대(Flip Zone)에서는 흰색 '빼빼로' 글씨가 LAB 마스크(fg) 구멍으로 빠지므로

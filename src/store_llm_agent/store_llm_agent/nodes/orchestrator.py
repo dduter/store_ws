@@ -288,6 +288,8 @@ class OrchestratorNode(Node):
         goal.product_category = step.product_category
         goal.grasp_width_mm = float(step.grasp_width_mm)
         goal.grasp_force_n = float(step.grasp_force_n)
+        gp = getattr(step, "grasp_point_base", None) or [0.0, 0.0, 0.0, 0.0]
+        goal.grasp_point_base = [float(v) for v in list(gp)[:4]]
 
         goal_evt = threading.Event()
         send_future = self._robot_client.send_goal_async(goal)

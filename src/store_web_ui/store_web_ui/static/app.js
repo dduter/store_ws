@@ -8,6 +8,8 @@ let toastTimer, jogTimer, gripperTimer, pointer, inFlight, gripperInFlight, pend
 let gripperGen = 0;
 let remoteEnabled = false;
 let remoteToken = null;
+let cachedAdminKey = "";
+let remoteSyncInFlight = false;
 let previousMode;
 let adminUnlocked = false;
 let manualAuthOpen = false;
@@ -36,7 +38,7 @@ function syncAdminGate(vestDetected = lastVestDetected) {
   byId("admin-gate").hidden = adminUnlocked;
   byId("admin-workspace").hidden = !adminUnlocked;
   const vestAuthBox = byId("vest-auth-box");
-  if (vestAuthBox) vestAuthBox.hidden = adminUnlocked || !vestLatched;
+  if (vestAuthBox) vestAuthBox.hidden = adminUnlocked;
   byId("gate-auth-box").hidden = adminUnlocked;
   byId("gate-auth-hint").textContent = "관리자 비밀번호를 입력하면 원격 손 제어 화면으로 바로 이동합니다.";
 }
@@ -190,6 +192,7 @@ async function lockAdminGate(stayOnAdmin = false) {
     } catch {}
   }
   adminUnlocked = false;
+  cachedAdminKey = "";
   manualAuthOpen = false;
   vestLatched = false;
   lastVestDetected = false;
@@ -247,16 +250,22 @@ function renderCustomerInventory(inventory) {
 }
 
 function render(state) {
-  if (requestedView !== "kiosk" && previousMode !== undefined && previousMode !== state.mode && byId("auto-follow").checked) {
+  if (requestedView !== "kiosk" && previousMode !== undefined && previousMode !== state.mode) {
     if (state.mode === "CUSTOMER") {
-      if (suppressCustomerAutoFollow) {
-        suppressCustomerAutoFollow = false;
-        selectView("admin");
-      } else {
-        selectView("customer");
+      if (adminUnlocked && adminSubMode === "store" && previousMode === "EMPLOYEE") {
+        // 직원 모드 만료(EMPLOYEE -> CUSTOMER) 시 고객 화면이 아닌 조끼 인증 대기 화면으로 복귀한다.
+        lockAdminGate(true);
+        toast("직원 인증 시간이 만료되어 조끼 인증 화면으로 돌아갑니다.", true);
+      } else if (!adminUnlocked && byId("auto-follow").checked) {
+        if (suppressCustomerAutoFollow) {
+          suppressCustomerAutoFollow = false;
+          selectView("admin");
+        } else {
+          selectView("customer");
+        }
       }
     }
-    if (state.mode === "EMPLOYEE" || state.mode === "REMOTE") {
+    if ((state.mode === "EMPLOYEE" || state.mode === "REMOTE") && byId("auto-follow").checked) {
       suppressCustomerAutoFollow = false;
       selectView("admin");
     }
@@ -426,10 +435,12 @@ async function submitRemoteVerify(form, inputId, enableRemote, unlockTarget = ""
   try {
     const response = await post("/api/remote/verify", {admin_key, enable_remote: enableRemote});
     if (response.granted) {
+      cachedAdminKey = admin_key;
+      remoteEnabled = Boolean(enableRemote);
       remoteToken = enableRemote ? (response.remote_token || null) : null;
       if (remoteToken) sessionStorage.setItem("remoteToken", remoteToken);
       else sessionStorage.removeItem("remoteToken");
-      if (unlockTarget && enableRemote) {
+      if (unlockTarget) {
         adminUnlocked = true;
         sessionStorage.setItem("adminUnlocked", "1");
         manualAuthOpen = false;
@@ -444,9 +455,52 @@ async function submitRemoteVerify(form, inputId, enableRemote, unlockTarget = ""
       !remoteEnabled ? "비활성" : remoteToken ? "활성" : "활성 (웹 인증 필요)",
       !remoteEnabled ? "" : remoteToken ? "ok" : "warn",
     );
-    toast(response.reason || (response.granted ? "원격 모드 요청이 승인되었습니다." : "원격 모드 요청이 거절되었습니다."), !response.granted);
+    const defaultMsg = unlockTarget === "store"
+      ? "매장 관리 화면에 입장했습니다. (원격 모드 비활성)"
+      : (enableRemote ? "원격 모드 요청이 승인되었습니다." : "원격 모드가 해제되었습니다.");
+    toast(response.granted ? (unlockTarget === "store" ? defaultMsg : (response.reason || defaultMsg)) : (response.reason || "인증이 거절되었습니다."), !response.granted);
   } catch (error) { toast(error.message, true); }
   finally { buttons.forEach((button) => { button.disabled = false; }); }
+}
+
+async function setRemoteModeForTab(enableRemote) {
+  if (remoteSyncInFlight) return;
+  remoteSyncInFlight = true;
+  try {
+    if (!enableRemote) {
+      const tokenToDeactivate = remoteToken;
+      remoteToken = null;
+      sessionStorage.removeItem("remoteToken");
+      if (tokenToDeactivate) {
+        await post("/api/remote/deactivate", {}, false, {"X-Remote-Token": tokenToDeactivate});
+      } else if (remoteEnabled) {
+        await post("/api/remote/verify", {admin_key: cachedAdminKey, enable_remote: false});
+      }
+      remoteEnabled = false;
+    } else if (!remoteToken || !remoteEnabled) {
+      const response = await post("/api/remote/verify", {admin_key: cachedAdminKey, enable_remote: true});
+      if (response.granted) {
+        remoteEnabled = true;
+        remoteToken = response.remote_token || null;
+        if (remoteToken) sessionStorage.setItem("remoteToken", remoteToken);
+      } else {
+        toast(response.reason || "원격 모드 활성화에 실패했습니다.", true);
+      }
+    }
+    byId("controls").disabled = !remoteEnabled || !remoteToken || byId("estop-state").classList.contains("error");
+    setBadge(
+      "remote-state",
+      !remoteEnabled ? "비활성" : remoteToken ? "활성" : "활성 (웹 인증 필요)",
+      !remoteEnabled ? "" : remoteToken ? "ok" : "warn",
+    );
+    if (enableRemote && adminUnlocked && adminSubMode === "remote" && remoteEnabled && remoteToken && !byId("controls").disabled && !handCamActive && !handCamStarting) {
+      startHandCam();
+    }
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    remoteSyncInFlight = false;
+  }
 }
 
 const remoteForm = byId("remote-form");
@@ -461,7 +515,7 @@ const vestGateForm = byId("vest-gate-form");
 if (vestGateForm) {
   vestGateForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    submitRemoteVerify(event.currentTarget, "vest-gate-admin-key", true, "store");
+    submitRemoteVerify(event.currentTarget, "vest-gate-admin-key", false, "store");
   });
 }
 
@@ -491,8 +545,15 @@ function selectAdminMode(mode) {
   if (adminSubMode === "store") {
     stopJog();
     if (typeof stopHandCam === "function") stopHandCam(true);
-  } else if (adminUnlocked && remoteEnabled && remoteToken && !byId("controls").disabled && !handCamActive && !handCamStarting) {
-    startHandCam();
+    if (adminUnlocked && (remoteEnabled || remoteToken)) {
+      setRemoteModeForTab(false);
+    }
+  } else if (adminUnlocked) {
+    if (remoteEnabled && remoteToken && !byId("controls").disabled && !handCamActive && !handCamStarting) {
+      startHandCam();
+    } else if (!remoteToken || !remoteEnabled) {
+      setRemoteModeForTab(true);
+    }
   }
 }
 
