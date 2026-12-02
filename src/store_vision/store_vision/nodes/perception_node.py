@@ -41,6 +41,12 @@ from store_vision.core.coordinate_math import (
 from store_vision.core.contamination_detector import ContaminationDetector
 from store_vision.core.depth_layer import assign_depth_layers
 from store_vision.core.expiration_ocr import ExpirationOcrReader, build_vlm_composite
+from store_vision.core.feature_pose import FeaturePoseEstimator
+from store_vision.core.open3d_grasp import (
+    refine_fg_edges_with_rgb,
+    segment_depth_foreground_open3d,
+    snap_rotated_rect_to_bbox,
+)
 from store_vision.core.vision_vlm import VlmInspector, crop_roi_bgr, resolve_vlm_status
 from store_vision.nodes.image_utils import image_msg_to_numpy
 
@@ -90,6 +96,7 @@ class PerceptionNode(Node):
             model=self._vlm_model, timeout_sec=self._vlm_timeout
         )
         self.contam_detector = ContaminationDetector(ref_dir=config_dir / 'ref_images')
+        self.feature_pose = FeaturePoseEstimator(ref_dir=config_dir / 'ref_images')
         self.ocr_reader = ExpirationOcrReader()
         self._layer_gap_mm = param('layer_gap_mm').value
         self._pose_timeout = param('robot_pose_timeout_sec').value
@@ -436,6 +443,19 @@ class PerceptionNode(Node):
                         (int(round(u + 35 * np.cos(yr))), int(round(v + 35 * np.sin(yr)))),
                         (255, 0, 255), 2,
                     )
+                    feat_est = getattr(self, 'feature_pose', None)
+                    if feat_est is not None and color is not None and not is_back_det:
+                        crop_bgr = color[max(0, y1):min(height, y2), max(0, x1):min(width, x2)]
+                        f_res = feat_est.estimate_from_crop(crop_bgr, yolo_cls)
+                        if f_res.matched:
+                            f_rad = np.deg2rad(f_res.rotation_deg)
+                            fx_tip = int(round(u + 55 * np.sin(f_rad)))
+                            fy_tip = int(round(v - 55 * np.cos(f_rad)))
+                            f_col = (0, 255, 0) if f_res.is_upright else (0, 220, 255)
+                            cv2.arrowedLine(
+                                debug_img, (int(round(u)), int(round(v))),
+                                (fx_tip, fy_tip), f_col, 3, tipLength=0.28,
+                            )
                     label = f'{yolo_cls} yaw={yaw:.1f} rz={base_rz:.1f} xy=({p_base[0]:.0f},{p_base[1]:.0f})'
                     cv2.putText(
                         debug_img, label, (x1, max(20, y1 - 8)),
@@ -595,6 +615,8 @@ class PerceptionNode(Node):
         mode: str | None = None,
         fx: float | None = None,
         debug_canvas: np.ndarray | None = None,
+        out_meta: dict | None = None,
+        rgb_edge_color: np.ndarray | None = None,
     ) -> tuple[float, float, float]:
         """상자 바닥 배경과의 색차(LAB) 또는 기울기 보정 깊이로 상품 외곽 볼록껍질(convexHull)의 중심과 파지 각도를 계산한다.
 
@@ -630,14 +652,25 @@ class PerceptionNode(Node):
             bg_med = np.median(roi_lab[border], axis=0)
             d_ab = np.hypot(roi_lab[:, :, 1] - bg_med[1], roi_lab[:, :, 2] - bg_med[2])
             d_l = np.abs(roi_lab[:, :, 0] - bg_med[0])
-            bg_ab_p95 = float(np.percentile(d_ab[border], 95))
-            bg_l_p95 = float(np.percentile(d_l[border], 95))
-            cand = ((d_ab > max(12.0, bg_ab_p95 + 8.0)) | (d_l > max(35.0, bg_l_p95 + 15.0))).astype(np.uint8) * 255
+            bg_ab_p75 = float(np.percentile(d_ab[border], 75))
+            bg_l_p75 = float(np.percentile(d_l[border], 75))
+            cand = ((d_ab > max(12.0, bg_ab_p75 + 7.0)) | (d_l > max(32.0, bg_l_p75 + 14.0))).astype(np.uint8) * 255
             inner = np.zeros_like(cand)
             inner[iy1:iy2, ix1:ix2] = 255
             cand = cv2.bitwise_and(cand, inner)
             cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((5, 5), dtype=np.uint8))
+            # 나뭇결 노이즈를 뭉갠 뒤, 테이블과 색이 비슷한 테두리 밴드(±12px)에서만 Canny 에지를 보강한다.
+            smooth = cv2.bilateralFilter(roi_bgr, d=7, sigmaColor=35, sigmaSpace=35)
+            gray = cv2.cvtColor(smooth, cv2.COLOR_BGR2GRAY)
+            edges = cv2.Canny(gray, 50, 140)
+            band_outer = cv2.dilate(cand, np.ones((25, 25), dtype=np.uint8), iterations=1)
+            table_like_band = (band_outer > 0) & (cand == 0) & (inner > 0)
+            edge_band = np.where(table_like_band, edges, np.uint8(0))
+            cand = cv2.bitwise_or(cand, edge_band)
             cand = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, np.ones((15, 15), dtype=np.uint8))
+            c_fill, _ = cv2.findContours(cand, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if c_fill:
+                cv2.drawContours(cand, [max(c_fill, key=cv2.contourArea)], -1, 255, cv2.FILLED)
             fill = float(np.count_nonzero(cand)) / float(max(1, bw * bh))
             if 0.25 <= fill <= 0.96:
                 fg = cand
@@ -647,7 +680,29 @@ class PerceptionNode(Node):
             valid = np.isfinite(roi) & (roi > 0)
             border_valid = valid & border
             if np.count_nonzero(border_valid) >= 20:
-                # 카메라 기울기에 의한 Y축 방향 배경 깊이 구배를 선형 피팅해 제거한다.
+                inner = np.zeros((rh_px, rw_px), dtype=np.uint8)
+                inner[iy1:iy2, ix1:ix2] = 255
+                eff_fx = float(fx or bottle_fx or 615.0)
+                o3d_cand, o3d_elev, o3d_meta = segment_depth_foreground_open3d(
+                    roi, valid, border, inner != 0,
+                    px1, py1, u0 - px1, v0 - py1,
+                    eff_fx, eff_fx, w_img / 2.0, h_img / 2.0,
+                    target_depth_mm=depth_mm,
+                    depth_gate_mm=40.0,
+                )
+                if o3d_elev is not None:
+                    elev_map = o3d_elev
+                if o3d_cand is not None:
+                    o3d_cand = cv2.morphologyEx(o3d_cand, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8))
+                    o3d_cand = cv2.morphologyEx(o3d_cand, cv2.MORPH_CLOSE, np.ones((9, 9), dtype=np.uint8))
+                    fill = float(np.count_nonzero(o3d_cand)) / float(max(1, bw * bh))
+                    if 0.15 <= fill <= 0.94:
+                        fg = o3d_cand
+                        if out_meta is not None and o3d_meta:
+                            out_meta.update(o3d_meta)
+
+            if fg is None and np.count_nonzero(border_valid) >= 20:
+                # Open3D 평면 분할이 충분치 않을 때는 2D 선형 깊이 구배 피팅으로 폴백한다.
                 by_idx, bx_idx = np.nonzero(border_valid)
                 bz_val = roi[border_valid]
                 A = np.column_stack([bx_idx, by_idx, np.ones_like(bx_idx)])
@@ -678,16 +733,61 @@ class PerceptionNode(Node):
         hull = cv2.convexHull(largest)
         rect = cv2.minAreaRect(hull)
         (cx, cy), (rw, rh), angle = rect
+        edge_bgr = rgb_edge_color if rgb_edge_color is not None else color
+        if edge_bgr is not None and edge_bgr.shape[:2] == depth.shape[:2] and bottle_fx is None:
+            box_roi = cv2.boxPoints(((cx, cy), (rw, rh), angle))
+            fg_refined = refine_fg_edges_with_rgb(fg, edge_bgr[py1:py2, px1:px2], border, box_roi)
+            c_ref, _ = cv2.findContours(fg_refined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if c_ref:
+                l_ref = max(c_ref, key=cv2.contourArea)
+                if cv2.contourArea(l_ref) >= 0.20 * max(1, bw * bh):
+                    fg = fg_refined
+                    largest = l_ref
+                    hull = cv2.convexHull(largest)
+                    rect = cv2.minAreaRect(hull)
+                    (cx, cy), (rw, rh), angle = rect
+        snap_cx, snap_cy, snap_rw, snap_rh = snap_rotated_rect_to_bbox(
+            float(px1 + cx), float(py1 + cy), float(rw), float(rh), float(angle), bbox,
+        )
+        if out_meta is not None and snap_rw > 0 and snap_rh > 0:
+            out_meta['snapped_wh_px'] = [round(min(snap_rw, snap_rh), 2), round(max(snap_rw, snap_rh), 2)]
         if debug_canvas is not None:
-            offset_cnt = largest + np.array([[[px1, py1]]], dtype=largest.dtype)
-            cv2.drawContours(debug_canvas, [offset_cnt], -1, (255, 255, 0), 2)
-            box_pts = cv2.boxPoints(((cx + px1, cy + py1), (rw, rh), angle)).astype(np.int32)
+            if mode != 'pepero':
+                offset_cnt = largest + np.array([[[px1, py1]]], dtype=largest.dtype)
+                cv2.drawContours(debug_canvas, [offset_cnt], -1, (255, 255, 0), 2)
+            box_pts = cv2.boxPoints(((snap_cx, snap_cy), (snap_rw, snap_rh), angle)).astype(np.int32)
             cv2.drawContours(debug_canvas, [box_pts], -1, (0, 255, 0), 2)
         major_angle = angle if rw > rh else angle + 90.0
         u_ref = float(px1 + cx)
         v_ref = float(py1 + cy)
         if abs(u_ref - u0) > 0.25 * bw or abs(v_ref - v0) > 0.25 * bh:
             u_ref, v_ref = u0, v0
+        elif elev_map is not None:
+            # 원근 투영 옆면이나 봉지 가장자리 비대칭으로 2D 중심이 d/2에서 쏠리는 현상을
+            # 상위 3D 높이(윗면/능선) 단축 중앙값으로 보정한다.
+            fg_ys, fg_xs = np.nonzero(fg)
+            fg_elev = elev_map[fg_ys, fg_xs]
+            valid_e = np.isfinite(fg_elev)
+            if np.count_nonzero(valid_e) >= 30:
+                e_vals = fg_elev[valid_e]
+                p95 = float(np.percentile(e_vals, 95))
+                p20 = float(np.percentile(e_vals, 20))
+                if p95 - p20 >= 8.0:
+                    top_mask = e_vals >= 0.60 * p95
+                    if np.count_nonzero(top_mask) >= 20:
+                        m_rad = np.deg2rad(major_angle)
+                        mx, my = -np.sin(m_rad), np.cos(m_rad)
+                        top_xs = fg_xs[valid_e][top_mask] + px1 - u_ref
+                        top_ys = fg_ys[valid_e][top_mask] + py1 - v_ref
+                        minor_proj = top_xs * mx + top_ys * my
+                        shift_m = 0.5 * (
+                            float(np.percentile(minor_proj, 95))
+                            + float(np.percentile(minor_proj, 5))
+                        )
+                        max_shift = 0.18 * max(1.0, float(min(rw, rh)))
+                        shift_m = float(np.clip(shift_m, -max_shift, max_shift))
+                        u_ref += shift_m * mx
+                        v_ref += shift_m * my
         if bottle_fx is not None:
             silhouette = np.zeros_like(fg)
             cv2.drawContours(silhouette, [largest], -1, 255, cv2.FILLED)

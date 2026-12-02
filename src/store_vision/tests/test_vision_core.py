@@ -978,3 +978,139 @@ def test_perception_node_multiframe_parallel_contam_priority():
 
     assert products[0].status == 'MarkerContaminated'
     assert products[1].status == 'Normal' and products[1].expiration_raw == '2099.12.31'
+
+
+def test_open3d_segment_tilted_plane_and_obb_meta():
+    from store_vision.core.open3d_grasp import segment_depth_foreground_open3d
+
+    h, w = 160, 200
+    fx = fy = 500.0
+    cx, cy = 100.0, 80.0
+    yy, xx = np.indices((h, w), dtype=np.float64)
+    # 21.2도 기울어진 선반 바닥 평면: Z = 600 + 0.38 * (Y - cy) * Z / fy 근사
+    z_bg = 600.0 + 0.40 * (yy - cy)
+    roi_depth = z_bg.astype(np.float32)
+    # 중앙에 바닥보다 40mm 솟아오른 상자 배치
+    roi_depth[55:105, 65:135] -= 40.0
+
+    valid = np.isfinite(roi_depth) & (roi_depth > 0)
+    inner = np.zeros((h, w), dtype=bool)
+    inner[40:120, 50:150] = True
+    border_bg = ~inner
+
+    fg, elev_map, meta = segment_depth_foreground_open3d(
+        roi_depth, valid, border_bg, inner, 0, 0, 100.0, 80.0, fx, fy, cx, cy,
+    )
+    assert fg is not None
+    assert elev_map is not None
+    assert meta.get('o3d_used') is True
+    assert len(meta.get('o3d_center_mm', [])) == 3
+    assert len(meta.get('o3d_extent_mm', [])) == 3
+    # 상자 영역은 전경으로, 배경 영역은 0으로 분할되어야 한다.
+    assert np.mean(fg[60:100, 70:130] > 0) > 0.95
+    assert np.count_nonzero(fg[10:35, 10:35]) == 0
+
+
+def test_open3d_dbscan_separates_adjacent_clutter_clusters():
+    from store_vision.core.open3d_grasp import segment_depth_foreground_open3d
+
+    h, w = 140, 200
+    roi_depth = np.full((h, w), 600.0, dtype=np.float32)
+    # 타겟 물체 (중심 u0=60, v0=70 근처)
+    roi_depth[45:95, 35:85] = 555.0
+    # 옆에 떨어진 인접 물체 (3D 공간에서 50mm 이상 분리)
+    roi_depth[45:95, 130:175] = 540.0
+
+    valid = np.ones((h, w), dtype=bool)
+    inner = np.zeros((h, w), dtype=bool)
+    inner[30:110, 25:185] = True
+    border_bg = ~inner
+
+    fg, _, meta = segment_depth_foreground_open3d(
+        roi_depth, valid, border_bg, inner, 0, 0, 60.0, 70.0, 500.0, 500.0, 100.0, 70.0,
+    )
+    assert fg is not None
+    assert meta.get('o3d_used') is True
+    assert meta.get('o3d_clutter_count', 0) >= 1
+    assert meta.get('o3d_clearance_mm', 0.0) > 20.0
+    assert meta.get('o3d_grasp_width_mm', 0.0) > 0.0
+    assert 'o3d_flatness_std_deg' in meta
+    assert np.mean(fg[50:90, 40:80] > 0) > 0.95
+    assert np.count_nonzero(fg[50:90, 135:170]) == 0
+
+
+def test_refine_pose_from_depth_silhouette_populates_open3d_meta():
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    depth = np.full((120, 180), 560.0, dtype=np.float32)
+    depth[43:77, 48:132] = 515.0
+    meta: dict = {}
+    u, v, yaw = PerceptionNode._refine_pose_from_depth_silhouette(
+        depth, [45, 40, 135, 80], 515.0, 90.0, 60.0, 0.0, fx=500.0, out_meta=meta,
+    )
+    assert meta.get('o3d_used') is True
+    assert len(meta.get('o3d_extent_mm', [])) == 3
+    assert u == pytest.approx(90.0, abs=2.0)
+    assert v == pytest.approx(60.0, abs=2.0)
+    assert abs(yaw) <= 90.0
+
+
+def test_open3d_depth_gate_separates_overlapping_stacked_objects():
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    # 배경 600mm, 하층 상품 565mm, 하층 위에 겹친 상층 상품 520mm (같은 BBox 내 겹침)
+    depth = np.full((140, 200), 600.0, dtype=np.float32)
+    depth[35:105, 40:160] = 565.0
+    depth[45:95, 70:130] = 520.0
+
+    meta_top: dict = {}
+    u_top, v_top, _ = PerceptionNode._refine_pose_from_depth_silhouette(
+        depth, [40, 35, 160, 105], 520.0, 100.0, 70.0, 0.0, fx=500.0, out_meta=meta_top,
+    )
+    assert meta_top.get('o3d_used') is True
+    # 깊이 게이팅(510 ± 25mm)으로 상층 상품(60x50px ≈ 61x51mm)만 분리되어야 한다.
+    assert meta_top['o3d_extent_mm'][-1] < 80.0
+    assert u_top == pytest.approx(100.0, abs=3.0)
+    assert v_top == pytest.approx(70.0, abs=3.0)
+
+
+def test_snap_rotated_rect_to_bbox_recovers_shrunken_corners():
+    from store_vision.core.open3d_grasp import snap_rotated_rect_to_bbox
+
+    # 실제 120x60 크기가 25도 회전했을 때의 외접 AABB 계산
+    ang = 25.0
+    rad = np.deg2rad(ang)
+    c, s = abs(np.cos(rad)), abs(np.sin(rad))
+    bw = 120.0 * c + 60.0 * s
+    bh = 120.0 * s + 60.0 * c
+    bbox = [100, 100, int(round(100 + bw)), int(round(100 + bh))]
+
+    # Open3D가 모서리 10% 정도 작게 잡은 경우(106x53) -> YOLO 4변 스냅으로 복원되어야 한다.
+    cx_s, cy_s, w_s, h_s = snap_rotated_rect_to_bbox(
+        100 + bw / 2.0, 100 + bh / 2.0, 106.0, 53.0, ang, bbox,
+    )
+    assert w_s == pytest.approx(120.0, abs=1.5)
+    assert h_s == pytest.approx(60.0, abs=1.5)
+    assert cx_s == pytest.approx(100 + bw / 2.0, abs=1.0)
+    assert cy_s == pytest.approx(100 + bh / 2.0, abs=1.0)
+
+
+def test_refine_fg_edges_with_rgb_recovers_flat_vinyl_flaps():
+    from store_vision.core.open3d_grasp import refine_fg_edges_with_rgb
+
+    h, w = 100, 140
+    # 배경 나무색 BGR, 중앙 상품은 파란색(끝단 6px 날개는 깊이 0mm지만 RGB는 파란색)
+    bgr = np.full((h, w, 3), [140, 170, 195], dtype=np.uint8)
+    bgr[25:75, 25:115] = [180, 70, 20]
+
+    fg = np.zeros((h, w), dtype=np.uint8)
+    fg[31:69, 31:109] = 255  # Depth가 6px 안쪽만 잡힌 상태
+    border = np.ones((h, w), dtype=bool)
+    border[20:80, 20:120] = False
+    box_roi = np.array([[31, 31], [109, 31], [109, 69], [31, 69]], dtype=np.float32)
+
+    refined = refine_fg_edges_with_rgb(fg, bgr, border, box_roi, band_px=12)
+    # 얇은 끝단(27:30, 35:105)이 RGB 경계로 복원되어야 한다.
+    assert np.mean(refined[27:30, 35:105] > 0) > 0.90
+    # 배경 영역은 여전히 0이어야 한다.
+    assert np.count_nonzero(refined[5:18, 5:18]) == 0
