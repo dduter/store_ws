@@ -250,16 +250,22 @@ function renderCustomerInventory(inventory) {
 }
 
 function render(state) {
-  if (requestedView !== "kiosk" && previousMode !== undefined && previousMode !== state.mode && byId("auto-follow").checked) {
-    if (state.mode === "CUSTOMER" && !adminUnlocked) {
-      if (suppressCustomerAutoFollow) {
-        suppressCustomerAutoFollow = false;
-        selectView("admin");
-      } else {
-        selectView("customer");
+  if (requestedView !== "kiosk" && previousMode !== undefined && previousMode !== state.mode) {
+    if (state.mode === "CUSTOMER") {
+      if (adminUnlocked && adminSubMode === "store" && previousMode === "EMPLOYEE") {
+        // 직원 모드 만료(EMPLOYEE -> CUSTOMER) 시 고객 화면이 아닌 조끼 인증 대기 화면으로 복귀한다.
+        lockAdminGate(true);
+        toast("직원 인증 시간이 만료되어 조끼 인증 화면으로 돌아갑니다.", true);
+      } else if (!adminUnlocked && byId("auto-follow").checked) {
+        if (suppressCustomerAutoFollow) {
+          suppressCustomerAutoFollow = false;
+          selectView("admin");
+        } else {
+          selectView("customer");
+        }
       }
     }
-    if (state.mode === "EMPLOYEE" || state.mode === "REMOTE") {
+    if ((state.mode === "EMPLOYEE" || state.mode === "REMOTE") && byId("auto-follow").checked) {
       suppressCustomerAutoFollow = false;
       selectView("admin");
     }
