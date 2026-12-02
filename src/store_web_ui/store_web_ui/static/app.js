@@ -251,7 +251,7 @@ function renderCustomerInventory(inventory) {
 
 function render(state) {
   if (requestedView !== "kiosk" && previousMode !== undefined && previousMode !== state.mode && byId("auto-follow").checked) {
-    if (state.mode === "CUSTOMER") {
+    if (state.mode === "CUSTOMER" && !adminUnlocked) {
       if (suppressCustomerAutoFollow) {
         suppressCustomerAutoFollow = false;
         selectView("admin");
