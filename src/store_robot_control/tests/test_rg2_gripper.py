@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from store_robot_control.hardware.rg2_gripper import RG2Gripper
+from store_robot_control.hardware.rg2_gripper import GripperSafetyLatchError, RG2Gripper
 
 
 def test_dry_run_open_grasp_and_grip_failure():
@@ -58,3 +58,30 @@ def test_modbus_register_conversion(unit_key):
     unit = (65, None) if unit_key == "slave" else (None, 65)
     assert writes == [(0, [173, 426, 16], *unit)]
     assert reads == [(268, 1, *unit), (267, 1, *unit), (268, 1, *unit)]
+
+
+def test_safety_latch_detected_and_redundant_open_skipped():
+    writes, status_val = [], [0]
+
+    def write_registers(address, values, *, slave=None, device_id=None):
+        writes.append((address, values))
+        return SimpleNamespace(isError=lambda: False)
+
+    def read_holding_registers(address, count, *, slave=None, device_id=None):
+        return SimpleNamespace(isError=lambda: False, registers=[800 if address == 267 else status_val[0]])
+
+    gripper = RG2Gripper("unused", 502, wait_after_move_sec=0)
+    gripper._client = SimpleNamespace(
+        write_registers=write_registers, read_holding_registers=read_holding_registers,
+    )
+    gripper.verify_ready()
+    gripper.open_mm(80.0, 30.0)
+    assert len(writes) == 1
+    # 이미 80mm(±2mm)로 열린 상태면 중복 Modbus 쓰기를 생략하고 상태만 확인한다.
+    gripper.open_mm(80.5, 30.0)
+    assert len(writes) == 1
+
+    # 안전 스위치(safety_error=64)가 래치되면 동작 전 즉시 차단한다.
+    status_val[0] = 64
+    with pytest.raises(GripperSafetyLatchError):
+        gripper.verify_ready()

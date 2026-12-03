@@ -1472,6 +1472,9 @@ def test_pick_place_after_scan_inbound_pose_unwinds_j6(node, target_rz, monkeypa
     from store_robot_control.nodes.mock_robot import find_config_dir
 
     node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    # 향후 teach_zones 9번으로 수직 스캔 자세가 저장되더라도 경사 스캔 J6 복원 회귀 검증이 유지되도록 고정
+    node._guard.poses["scan_inbound_pose_joint_deg"] = [-36.98, -7.47, 103.94, -19.49, 74.16, 145.73]
+    node._guard.poses["scan_inbound_pose_cartesian"] = [229.17, -313.59, 162.24, 80.48, -158.80, -100.26]
     poses, grips = [], []
     orig_move = node._robot.move_linear_4d
     orig_grip = node._gripper.move_mm
@@ -1500,6 +1503,8 @@ def test_postick_inbound_selects_inner_corner_and_equivalent_dest_rz(node, monke
     from store_robot_control.nodes.mock_robot import find_config_dir
 
     node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    node._guard.poses["scan_inbound_pose_joint_deg"] = [-36.98, -7.47, 103.94, -19.49, 74.16, 145.73]
+    node._guard.poses["scan_inbound_pose_cartesian"] = [229.17, -313.59, 162.24, 80.48, -158.80, -100.26]
     poses = []
     orig_move = node._robot.move_linear_4d
     monkeypatch.setattr(
@@ -1947,6 +1952,8 @@ def test_transfer_precheck_uses_unwound_approach_joints(node, monkeypatch):
     from store_robot_control.nodes.mock_robot import find_config_dir
 
     node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    node._guard.poses["scan_inbound_pose_joint_deg"] = [-36.98, -7.47, 103.94, -19.49, 74.16, 145.73]
+    node._guard.poses["scan_inbound_pose_cartesian"] = [229.17, -313.59, 162.24, 80.48, -158.80, -100.26]
     assert run_goal(node, GoalHandle("scan_inbound_pose")).success
     assert node._robot.get_current_joints()[5] == pytest.approx(145.73, abs=0.01)
 

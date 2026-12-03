@@ -20,6 +20,10 @@ let handCamStarting = false;
 let adminSubMode = "store";
 let vestHoldUntil = 0;
 let vestHoldTimer;
+let lastNodeHealth = {};
+let lastVoiceStateKey = "";
+let voiceBarTimer = null;
+const pttDefaultLabels = {};
 const requestedView = new URLSearchParams(location.search).get("view");
 const viewNames = ["customer", "admin"];
 
@@ -307,7 +311,9 @@ function render(state) {
       if (byId("store-realsense")) setBadge("store-realsense", label, tone);
     }
   }
+  lastNodeHealth = state.node_health || {};
   renderHealth(state.node_health);
+  renderVoiceHud(state.voice_state);
   const nextLog = JSON.stringify([state.agent_log, state.ui_events]);
   if (nextLog !== logKey) {
     logKey = nextLog;
@@ -396,8 +402,129 @@ function bindAction(id, path, body, success) {
   });
 }
 
+function renderVoiceHud(voice) {
+  const hud = byId("voice-hud");
+  if (!hud) return;
+  const st = (voice && voice.state) ? String(voice.state) : "idle";
+  const text = (voice && voice.text) ? String(voice.text) : "";
+  const source = (voice && voice.source) ? String(voice.source) : "";
+  const duration = Number(voice && voice.duration_sec) || 5.0;
+  const msg = (voice && voice.message) ? String(voice.message) : "";
+  const key = `${st}|${source}|${text}|${msg}`;
+
+  for (const id of ["customer-ptt", "admin-ptt"]) {
+    const btn = byId(id);
+    if (!btn) continue;
+    if (!(id in pttDefaultLabels)) pttDefaultLabels[id] = btn.textContent;
+    btn.classList.toggle("voice-btn-listening", st === "listening");
+    btn.classList.toggle("voice-btn-transcribing", st === "transcribing");
+    btn.classList.toggle("voice-btn-processing", st === "processing");
+    if (st === "listening") {
+      btn.textContent = "🎙️ 듣는 중...";
+    } else if (st === "transcribing") {
+      btn.textContent = "⏳ 인식 중...";
+    } else if (st === "processing") {
+      btn.textContent = "⚙️ 처리 중...";
+    } else {
+      btn.textContent = pttDefaultLabels[id];
+    }
+  }
+
+  // 음성(PTT·호출어)으로 인식된 텍스트를 고객·직원 명령 입력창에 즉시 표시한다.
+  if (text && (st === "processing" || st === "done") && (source === "ptt" || source === "wakeword" || source === "voice")) {
+    for (const inputId of ["customer-command", "command"]) {
+      const inp = byId(inputId);
+      if (inp && document.activeElement !== inp && key !== lastVoiceStateKey) {
+        inp.value = text;
+      }
+    }
+  }
+
+  if (st === "idle") {
+    clearInterval(voiceBarTimer);
+    voiceBarTimer = null;
+    hud.hidden = true;
+    hud.dataset.state = "idle";
+    lastVoiceStateKey = key;
+    return;
+  }
+
+  hud.hidden = false;
+  hud.dataset.state = st;
+  const titleEl = byId("voice-hud-title");
+  const subEl = byId("voice-hud-sub");
+  const barEl = byId("voice-hud-bar");
+
+  if (st === "listening") {
+    titleEl.textContent = "듣고 있어요... 말씀해 주세요";
+    subEl.textContent = source === "wakeword"
+      ? `호출어 감지됨 · 약 ${Math.round(duration)}초간 음성을 듣고 있습니다`
+      : `음성 입력 대기 중 · 약 ${Math.round(duration)}초간 말씀해 주세요`;
+    if (key !== lastVoiceStateKey && barEl) {
+      clearInterval(voiceBarTimer);
+      const started = Date.now();
+      const totalMs = Math.max(1500, duration * 1000);
+      barEl.style.width = "4%";
+      voiceBarTimer = setInterval(() => {
+        const pct = Math.min(100, ((Date.now() - started) / totalMs) * 100);
+        barEl.style.width = `${pct.toFixed(1)}%`;
+        if (pct >= 100) {
+          clearInterval(voiceBarTimer);
+          voiceBarTimer = null;
+        }
+      }, 60);
+    }
+  } else if (st === "transcribing") {
+    clearInterval(voiceBarTimer);
+    voiceBarTimer = null;
+    titleEl.textContent = "음성을 인식하고 있어요...";
+    subEl.textContent = "말씀하신 내용을 텍스트로 변환 중입니다";
+  } else if (st === "processing") {
+    clearInterval(voiceBarTimer);
+    voiceBarTimer = null;
+    titleEl.textContent = "명령을 처리하고 있어요...";
+    subEl.textContent = text ? `인식된 명령: 「${text}」` : "로봇이 요청을 수행 중입니다";
+  } else if (st === "done") {
+    clearInterval(voiceBarTimer);
+    voiceBarTimer = null;
+    titleEl.textContent = text ? `처리 완료 · 「${text}」` : "명령 처리를 완료했습니다";
+    subEl.textContent = msg || "요청하신 작업이 완료되었습니다";
+  } else if (st === "empty") {
+    clearInterval(voiceBarTimer);
+    voiceBarTimer = null;
+    titleEl.textContent = "음성이 들리지 않았어요";
+    subEl.textContent = "마이크 가까이에서 다시 말씀해 주세요";
+  } else if (st === "error") {
+    clearInterval(voiceBarTimer);
+    voiceBarTimer = null;
+    titleEl.textContent = "음성 인식 중 오류가 발생했습니다";
+    subEl.textContent = msg || "마이크 연결 또는 네트워크를 확인해 주세요";
+  }
+  lastVoiceStateKey = key;
+}
+
 for (const id of ["customer-ptt", "admin-ptt"]) {
-  bindAction(id, "/api/voice/ptt", {}, "음성 입력 시작을 요청했습니다.");
+  const target = byId(id);
+  if (!target) continue;
+  target.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    const vn = lastNodeHealth && lastNodeHealth.voice_node;
+    if (!vn || !vn.alive || vn.stale) {
+      toast("음성 인식 노드(voice_node)가 꺼져 있습니다. 런치에 enable_voice:=true를 켜 주세요.", true);
+      return;
+    }
+    button.disabled = true;
+    button.dataset.pending = "true";
+    try {
+      await post("/api/voice/ptt", {});
+      renderVoiceHud({state: "listening", source: "ptt", duration_sec: 5});
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      delete button.dataset.pending;
+      button.disabled = false;
+    }
+  });
 }
 bindAction("cigarette-request", "/api/remote_request", {
   active: true, item: "담배", message: "고객이 담배 구매를 요청했습니다.", send_text_cmd: true,

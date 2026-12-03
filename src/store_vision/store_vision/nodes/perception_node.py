@@ -563,6 +563,15 @@ class PerceptionNode(Node):
             if flip_live_scan and float(p_base[0]) < 145.0:
                 # 로봇 베이스 본체·플랜지(X < 145mm)가 Flip Zone 상품으로 오검출되는 것을 차단한다.
                 continue
+            if inbound_scan and det.get('_fallback_back') and float(p_base[2]) <= -105.0:
+                # 빈 골판지 입고상자 바닥(floor_z=-115mm)이 LAB 보완 실루엣으로 오탐되는 것을 물리 높이로 차단한다.
+                _lg = self.get_logger() if hasattr(self, 'get_logger') else None
+                if _lg is not None and hasattr(_lg, 'info'):
+                    _lg.info(
+                        f'[INBOUND_SKIP_FLOOR] fallback product_back base={[round(x, 1) for x in p_base.tolist()]} '
+                        f'bbox={bbox} (Z<=-105mm 빈 상자 바닥 제외)'
+                    )
+                continue
             base_rz = camera_yaw_to_base_rz(
                 yaw, t_base2gripper, self._t_gripper2camera, directed=(mode is not None),
             )
@@ -838,10 +847,12 @@ class PerceptionNode(Node):
             rx1, ry1 = int(0.32 * w_img), int(0.15 * h_img)
             rx2, ry2 = int(0.78 * w_img), int(0.85 * h_img)
         else:
-            rx1, ry1 = int(0.24 * w_img), int(0.20 * h_img)
-            rx2, ry2 = int(0.78 * w_img), int(0.90 * h_img)
+            # 수직 스캔(ry=180°) 기준 골판지 입고상자 내부만 탐색해 우측 쇼핑백·상단 벽·좌측 폐기통 배경 혼입을 차단한다.
+            rx1, ry1 = int(0.23 * w_img), int(0.16 * h_img)
+            rx2, ry2 = int(0.75 * w_img), int(0.86 * h_img)
         if rx2 - rx1 < 100 or ry2 - ry1 < 100:
             return []
+        max_contour_area = 0.30 * float((rx2 - rx1) * (ry2 - ry1))
         roi = color[ry1:ry2, rx1:rx2]
         lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB).astype(np.float32)
         bg = np.median(lab.reshape(-1, 3), axis=0)
@@ -855,7 +866,7 @@ class PerceptionNode(Node):
         found: list[dict] = []
         for cnt in contours:
             area = float(cv2.contourArea(cnt))
-            if area < 12000.0:
+            if area < 12000.0 or area > max_contour_area:
                 continue
             bx, by, bw, bh = cv2.boundingRect(cnt)
             x1, y1, x2, y2 = rx1 + bx, ry1 + by, rx1 + bx + bw, ry1 + by + bh
@@ -883,6 +894,9 @@ class PerceptionNode(Node):
                 continue
             hull = cv2.convexHull(cnt)
             _, (rw, rh), angle = cv2.minAreaRect(hull)
+            if zone != 'flip_zone' and (max(rw, rh) > 420.0 or min(rw, rh) > 320.0):
+                # 상자 바닥 전체가 단일 컨투어로 잡히는 오탐을 물리 단품 최대 크기 기준으로 차단한다.
+                continue
             major = angle if rw > rh else angle + 90.0
             found.append({
                 'class_name': 'product_back',
@@ -891,6 +905,7 @@ class PerceptionNode(Node):
                 'bbox_px': [x1, y1, x2, y2],
                 'yaw_deg': float(normalize_rz_deg(major + 90.0)),
                 'rotated_wh_px': [float(min(rw, rh)), float(max(rw, rh))],
+                '_fallback_back': True,
             })
         return found
 
@@ -942,6 +957,11 @@ class PerceptionNode(Node):
                 if dist < best_dist:
                     best_dist = dist
                     crop_bbox = [max(0, x1), max(0, y1), min(w_img, x2), min(h_img, y2)]
+
+        if target_cls.lower() in ('drink', 'drink_front', 'drink_lying', 'drink_standing'):
+            # 토마토주스 근접 촬영 시 YOLO 박스가 하단 흰 뚜껑(유통기한 인쇄 부위)을 잘라내 Unreadable이 되는
+            # 문제를 막기 위해 수직 전체 높이(0..h_img)와 좌우 45px 여유를 항상 포함한다.
+            crop_bbox = [max(0, crop_bbox[0] - 45), 0, min(w_img, crop_bbox[2] + 45), h_img]
 
         yolo_cls = target_cls or 'product'
         info = lookup_catalog(self._catalog, yolo_cls)
@@ -1108,11 +1128,11 @@ class PerceptionNode(Node):
             lx_tip, ly_tip = float(lx[br_idx]), float(ly[br_idx])
             is_tier1_postick = float(p_base[0]) >= 350.0 and float(p_base[1]) >= -335.0 and float(p_base[2]) < 100.0
             if is_tier1_postick:
-                ox = max(56.0, min(lx_tip - 24.0, 66.0))
-                oy = min(-102.0, max(ly_tip + 20.0, -116.0))
+                ox = max(54.0, min(lx_tip - 27.0, 63.0))
+                oy = min(-98.0, max(ly_tip + 24.0, -110.0))
             else:
-                ox = max(58.0, min(lx_tip - 15.0, 65.0))
-                oy = min(-92.0, max(ly_tip + 14.0, -104.0))
+                ox = max(59.0, min(lx_tip - 14.0, 66.0))
+                oy = min(-95.0, max(ly_tip + 12.0, -105.0))
             if not (25.0 <= ox <= 95.0 and -128.0 <= oy <= -45.0):
                 return None
             gx = float(p_base[0]) + ox * cos_r + oy * sin_r
@@ -1124,8 +1144,8 @@ class PerceptionNode(Node):
             # 실제 측정된 하단 2개 꼭짓점(ly 최소 2개)의 중점으로 하단 모서리 끝단을 직접 측정한다.
             bottom_idx = np.argsort(ly)[:2]
             ly_edge = float(np.mean(ly[bottom_idx]))
-            # 상자 끝단 접힘부 미끄러짐을 막으면서 지렛대 효율을 유지하도록 실측 끝단 +5.0mm 안쪽(edge≈77.5mm)에 둔다.
-            ly_tcp = ly_edge + 5.0
+            # 중력 힌지 반전 성공률을 극대화하기 위해 실측 하단 모서리 끝선 정위치(edge≈81.5~82mm)를 파지한다.
+            ly_tcp = ly_edge
             if not (-100.0 <= ly_tcp <= -55.0):
                 return None
             gx = float(p_base[0]) + ly_tcp * sin_r
@@ -1371,12 +1391,14 @@ class PerceptionNode(Node):
                 roi_bgr = color[py1:py2, px1:px2]
                 pixels = roi_bgr[ys, xs].astype(np.int16)
                 b, g, r = pixels.T
-                red = (r > g + 35) & (r > b + 35) & (r > 80)
+                # 토마토주스 뚜껑 쪽 360° 암적갈색 반투명 어깨(0.30..0.78)와 끝단 흰 뚜껑(>=0.72)을 인식한다.
+                # (기존 r>80 조건은 그늘진 입고상자의 어두운 어깨를 놓치고 하단 라벨 빨간 글씨에 180° 반전되는 문제가 있었음)
+                red = (r > g + 20) & (r > b + 22) & (r > 38) & (g < 85)
                 white = (pixels.min(axis=1) > 175) & (np.ptp(pixels, axis=1) < 45)
-                pos_score = np.count_nonzero(red & (proj >= 0.30 * half_len))
-                neg_score = np.count_nonzero(red & (proj <= -0.30 * half_len))
-                pos_score += 3 * np.count_nonzero(white & (proj >= 0.60 * half_len))
-                neg_score += 3 * np.count_nonzero(white & (proj <= -0.60 * half_len))
+                pos_score = np.count_nonzero(red & (proj >= 0.30 * half_len) & (proj <= 0.78 * half_len))
+                neg_score = np.count_nonzero(red & (proj <= -0.30 * half_len) & (proj >= -0.78 * half_len))
+                pos_score += 3 * np.count_nonzero(white & (proj >= 0.72 * half_len))
+                neg_score += 3 * np.count_nonzero(white & (proj <= -0.72 * half_len))
                 if abs(pos_score - neg_score) >= 10:
                     balance = neg_score - pos_score
 

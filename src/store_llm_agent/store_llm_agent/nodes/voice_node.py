@@ -32,14 +32,20 @@ class VoiceNode(Node):
         self._stt = WhisperSTT(duration_sec=duration)
         self._detector = WakeWordDetector(model_path=model_path, threshold=threshold)
         self._lock = threading.Lock()
+        self._ptt_event = threading.Event()
+        self._wakeword_active = False
+        self._thread: threading.Thread | None = None
         self._running = True
         self._health_state = "OK"
         self._health_msg = "voice_node ready"
 
         self._pub_transcript = self.create_publisher(String, "/store/voice/transcript", 10)
+        self._pub_state = self.create_publisher(String, "/store/voice/state", 10)
         self._pub_health = self.create_publisher(NodeHealth, "/store/node_health", 10)
+        self._state_seq = 0
         self.create_subscription(Bool, "/store/voice/ptt_trigger", self._on_ptt, 10)
         self.create_timer(2.0, self._publish_health)
+        self._publish_voice_state("idle")
 
         if self._enable_wakeword:
             self._thread = threading.Thread(target=self._wakeword_loop, daemon=True)
@@ -64,8 +70,46 @@ class VoiceNode(Node):
         self._pub_transcript.publish(msg)
         self.get_logger().info(f"음성 발행({source}): {cleaned}")
 
+    def _publish_voice_state(
+        self,
+        state: str,
+        *,
+        source: str = "",
+        text: str = "",
+        duration_sec: float = 0.0,
+        message: str = "",
+    ) -> int:
+        self._state_seq += 1
+        seq = self._state_seq
+        payload = json.dumps(
+            {
+                "state": state,
+                "source": source,
+                "text": text,
+                "duration_sec": float(duration_sec),
+                "message": message,
+            },
+            ensure_ascii=False,
+        )
+        msg = String()
+        msg.data = payload
+        self._pub_state.publish(msg)
+        return seq
+
+    def _schedule_idle(self, seq: int, delay_sec: float) -> None:
+        def _reset() -> None:
+            time.sleep(delay_sec)
+            if self._running and self._state_seq == seq:
+                self._publish_voice_state("idle")
+
+        threading.Thread(target=_reset, daemon=True).start()
+
     def _on_ptt(self, msg: Bool) -> None:
         if not msg.data:
+            return
+        if self._wakeword_active:
+            # PortAudio 스트림은 단일 스레드(_wakeword_loop)에서만 열고 닫아야 SIGSEGV(-11)를 방지할 수 있다.
+            self._ptt_event.set()
             return
         threading.Thread(target=self._capture_and_publish, args=("ptt",), daemon=True).start()
 
@@ -78,10 +122,24 @@ class VoiceNode(Node):
                 self._detector.pause()
                 paused = True
             self.get_logger().info(f"{self._stt.duration_sec:.0f}초 동안 말씀하세요...")
-            text = self._stt.speech2text()
-            self._publish_transcript(text, source=source)
+            self._publish_voice_state(
+                "listening", source=source, duration_sec=float(self._stt.duration_sec),
+            )
+            text = self._stt.speech2text(
+                on_record_done=lambda _sec: self._publish_voice_state("transcribing", source=source)
+            )
+            cleaned = (text or "").strip()
+            if cleaned:
+                # 인식 직후 processing 상태를 먼저 표시해 오케스트레이터 실행 중 UI가 처리중을 유지하게 한다.
+                self._publish_voice_state("processing", source=source, text=cleaned)
+                self._publish_transcript(cleaned, source=source)
+            else:
+                seq = self._publish_voice_state("empty", source=source)
+                self._schedule_idle(seq, 1.8)
         except Exception as exc:
             self.get_logger().error(f"STT 처리 오류: {exc}")
+            seq = self._publish_voice_state("error", source=source, message=str(exc))
+            self._schedule_idle(seq, 2.4)
         finally:
             if paused and self._running and self._enable_wakeword and hasattr(self._detector, "resume"):
                 try:
@@ -93,8 +151,10 @@ class VoiceNode(Node):
     def _wakeword_loop(self) -> None:
         try:
             self._detector.open()
+            self._wakeword_active = True
             self.get_logger().info("호출어 감지기 시작됨 (hello_rokey)")
         except Exception as exc:
+            self._wakeword_active = False
             self._health_state = "WARN"
             self._health_msg = f"WakeWord 비활성(PTT 전용): {exc}"
             self.get_logger().warn(self._health_msg)
@@ -102,6 +162,11 @@ class VoiceNode(Node):
 
         try:
             while self._running and rclpy.ok():
+                if self._ptt_event.is_set():
+                    self._ptt_event.clear()
+                    self.get_logger().info("PTT 버튼 감지 → 음성 녹음 시작")
+                    self._capture_and_publish("ptt")
+                    continue
                 if self._detector.is_wakeup():
                     self.get_logger().info("호출어 감지 → 음성 녹음 시작")
                     self._capture_and_publish("wakeword")
@@ -111,10 +176,13 @@ class VoiceNode(Node):
             self._health_msg = f"WakeWord 루프 중단: {exc}"
             self.get_logger().error(self._health_msg)
         finally:
+            self._wakeword_active = False
             self._detector.close()
 
     def destroy_node(self) -> bool:
         self._running = False
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
         self._detector.close()
         return super().destroy_node()
 

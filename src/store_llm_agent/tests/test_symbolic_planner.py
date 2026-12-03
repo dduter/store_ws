@@ -165,3 +165,42 @@ def test_bfs_uses_fixed_flip_zone_with_zero_rz_when_configured() -> None:
     assert plan.actions[1].target_pose == [340.0, -200.0, 40.0, 0.0]
     assert plan.actions[1].product_category == "pepero_almond"
 
+
+def test_prioritize_inbound_subgoals_picks_upper_unblocked_central_first() -> None:
+    kg = KGManager()
+    kg.load_initial_graph(TTL_PATH, CATALOG_PATH)
+    kg.sync_from_scan(
+        [
+            {
+                "track_id": "t_bottom_wall", "product_name": "포스틱", "yolo_class": "postick_front",
+                "is_backside": False, "pose_3d_base": [70.0, -485.0, -95.0, 0.0],
+                "depth_layer": 1, "status": "Normal",
+            },
+            {
+                "track_id": "t_top_center", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front",
+                "is_backside": False, "pose_3d_base": [230.0, -485.0, -50.0, 0.0],
+                "depth_layer": 2, "status": "Normal",
+            },
+        ],
+        [{"container_type": "checkout", "valid": True, "drop_pose_base": [-69.8, -477.4, -40.0], "confidence": 0.99}],
+    )
+    tiers = load_display_tiers(ZONES_PATH)
+    domain = ActionDomain(
+        display_tiers=tiers,
+        buffer_slots=load_buffer_slots(ZONES_PATH),
+        zone_bounds=load_zone_bounds(ZONES_PATH),
+        flip_zone=[275.1, 0.1, 15.0, 0.0],
+    )
+    state = domain.build_world_state(kg.get_world_state_snapshot(display_tiers=tiers))
+    spec = TaskSpec(
+        intent="inbound",
+        subgoals=[
+            Subgoal(goal_type="on_tier_slot", track_id="t_bottom_wall", target="tier_1_0", reason="1단 배치"),
+            Subgoal(goal_type="on_tier_slot", track_id="t_top_center", target="tier_3_0", reason="3단 배치"),
+        ],
+    )
+    plan = SymbolicPlanner().plan(state, spec, domain)
+    assert plan.safety_stop is False
+    assert plan.actions[0].track_id == "t_top_center"
+    assert plan.needs_rescan is True
+

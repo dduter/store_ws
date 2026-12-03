@@ -45,12 +45,13 @@ Symbolic Planner가 실행할 목표 상태(Subgoal) 리스트(TaskSpec)를 정�
   * 수량이 모자라고 매대에 reorient_count < 1인 뒷면 상품이나 depth_layer >= 2 상품이 있으면 '재고 없음/품절'로 단정(unfulfillable_reason 작성)하지 말고 먼저 front_facing(track_id) 또는 unblock_layer(track_id)를 추가해 정체를 확인한다.
   * 뒷면·2층까지 모두 확인한 뒤에도 어떤 상품/대체품도 찾을 수 없으면 subgoals=[]로 두고 unfulfillable_reason에 사유를 적는다.
 - intent in ("inspect", "dispose"):
-  * 불량 상품(status가 Expired/MarkerContaminated/Unreadable/Unjudgeable인 앞면 상품, 또는 is_backside==true 이면서 reorient_count>=1인 뒷면 상품)에 대해서만 in_container(track_id, "disposal")를 생성한다.
+  * 불량 확정 상품(status가 Expired 또는 MarkerContaminated인 앞면 상품, 또는 is_backside==true 이면서 reorient_count>=1인 뒷면 상품)에 대해서만 in_container(track_id, "disposal")를 생성한다.
+  * [오폐기 절대 금지] status == "Unreadable" 또는 "Unjudgeable" 상품은 불량 여부가 확정되지 않은 미확인 상품이므로 절대 disposal로 보내지 마라! (판매는 보류하되 진열대에 유지)
   * 단, 사용자의 원문 명령(order_conditions.raw_text)이 특정 불량 유형이나 특정 상품만 지정한 경우 반드시 해당 조건만 선별해 폐기한다:
     - "유통기한 지난/만료된 상품만" 지정 시: status == "Expired" 인 상품만 disposal 생성 (MarkerContaminated는 폐기하지 않고 유지).
     - "오염된/마커/얼룩 상품만" 지정 시: status == "MarkerContaminated" 인 상품만 disposal 생성 (Expired는 폐기하지 않고 유지).
     - 특정 상품명(예: "빼빼로만", "포스틱만")까지 함께 지정한 경우 해당 상품만 폐기한다.
-    - 유형 제한 없이 "진열대 검수", "전체 검수", "불량품 폐기" 등을 요청한 경우에만 모든 불량 상품(Expired/MarkerContaminated/Unreadable/Unjudgeable)을 폐기한다.
+    - 유형 제한 없이 "진열대 검수", "전체 검수", "불량품 폐기" 등을 요청한 경우에만 모든 불량 확정 상품(Expired/MarkerContaminated)을 폐기한다.
   * is_backside==true 이고 reorient_count < 1인 뒷면 상품은 front_facing(track_id)로 뒤쪽에 배치한다.
   * buffer_stack에 상품이 있고 그 상품이 Normal 앞면으로 확인되었다면 폐기하지 말고 buffer_empty만 추가해 원래 자리로 복원한다.
 - intent == "inbound":
@@ -157,6 +158,17 @@ def sanitize_task_spec(
             if sg.target not in ("checkout", "disposal"):
                 warnings.append(f"유효하지 않은 컨테이너 '{sg.target}' 서브골 제거")
                 continue
+            if sg.target == "disposal":
+                prod_disp = world_state.get_product(sg.track_id)
+                if (
+                    prod_disp is not None
+                    and not prod_disp.is_backside
+                    and prod_disp.status in ("Unreadable", "Unjudgeable", "Normal")
+                ):
+                    warnings.append(
+                        f"판독 불가/정상 상품 '{sg.track_id}'(status={prod_disp.status}) 오폐기 방지 — disposal 서브골 제거"
+                    )
+                    continue
             sanitized_subgoals.append(sg)
             continue
 
@@ -195,6 +207,16 @@ def sanitize_task_spec(
             continue
 
         if sg.goal_type in ("front_facing", "unblock_layer"):
+            prod_sg = world_state.get_product(sg.track_id)
+            if (
+                spec.intent == "inbound"
+                and prod_sg is not None
+                and prod_sg.location == "inbound_box"
+                and valid_tier_slots
+                and len(used_tier_slots) >= len(valid_tier_slots)
+            ):
+                warnings.append(f"진열대 전 슬롯 만석으로 잔여 입고 상품 '{sg.track_id}' 보류")
+                continue
             sanitized_subgoals.append(
                 Subgoal(goal_type=sg.goal_type, track_id=sg.track_id, target=None, reason=sg.reason)
             )

@@ -293,6 +293,7 @@ class KGManager:
         self._display_tiers: dict[str, list[list[float]]] = {}
         self._buffer_slots: list[list[float]] = []
         self._zone_bounds: dict[str, dict[str, list[float]]] = {}
+        self._flip_zone: list[float] | None = None
         self.last_reasoning_ms: float = 0.0
 
     def _clone_graph(self, src: Graph) -> Graph:
@@ -459,6 +460,9 @@ class KGManager:
                 raw_buf = zones.get("buffer_slots") or []
                 if isinstance(raw_buf, list) and buffer_slots is None:
                     buffer_slots = [[float(v) for v in p] for p in raw_buf]
+                raw_fz = zones.get("flip_zone")
+                if isinstance(raw_fz, list) and len(raw_fz) >= 3:
+                    self._flip_zone = [float(v) for v in raw_fz[:4]]
                 if zone_bounds is None:
                     zone_bounds = {}
                     for zn in ("display_area", "inbound_box"):
@@ -1010,6 +1014,15 @@ class KGManager:
             return None, "unknown"
         x, y, z = float(pose_mm[0]), float(pose_mm[1]), float(pose_mm[2])
 
+        if self._flip_zone is not None:
+            dx_fz = x - self._flip_zone[0]
+            dy_fz = y - self._flip_zone[1]
+            if (
+                math.hypot(dx_fz, dy_fz) <= 95.0
+                or (-130.0 <= dx_fz <= 135.0 and -100.0 <= dy_fz <= 260.0 and z < 130.0)
+            ):
+                return None, "flip_zone"
+
         for idx, b_pose in enumerate(self._buffer_slots):
             if math.hypot(x - b_pose[0], y - b_pose[1]) <= 55.0:
                 return STORE[f"slot_buffer_{idx}"], f"buffer_{idx}"
@@ -1030,10 +1043,12 @@ class KGManager:
         return None, "unknown"
 
     def _classify_observed_zone(self, pose_mm: list[float]) -> str:
-        """부분관측 병합용 구역 분류('inbound_box' | 'display_area' | 'buffer' | 'unknown')."""
+        """부분관측 병합용 구역 분류('inbound_box' | 'flip_zone' | 'display_area' | 'buffer' | 'unknown')."""
         _, anchor = self._infer_spatial_anchor(pose_mm)
         if anchor == "inbound_box":
             return "inbound_box"
+        if anchor == "flip_zone":
+            return "flip_zone"
         if anchor == "display_area" or anchor.startswith("tier_"):
             return "display_area"
         if anchor.startswith("buffer_"):
@@ -1099,16 +1114,85 @@ class KGManager:
         dest_id: str,
         dest_pose: list[float] | tuple[float, ...] | None = None,
     ) -> None:
-        """부분관측 중 로봇 이동이 완료된 상품의 메모리 위치/제거 상태를 즉시 동기화한다."""
+        """부분관측 중 로봇 이동이 완료된 상품의 메모리 위치/제거 상태 및 RDF 그래프를 즉시 동기화한다."""
         if not track_id or track_id not in self._observed_memory:
             return
         if dest_id in ("checkout", "disposal"):
             self._observed_memory.pop(track_id, None)
+            self._posture_by_track.pop(track_id, None)
+            self._rebuild_graph_from_memory()
             return
         if dest_pose is not None and len(dest_pose) >= 3:
             pose4 = [float(dest_pose[0]), float(dest_pose[1]), float(dest_pose[2]), float(dest_pose[3]) if len(dest_pose) >= 4 else 0.0]
-            self._observed_memory[track_id]["pose_3d_base"] = pose4
-            self._observed_memory[track_id]["depth_layer"] = 1
+            rec = self._observed_memory[track_id]
+            rec["pose_3d_base"] = pose4
+            rec["depth_layer"] = 1
+            if dest_id.startswith("tier_"):
+                rec["is_backside"] = False
+                rec["robot_placed_slot"] = dest_id
+                if rec.get("status") == "NeedsReorientation":
+                    rec["status"] = "Normal"
+                # 다음 부분 스캔(inbound / flip_zone)이 'det_0' 같은 임시 ID를 재사용해도
+                # 이미 진열대에 안착시킨 상품 메모리가 덮어쓰이지 않도록 슬롯 전용 키로 고정한다.
+                if track_id.startswith(("det_", "inbound_", "flip_")):
+                    new_key = f"placed_{dest_id}"
+                    rec["track_id"] = new_key
+                    self._observed_memory.pop(track_id, None)
+                    self._observed_memory[new_key] = rec
+                    if track_id in self._posture_by_track:
+                        self._posture_by_track[new_key] = self._posture_by_track.pop(track_id)
+                    if track_id in self._last_known_product_by_track:
+                        self._last_known_product_by_track[new_key] = self._last_known_product_by_track.pop(track_id)
+            elif dest_id == "flip_zone" and track_id.startswith(("det_", "inbound_")):
+                new_key = "staged_flip_item"
+                rec["track_id"] = new_key
+                self._observed_memory.pop(track_id, None)
+                self._observed_memory[new_key] = rec
+                if track_id in self._posture_by_track:
+                    self._posture_by_track[new_key] = self._posture_by_track.pop(track_id)
+                if track_id in self._last_known_product_by_track:
+                    self._last_known_product_by_track[new_key] = self._last_known_product_by_track.pop(track_id)
+            self._rebuild_graph_from_memory()
+
+    def rollback_placed_slot(self, slot_id: str) -> bool:
+        """진열 직후 확인 스캔에서 상품이 실제 안착되지 않은 것으로 판명된 슬롯 점유/재고를 롤백한다."""
+        if not slot_id:
+            return False
+        placed_key = f"placed_{slot_id}"
+        removed = False
+        for key in list(self._observed_memory.keys()):
+            rec = self._observed_memory.get(key) or {}
+            if key == placed_key or rec.get("robot_placed_slot") == slot_id:
+                self._observed_memory.pop(key, None)
+                self._posture_by_track.pop(key, None)
+                removed = True
+        if removed:
+            self._rebuild_graph_from_memory()
+        return removed
+
+    def get_inventory_snapshot(self) -> list[dict[str, Any]]:
+        """현재 메모리(`_observed_memory`)에 남아 있는 실제 재고 목록을 정식 상품명으로 반환한다."""
+        items: list[dict[str, Any]] = []
+        for track_id, rec in self._observed_memory.items():
+            yolo_class = str(rec.get("yolo_class", ""))
+            product_name = str(rec.get("product_name", ""))
+            cat_uri = (
+                self._catalog_by_yolo.get(yolo_class.lower())
+                or self._catalog_by_name.get(product_name.lower())
+            )
+            if cat_uri is not None:
+                cat_name = self.graph_catalog_name(cat_uri)
+                if cat_name and (not product_name or product_name.strip().lower() in POSTURE_ROBOT_KEYS):
+                    product_name = cat_name
+            pose_raw = list(rec.get("pose_3d_base") or [])
+            items.append({
+                "track_id": str(track_id),
+                "name": product_name,
+                "status": str(rec.get("status", "")),
+                "depth_layer": int(rec.get("depth_layer", 1)),
+                "location": self._classify_observed_zone(pose_raw),
+            })
+        return items
 
     def sync_from_scan(
         self,
@@ -1124,9 +1208,12 @@ class KGManager:
         """
         zone_key = (observed_zone or "all").strip().lower()
         is_enrichment = zone_key in ("shelf_front", "front")
+        is_align_check = zone_key == "display"
         if zone_key in ("inbound", "inbound_box"):
             scope_zones = {"inbound_box"}
-        elif zone_key in ("inspect", "display_area", "shelf_front", "front"):
+        elif zone_key == "flip_zone":
+            scope_zones = {"flip_zone"}
+        elif zone_key in ("inspect", "display", "display_area", "shelf_front", "front"):
             scope_zones = {"display_area"}
         else:
             scope_zones = set()
@@ -1155,25 +1242,38 @@ class KGManager:
             depth_layer = int(_get_field(prod, "depth_layer", 1))
             is_backside = bool(_get_field(prod, "is_backside", False)) or (yolo_class.lower() == "product_back")
 
+            store_key = track_id
+            inherited_placed_slot = ""
             if not is_full:
                 matched_key = self._find_matching_memory_key(
                     track_id, pose_raw, candidate_keys, allow_front_offset=is_enrichment
                 )
+                if (
+                    matched_key != track_id
+                    and track_id in self._observed_memory
+                    and self._classify_observed_zone(self._observed_memory[track_id].get("pose_3d_base") or []) not in scope_zones
+                ):
+                    # 시야 밖 다른 구역(예: 진열대)에 동일 track_id가 존재하면 덮어쓰지 않도록 구역 접두어를 붙인다.
+                    store_key = f"{zone_key}_{track_id}"
                 if matched_key is not None:
                     prev_rec = self._observed_memory.get(matched_key, {})
-                    if matched_key != track_id:
-                        # 스캔 간 ID가 바뀌었으면 기존 이력/자세 캐시를 새 track_id로 인계
-                        if matched_key in self._last_known_product_by_track and track_id not in self._last_known_product_by_track:
-                            self._last_known_product_by_track[track_id] = self._last_known_product_by_track[matched_key]
-                        if matched_key in self._posture_by_track and track_id not in self._posture_by_track:
-                            self._posture_by_track[track_id] = self._posture_by_track[matched_key]
+                    inherited_placed_slot = str(prev_rec.get("robot_placed_slot", "") or "")
+                    if inherited_placed_slot and is_align_check:
+                        # 입고 중 빠른 정렬 스캔(zone='display')에서는 슬롯 고정 키('placed_tier_*')가 다시 'det_*'로 되돌아가지 않게 유지
+                        store_key = f"placed_{inherited_placed_slot}"
+                    if matched_key != store_key:
+                        # 스캔 간 ID가 바뀌었으면 기존 이력/자세 캐시를 새 store_key로 인계
+                        if matched_key in self._last_known_product_by_track and store_key not in self._last_known_product_by_track:
+                            self._last_known_product_by_track[store_key] = self._last_known_product_by_track[matched_key]
+                        if matched_key in self._posture_by_track and store_key not in self._posture_by_track:
+                            self._posture_by_track[store_key] = self._posture_by_track[matched_key]
                         self._observed_memory.pop(matched_key, None)
                     candidate_keys.discard(matched_key)
                     if is_enrichment and (not product_name or product_name.lower() == BACKSIDE_FALLBACK_KEY):
                         prev_name = str(prev_rec.get("product_name", ""))
                         if prev_name and prev_name.lower() != BACKSIDE_FALLBACK_KEY:
                             self._last_known_product_by_track.setdefault(
-                                track_id, (str(prev_rec.get("yolo_class", "")), prev_name)
+                                store_key, (str(prev_rec.get("yolo_class", "")), prev_name)
                             )
                     # 정면 스캔은 앞면 표면 좌표를 주므로, 파지·슬롯 매칭용 기존 상단 좌표가 있으면 보존
                     if is_enrichment and len(prev_rec.get("pose_3d_base") or []) >= 3:
@@ -1181,8 +1281,8 @@ class KGManager:
                     if is_enrichment and len(prev_rec.get("grasp_point_base") or []) >= 4:
                         grasp_point_raw = list(prev_rec["grasp_point_base"])
 
-            self._observed_memory[track_id] = {
-                "track_id": track_id,
+            rec_entry: dict[str, Any] = {
+                "track_id": store_key,
                 "product_name": product_name,
                 "yolo_class": yolo_class,
                 "pose_3d_base": pose_raw,
@@ -1196,12 +1296,18 @@ class KGManager:
                 "grasp_width_mm": float(_get_field(prod, "grasp_width_mm", 0.0)),
                 "front_inspected": is_enrichment,
             }
-            matched_or_added_keys.add(track_id)
+            if inherited_placed_slot:
+                rec_entry["robot_placed_slot"] = inherited_placed_slot
+            self._observed_memory[store_key] = rec_entry
+            matched_or_added_keys.add(store_key)
 
         if not is_full and not is_enrichment and scope_zones:
             # 이번 관측 구역에 속했는데 스캔에서 사라진 항목만 제거하고, 시야 밖 구역은 유지
             for key in list(self._observed_memory.keys()):
                 if key in matched_or_added_keys:
+                    continue
+                if is_align_check and self._observed_memory[key].get("robot_placed_slot"):
+                    # 입고 중 빠른 정렬 확인 스캔(zone='display')에서 일시 미검출로 기배치 슬롯이 지워지지 않도록 보존
                     continue
                 rec_zone = self._classify_observed_zone(self._observed_memory[key].get("pose_3d_base") or [])
                 if rec_zone in scope_zones:
@@ -1209,6 +1315,10 @@ class KGManager:
                     self._posture_by_track.pop(key, None)
                     self._last_known_product_by_track.pop(key, None)
 
+        self._rebuild_graph_from_memory()
+
+    def _rebuild_graph_from_memory(self) -> None:
+        """현재 `_observed_memory` 및 `_observed_containers`로 RDF 그래프와 OWL 2 RL 추론을 재구성한다."""
         g = self._clone_graph(self._static_asserted)
         layer1_items: list[tuple[URIRef, list[float]]] = []
         layer2_items: list[tuple[URIRef, list[float]]] = []
@@ -1536,6 +1646,9 @@ class KGManager:
             nx_graph.add_node(sid, kind="catalog", label=label)
 
         for subj in self.graph.subjects(RDF.type, STORE.ProductInstance):
+            # OWL 2 RL에서 hasPose3D 도메인 추론으로 ShelfSlot/BufferSlot이 ProductInstance로 파생된 경우 제외
+            if (subj, STORE.hasTrackId, None) not in self.graph:
+                continue
             sid = _short(subj)
             name = str(self.graph.value(subj, STORE.hasName) or sid)
             status = str(self.graph.value(subj, STORE.hasStatus) or "")

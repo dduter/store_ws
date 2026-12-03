@@ -4,6 +4,7 @@ from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -45,15 +46,22 @@ def generate_launch_description():
             IfCondition(LaunchConfiguration("enable_vision")),
         ),
         DeclareLaunchArgument("enable_orchestrator", default_value="true"),
+        DeclareLaunchArgument("enable_tts", default_value="true"),
+        DeclareLaunchArgument("enable_voice", default_value="false"),
         DeclareLaunchArgument("inbound_flip_zone_trial", default_value="false"),
         Node(
             package="store_llm_agent", executable="orchestrator", output="screen",
             parameters=[{
                 "inbound_flip_zone_trial": LaunchConfiguration("inbound_flip_zone_trial"),
+                "enable_tts": ParameterValue(LaunchConfiguration("enable_tts"), value_type=bool),
                 "action_timeout_sec": 180.0,
                 "employee_timeout_sec": 120.0,
             }],
             condition=IfCondition(LaunchConfiguration("enable_orchestrator")),
+        ),
+        Node(
+            package="store_llm_agent", executable="voice_node", output="screen",
+            condition=IfCondition(LaunchConfiguration("enable_voice")),
         ),
         DeclareLaunchArgument("enable_web_ui", default_value="false"),
         DeclareLaunchArgument("web_ui_host", default_value="0.0.0.0"),

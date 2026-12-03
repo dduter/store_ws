@@ -143,7 +143,7 @@ class StorePipelineEngine:
         scan_fn: ScanCallback,
         execute_action_fn: ExecuteCallback,
         display_tiers: dict[str, list[list[float]]] | None = None,
-        max_rescan_loops: int = 16,
+        max_rescan_loops: int = 36,
         scene_explorer: SceneExplorer | None = None,
         enable_front_scan: bool = False,
         enable_closeup_inspect: bool = False,
@@ -373,6 +373,15 @@ class StorePipelineEngine:
                                 continue
                     inbound_products.append(product)
                 products = inbound_products
+        elif zone == "flip_zone" and self.domain.flip_zone_pose is not None:
+            flip_only = []
+            for product in products:
+                pose = _get_field(product, "pose_3d_base", [])
+                if is_valid_pose(pose, min_len=3):
+                    if self.domain.classify_location("", pad_pose4(pose), True) != "flip_zone":
+                        continue
+                flip_only.append(product)
+            products = flip_only
 
         self.kg.sync_from_scan(products, containers, observed_zone=zone)
         self._last_products = list(products)
@@ -504,6 +513,32 @@ class StorePipelineEngine:
                 new_reason = str(_get_field(res, "disposal_reason", "") or "").strip()
                 if not new_status:
                     continue
+                if new_status in ("Unreadable", "Unjudgeable"):
+                    # 1차 근접 스캔에서도 판독 불가이면 음료는 뚜껑 쪽(-X 45mm) 보정, 그 외는 재노출 정밀 2차 재스캔 수행
+                    retry_pose = list(p.pose)
+                    if p.is_drink:
+                        retry_pose[0] = max(360.0, float(retry_pose[0]) - 45.0)
+                    self._log(
+                        trace,
+                        f"[CLOSEUP_RETRY] {p.track_id}({p.name}) 1차 근접 스캔 {new_status} → 2차 정밀 재스캔",
+                    )
+                    retry_step = RobotActionStep(
+                        action_type="closeup_inspect",
+                        track_id=p.track_id,
+                        product_category=p.robot_product_key,
+                        target_pose=retry_pose,
+                        reason=f"{p.name} 유통기한/오염 2차 정밀 근접 재스캔",
+                    )
+                    ok2, _ = self._run_step(trace, retry_step)
+                    if ok2:
+                        scan_ok2, _, closeup_products2, _ = self._scan_fn(scan_zone, True)
+                        if scan_ok2 and closeup_products2:
+                            res2 = closeup_products2[0]
+                            st2 = str(_get_field(res2, "status", "") or "").strip()
+                            if st2 and st2 not in ("Unreadable", "Unjudgeable"):
+                                new_status = st2
+                                new_exp = str(_get_field(res2, "expiration_raw", "") or "").strip()
+                                new_reason = str(_get_field(res2, "disposal_reason", "") or "").strip()
                 closeup_cache[key] = (new_status, new_exp, new_reason)
                 self._log(
                     trace,
@@ -527,14 +562,94 @@ class StorePipelineEngine:
             self.kg.sync_from_scan(self._last_products, self._last_containers, observed_zone=observed_zone)
         return updated
 
+    @staticmethod
+    def _inbound_rg2_margin(
+        px: float,
+        py: float,
+        prz_zyz: float,
+        jaw_half: float,
+        x_lo: float,
+        x_hi: float,
+        y_lo: float,
+        y_hi: float,
+        body_half: float = 25.0,
+    ) -> float:
+        """입고상자 4면(특히 +Y 두산 작업대)과 RG2 외곽 너클/본체 간의 최소 여유 거리(mm)를 계산한다."""
+        rad = radians(prz_zyz)
+        ex = jaw_half * abs(cos(rad)) + body_half * abs(sin(rad))
+        ey = jaw_half * abs(sin(rad)) + body_half * abs(cos(rad))
+        return min(px - ex - x_lo, x_hi - (px + ex), py - ey - y_lo, y_hi - (py + ey))
+
+    @classmethod
+    def _product_inbound_wall_margin(
+        cls,
+        prod: Any,
+        x_lo: float,
+        x_hi: float,
+        y_lo: float,
+        y_hi: float,
+    ) -> float:
+        """입고상자 상품의 실제 파지점(포스틱은 4개 납작 코너 중 최대 여유) 기준 벽/두산 작업대 여유(mm)를 반환한다."""
+        px, py, _, prz = prod.pose
+        brz = 180.0 if abs(abs(prz) - 180.0) < 1e-6 else (-prz)
+        if prod.execution_category == "postick":
+            rad = radians(brz)
+            ox, oy = 66.0, -102.0
+            best_m = -999.0
+            for c_ox, c_oy, c_yaw in ((ox, oy, -45.0), (-ox, -oy, 135.0), (-ox, oy, 45.0), (ox, -oy, -135.0)):
+                cx_p = px + c_ox * cos(rad) + c_oy * sin(rad)
+                cy_p = py - c_ox * sin(rad) + c_oy * cos(rad)
+                crz_p = (brz + c_yaw + 180.0) % 360.0 - 180.0
+                best_m = max(best_m, cls._inbound_rg2_margin(cx_p, cy_p, crz_p, 60.0, x_lo, x_hi, y_lo, y_hi))
+            return best_m
+        if prod.robot_product_key == "pepero_almond" or prod.is_backside:
+            jaw_half = 74.0
+        elif prod.is_drink:
+            jaw_half = 68.0
+        else:
+            jaw_half = 60.0
+        return cls._inbound_rg2_margin(px, py, brz, jaw_half, x_lo, x_hi, y_lo, y_hi)
+
+    def _ordered_tier_slots(self, tier_prefix: str) -> list[str]:
+        """지정 단의 슬롯 목록을 반환한다. 1단(tier_1)은 Flip Zone 작업 공간 확보를 위해 바깥쪽(tier_1_1)부터 우선 배정한다."""
+        slots = [s for s in self.domain.all_tier_slot_ids if s.startswith(f"{tier_prefix}_")]
+        fz = self.domain.flip_zone_pose
+        if tier_prefix == "tier_1" and fz is not None:
+            slots.sort(
+                key=lambda s: -hypot(
+                    self.domain.tier_slot_poses[s][0] - fz[0],
+                    self.domain.tier_slot_poses[s][1] - fz[1],
+                )
+            )
+        return slots
+
+    def _prefer_outer_tier1_slots(self, subgoals: list[Subgoal], world_state: Any) -> list[Subgoal]:
+        """입고 진열 시 Flip Zone(Y≈0) 앞 작업 공간을 끝까지 비워두기 위해 tier_1 슬롯은 바깥쪽(tier_1_1)부터 배정한다."""
+        if self.domain.flip_zone_pose is None or not subgoals:
+            return subgoals
+        free_t1 = [s for s in self._ordered_tier_slots("tier_1") if s not in world_state.occupied_slots]
+        if not free_t1:
+            return subgoals
+        t1_idx = 0
+        updated: list[Subgoal] = []
+        for sg in subgoals:
+            if sg.goal_type == "on_tier_slot" and (sg.target or "").startswith("tier_1_") and t1_idx < len(free_t1):
+                new_slot = free_t1[t1_idx]
+                t1_idx += 1
+                if sg.target != new_slot:
+                    updated.append(sg.model_copy(update={"target": new_slot}))
+                    continue
+            updated.append(sg)
+        return updated
+
     def _prioritize_inbound_subgoals(
         self,
         trace: PipelineTrace,
         subgoals: list[Subgoal],
         world_state: Any,
     ) -> list[Subgoal]:
-        """입고상자에 여러 상품이 섞여 있을 때 2층(적층) → 높은 Z → 핑거·벽·인접 여유 큰 순으로 우선 추출한다."""
-        if len(subgoals) <= 1:
+        """입고상자에 여러 상품이 섞여 있을 때 2층(적층) → 비포스틱 우선(Flip Zone 공간 확보) → 높은 Z → 여유 큰 순으로 추출한다."""
+        if self.domain.flip_zone_pose is None or len(subgoals) <= 1:
             return subgoals
         inbound_prods = [p for p in world_state.products if p.location == "inbound_box" and p.pose_valid]
         if len(inbound_prods) <= 1:
@@ -546,11 +661,11 @@ class StorePipelineEngine:
         x_lo, x_hi = (float(xr[0]), float(xr[1])) if len(xr) >= 2 else (36.1, 425.7)
         y_lo, y_hi = (float(yr[0]), float(yr[1])) if len(yr) >= 2 else (-631.4, -341.3)
 
-        def extraction_score(sg: Subgoal, orig_idx: int) -> tuple[int, int, int, float, int]:
+        def extraction_score(sg: Subgoal, orig_idx: int) -> tuple[int, int, int, int, float, int]:
             prod = world_state.get_product(sg.track_id) if sg.track_id else None
             if prod is None or prod.location != "inbound_box" or not prod.pose_valid:
                 # 이미 flip_zone/buffer에 있는 상품은 입고상자 상품보다 먼저 마무리한다.
-                return (3, 0, 0, 9999.0, -orig_idx)
+                return (3, 1, 0, 0, 9999.0, -orig_idx)
             px, py, pz, prz = prod.pose
             # 1) 인접 상품까지의 최소 XY 거리 (클수록 다른 상품을 덜 건드리고 안전하게 빼낼 수 있음)
             min_neighbor = min(
@@ -561,17 +676,22 @@ class StorePipelineEngine:
                 ),
                 default=300.0,
             )
-            # 2) 그리퍼 양 핑거 열림 축(±55mm) 기준 입고상자 벽면 여유
-            jaw_half = 55.0
-            rad = radians(prz)
-            wx, wy = cos(rad), sin(rad)
-            wall_margin = 999.0
-            for sign in (-1.0, 1.0):
-                fx, fy = px + sign * jaw_half * wx, py + sign * jaw_half * wy
-                wall_margin = min(wall_margin, fx - x_lo, x_hi - fx, fy - y_lo, y_hi - fy)
+            # 2) RG2 외곽 너클/본체(포스틱은 4개 납작 코너 중 최대 여유) 기준 입고상자 벽·두산 작업대 여유
+            wall_margin = self._product_inbound_wall_margin(prod, x_lo, x_hi, y_lo, y_hi)
             clearance = min(min_neighbor, wall_margin + 90.0)
             z_bin = int(round(pz / 15.0))
-            return (int(prod.depth_layer), z_bin, 1 if wall_margin >= 0.0 else 0, round(clearance, 1), -orig_idx)
+            # 같은 층(특히 1층)에서는 부피가 큰 포스틱을 가장 나중에 진열해 Flip Zone 작업 공간을 확보한다.
+            # 단, 2층(depth_layer>=2) 적층 포스틱은 아래 상품을 가리고 있으므로 1층 상품보다 먼저 치운다.
+            is_postick = prod.execution_category == "postick" or self._is_postick(prod.yolo_class, prod.name)
+            non_postick_rank = 0 if (self.domain.flip_zone_pose is not None and is_postick) else 1
+            return (
+                int(prod.depth_layer),
+                non_postick_rank,
+                z_bin,
+                1 if wall_margin >= 5.0 else 0,
+                round(clearance, 1),
+                -orig_idx,
+            )
 
         ranked = sorted(
             enumerate(subgoals),
@@ -620,14 +740,16 @@ class StorePipelineEngine:
             elif product.robot_product_key == "pepero_almond":
                 target_tier = "tier_3"
 
-        candidates = [preferred_slot, *self.domain.all_tier_slot_ids]
+        if target_tier == "tier_1" and self.domain.flip_zone_pose is not None:
+            candidates = [*self._ordered_tier_slots("tier_1"), preferred_slot, *self.domain.all_tier_slot_ids]
+        else:
+            candidates = [preferred_slot, *self.domain.all_tier_slot_ids]
         if target_tier:
-            slot = next(
+            # 품목별 지정 단이 이미 만석이면 다른 단(예: 포스틱을 3단)에 섞어 올리지 않고 None을 반환한다.
+            return next(
                 (s for s in candidates if s and s.startswith(f"{target_tier}_") and s not in world_state.occupied_slots),
                 None,
             )
-            if slot is not None:
-                return slot
         return next((s for s in candidates if s and s not in world_state.occupied_slots), None)
 
     def _maybe_nudge_wall_item(
@@ -646,9 +768,6 @@ class StorePipelineEngine:
         prod = world_state.get_product(sg.track_id)
         if prod is None or prod.location != "inbound_box" or not prod.pose_valid:
             return False
-        if prod.execution_category == "postick":
-            # 질소 봉지(포스틱)는 중앙을 누르는 상면 드래그(nudge_from_wall)를 금지한다.
-            return False
 
         bounds = self.domain.zone_bounds.get("inbound_box", {})
         xr = bounds.get("x_range", [36.1, 425.7])
@@ -659,15 +778,8 @@ class StorePipelineEngine:
         y_lo, y_hi = float(yr[0]), float(yr[1])
 
         px, py, pz, prz = prod.pose
-        # 16점 정밀 캘리브레이션 기준 실측 좌표 그대로 양 핑거와 상자 벽 간격을 확인한다.
-        rx, ry = px, py
-        jaw_half = 56.0 if prod.robot_product_key == "pepero_almond" else (48.0 if prod.is_drink else 40.0)
-        rad = radians(prz)
-        wx, wy = cos(rad), sin(rad)
-        wall_margin = 999.0
-        for sign in (-1.0, 1.0):
-            fx, fy = rx + sign * jaw_half * wx, ry + sign * jaw_half * wy
-            wall_margin = min(wall_margin, fx - x_lo, x_hi - fx, fy - y_lo, y_hi - fy)
+        # 포스틱(4개 코너 중 안전 코너 유무) 및 모든 상품의 RG2 외곽 너클+본체 기준 두산 작업대/벽 여유 검사
+        wall_margin = self._product_inbound_wall_margin(prod, x_lo, x_hi, y_lo, y_hi)
         if wall_margin >= 5.0:
             return False
 
@@ -708,9 +820,11 @@ class StorePipelineEngine:
         self._log(trace, f"[INPUT:{source}] '{text}' (mode={self.fsm.mode})")
 
         # 직전 턴이 부분 품절 확인질문(partial_stock)이었던 경우, 순수 긍정/부정 응답만 즉시 처리
-        # ("농심꺼라도 줘", "포스틱만 줘" 등 품목/브랜드/속성이 포함된 발화는 새 주문으로 재파싱)
+        # ("농심꺼라도 줘", "포스틱만 줘" 등 품목/브랜드/속성이 포함된 발화는 새 주문으로 재파싱하되 직전 검수 스캔 재사용)
+        had_recent_partial = False
         if self._pending_clarification and self._pending_clarification.get("kind") == "partial_stock":
             prev_partial = self._pending_clarification
+            had_recent_partial = True
             low_clean = (text or "").strip().lower().rstrip(".!?")
             neg_tokens = ("아니", "취소", "안살", "안 살", "괜찮", "됐어", "안받", "안 받", "말아", "싫")
             pos_tokens = ("응", "네", "예", "그래", "좋아", "오케이", "ok", "남은", "그거라도", "준비된", "줘", "주세요", "받을", "받아갈")
@@ -737,7 +851,9 @@ class StorePipelineEngine:
                     return trace
                 self.fsm.set_task_active(True)
                 try:
-                    return self._run_storeplan_loop(trace, orig_parsed, zone="all", confirm_partial=True)
+                    return self._run_storeplan_loop(
+                        trace, orig_parsed, zone="all", confirm_partial=True, reuse_verified_scan=True,
+                    )
                 finally:
                     self.fsm.set_task_active(False)
             self._pending_clarification = None
@@ -949,7 +1065,9 @@ class StorePipelineEngine:
                         )
 
                 self._pending_clarification = None
-                return self._run_storeplan_loop(trace, parsed, zone="all")
+                return self._run_storeplan_loop(
+                    trace, parsed, zone="all", reuse_verified_scan=had_recent_partial,
+                )
 
             if intent in ("inspect", "dispose"):
                 self._pending_clarification = None
@@ -1092,10 +1210,49 @@ class StorePipelineEngine:
         trace.message = f"입고상자 앞면 {target_label}을(를) 플립존으로 이동했습니다." if ok else f"플립존 이동 실패: {err}"
         return trace
 
-    def _align_tier_2_drink(self, trace: PipelineTrace, step: RobotActionStep) -> bool:
+    def _belongs_to_other_occupied_slot(
+        self,
+        x: float,
+        y: float,
+        dest_id: str,
+        dest_x: float,
+        dest_y: float,
+        other_occupied_slots: set[str] | frozenset[str] | None,
+        y_shift: float = 0.0,
+    ) -> bool:
+        """검출 좌표 (x, y)가 현재 목표 슬롯(dest_id)보다 이미 점유된 같은 단의 다른 슬롯에 더 가까우면 True."""
+        if not dest_id or not other_occupied_slots or "_" not in dest_id:
+            return False
+        tier_prefix = dest_id.rsplit("_", 1)[0] + "_"
+        dist_self = hypot(x - dest_x, y - (dest_y + y_shift))
+        for other_id in other_occupied_slots:
+            if other_id == dest_id or not other_id.startswith(tier_prefix):
+                continue
+            other_pose = self.domain.tier_slot_poses.get(other_id)
+            if not other_pose:
+                continue
+            dist_other = hypot(x - other_pose[0], y - (other_pose[1] + y_shift))
+            if dist_other + 15.0 < dist_self:
+                return True
+        return False
+
+    def _align_tier_2_drink(
+        self,
+        trace: PipelineTrace,
+        step: RobotActionStep,
+        dest_id: str = "",
+        other_occupied_slots: set[str] | frozenset[str] | None = None,
+    ) -> str:
+        """2단 음료 배치 직후 스캔으로 실제 안착을 검증하고, 진열대에 있을 때만 정렬한다.
+
+        반환값:
+        - "OK": 진열대에 상품이 확인되어 정렬 완료(또는 각도 정상 밀어넣기 완료)
+        - "MISSING": 스캔 결과 진열대에 상품이 없어 빈 선반 정렬을 생략함(슬롯/재고 롤백 필요)
+        - "ERROR": 스캔 또는 정렬 액션 실행 자체 실패
+        """
         ok, products, _ = self._scan_and_sync(trace, zone="display", run_vlm=False)
         if not ok:
-            return False
+            return "ERROR"
 
         dest_x, dest_y = step.dest_pose[:2]
         nearest = None
@@ -1107,6 +1264,8 @@ class StorePipelineEngine:
             x, y, z, rz = pad_pose4(pose)
             distance = hypot(x - dest_x, y - dest_y)
             if z < 70.0 or z > 190.0 or distance > best_distance:
+                continue
+            if self._belongs_to_other_occupied_slot(x, y, dest_id, dest_x, dest_y, other_occupied_slots):
                 continue
             yolo_class = _get_field(product, "yolo_class", "")
             name = _get_field(product, "product_name", "")
@@ -1122,20 +1281,10 @@ class StorePipelineEngine:
         )
 
         if nearest is None:
-            # 2단 스캔에서 YOLO가 일시 미검출되어도 pick_place가 이미 정각도 배치한 상태이므로
-            # 재파지(repick)는 생략하고 뒤로 밀어넣기(push_forward)만 안전하게 수행한다.
-            self._log(trace, "[ALIGN_TIER2_PUSH_ONLY] 2단 스캔 미검출 → 재파지 생략, 뒤로 밀어넣기만 실행")
-            ok, err = self._run_step(trace, RobotActionStep(
-                action_type="align_drink",
-                track_id=step.track_id,
-                target_pose=[0.0, 0.0, 0.0, 0.0],
-                dest_pose=list(step.dest_pose),
-                product_category="drink_lying",
-                reason="2단 음료 뒤로 밀어넣기 정렬 (스캔 미검출 · 재파지 생략)",
-            ))
-            if not ok:
-                trace.message = err
-            return ok
+            # 2단 스캔에서 방금 놓으려던 음료가 전혀 검출되지 않으면 파지/이송 중 낙하한 것이므로
+            # 빈 선반을 정렬하지 않고 호출자에서 슬롯 점유·재고를 롤백한 뒤 입고 재스캔으로 재시도한다.
+            self._log(trace, "[ALIGN_TIER2_MISSING] 2단 진열대 음료 미검출 → 빈 선반 정렬 생략 및 슬롯/재고 롤백")
+            return "MISSING"
 
         dx = abs(nearest[0] - dest_x)
         dy = abs(nearest[1] - dest_y)
@@ -1156,7 +1305,8 @@ class StorePipelineEngine:
             ))
             if not ok:
                 trace.message = err
-            return ok
+                return "ERROR"
+            return "OK"
 
         obs_text = [round(v, 1) for v in nearest]
         ok, err = self._run_step(trace, RobotActionStep(
@@ -1169,7 +1319,8 @@ class StorePipelineEngine:
         ))
         if not ok:
             trace.message = err
-        return ok
+            return "ERROR"
+        return "OK"
 
     def _is_postick(self, yolo_class: str, name: str) -> bool:
         return (
@@ -1179,23 +1330,31 @@ class StorePipelineEngine:
             or "포스틱" in name
         )
 
-    def _align_tier_1_postick(self, trace: PipelineTrace, step: RobotActionStep) -> bool:
-        """1단 진열대 포스틱 배치 후 각도 오차가 12°를 넘을 때만 저고도(38mm) 각도 정렬을 1회 수행한다."""
+    def _align_tier_1_postick(
+        self,
+        trace: PipelineTrace,
+        step: RobotActionStep,
+        dest_id: str = "",
+        other_occupied_slots: set[str] | frozenset[str] | None = None,
+    ) -> str:
+        """1단 진열대 포스틱 배치 직후 스캔으로 실제 안착을 검증하고, 오차가 클 때만 저고도 정밀 정렬을 수행한다."""
         ok, products, _ = self._scan_and_sync(trace, zone="display", run_vlm=False)
         if not ok:
-            return True
+            return "ERROR"
 
         dest_x, dest_y = step.dest_pose[:2]
         nearest = None
         nearest_gp = [0.0, 0.0, 0.0, 0.0]
-        best_distance = 170.0
+        best_distance = 175.0
         for product in products:
             pose = _get_field(product, "pose_3d_base", [])
             if not is_valid_pose(pose, min_len=4):
                 continue
             x, y, z, rz = pad_pose4(pose)
             distance = hypot(x - dest_x, y - dest_y)
-            if z > 110.0 or distance > best_distance:
+            if z < -30.0 or z > 115.0 or distance > best_distance:
+                continue
+            if self._belongs_to_other_occupied_slot(x, y, dest_id, dest_x, dest_y, other_occupied_slots):
                 continue
             yolo_class = _get_field(product, "yolo_class", "")
             name = _get_field(product, "product_name", "")
@@ -1205,14 +1364,18 @@ class StorePipelineEngine:
 
         self._log(trace, f"[ALIGN_TIER1_SCAN] detected={len(products)}, matched={nearest}")
         if nearest is None:
-            self._log(trace, "[ALIGN_TIER1_SKIP] 1단 포스틱 스캔 미매칭 → 정렬 생략")
-            return True
+            self._log(trace, "[ALIGN_TIER1_MISSING] 1단 진열대 포스틱 미검출 → 빈 선반 정렬 생략 및 슬롯/재고 롤백")
+            return "MISSING"
 
         obs_rz_zyz = 180.0 if abs(abs(nearest[3]) - 180.0) < 1e-6 else (-nearest[3])
         axis_err = abs((obs_rz_zyz - step.dest_pose[3] + 90.0) % 180.0 - 90.0)
-        if axis_err <= 12.0:
-            self._log(trace, f"[ALIGN_TIER1_SKIP] 1단 포스틱 각도 정상(err={axis_err:.1f}°) → 정렬 생략")
-            return True
+        pos_err = hypot(nearest[0] - dest_x, nearest[1] - dest_y)
+        if axis_err <= 5.0 and pos_err <= 25.0:
+            self._log(
+                trace,
+                f"[ALIGN_TIER1_SKIP] 1단 포스틱 각도·위치 정상(err={axis_err:.1f}°, pos={pos_err:.0f}mm) → 정렬 생략",
+            )
+            return "OK"
 
         obs_text = [round(v, 1) for v in nearest]
         ok_align, err_align = self._run_step(trace, RobotActionStep(
@@ -1221,12 +1384,15 @@ class StorePipelineEngine:
             target_pose=nearest,
             dest_pose=list(step.dest_pose),
             product_category="postick",
-            reason=f"1단 포스틱 저고도 각도 정렬 (err={axis_err:.1f}°, obs={obs_text})",
+            reason=f"1단 포스틱 저고도 정밀 정렬 (err={axis_err:.1f}°, pos={pos_err:.0f}mm, obs={obs_text})",
             grasp_point_base=nearest_gp,
         ))
         if not ok_align:
+            if trace.safety_stop:
+                trace.message = err_align
+                return "ERROR"
             self._log(trace, f"[ALIGN_TIER1_SKIP] 포스틱 각도 정렬 생략 후 계속 진행 ({err_align})")
-        return True
+        return "OK"
 
     def _is_pepero(self, yolo_class: str, name: str) -> bool:
         return (
@@ -1235,6 +1401,45 @@ class StorePipelineEngine:
             or "pepero" in name.lower()
             or "빼빼로" in name
         )
+
+    def _verify_tier_3_pepero_presence(
+        self,
+        trace: PipelineTrace,
+        step: RobotActionStep,
+        dest_id: str = "",
+        other_occupied_slots: set[str] | frozenset[str] | None = None,
+    ) -> str:
+        """3단 빼빼로 배치 직후 스캔으로 실제 선반 안착 여부만 확인한다(재파지 align_pepero 동작은 수행하지 않음)."""
+        ok, products, _ = self._scan_and_sync(trace, zone="display", run_vlm=False)
+        if not ok:
+            return "ERROR"
+
+        dest_x, dest_y = step.dest_pose[:2]
+        nearest = None
+        best_distance = 160.0
+        for product in products:
+            pose = _get_field(product, "pose_3d_base", [])
+            if not is_valid_pose(pose, min_len=4):
+                continue
+            x, y, z, rz = pad_pose4(pose)
+            # 실기 하단 파지(+30mm Y)와 시뮬 중심(0mm Y) 모두 수용하도록 중심점(+15mm Y) 기준 거리를 평가한다.
+            distance = hypot(x - dest_x, y - (dest_y + 15.0))
+            if z < 130.0 or z > 265.0 or distance > best_distance:
+                continue
+            if self._belongs_to_other_occupied_slot(
+                x, y, dest_id, dest_x, dest_y, other_occupied_slots, y_shift=15.0,
+            ):
+                continue
+            yolo_class = _get_field(product, "yolo_class", "") or ""
+            name = _get_field(product, "product_name", "") or ""
+            if yolo_class.lower() == "product_back" or self._is_pepero(yolo_class, name):
+                nearest, best_distance = [x, y, z, rz], distance
+
+        self._log(trace, f"[VERIFY_TIER3_SCAN] detected={len(products)}, matched={nearest}")
+        if nearest is None:
+            self._log(trace, "[VERIFY_TIER3_MISSING] 3단 진열대 빼빼로 미검출 → 슬롯/재고 롤백 및 재시도")
+            return "MISSING"
+        return "OK"
 
     def _align_tier_3_pepero(self, trace: PipelineTrace, step: RobotActionStep) -> bool:
         ok, products, _ = self._scan_and_sync(trace, zone="display", run_vlm=False)
@@ -1291,6 +1496,7 @@ class StorePipelineEngine:
         zone: str,
         confirm_partial: bool = False,
         return_home: bool = True,
+        reuse_verified_scan: bool = False,
     ) -> PipelineTrace:
         """STOREPLAN 통합 폐루프: 스캔 → 2차 LLM TaskSpec → Subgoal별 BFS → 1스텝 실행 → 재스캔."""
         reorient_counts: dict[str, int] = {}
@@ -1312,6 +1518,8 @@ class StorePipelineEngine:
         resume_inbound = False
         closeup_cache: dict[tuple[str, int, int], tuple[str, str, str]] = {}
         nudge_counts: dict[tuple[str, int, int], int] = {}
+        tier_missing_retries: dict[str, int] = {}
+        flip_missing_retries = 0
 
         if zone in ("inbound", "inspect", "display") and hasattr(self.kg, "_observed_memory") and hasattr(self.kg, "clear_observed_keys"):
             # 이전 명령이 Flip Zone 단계에서 실패/중단된 뒤 새 명령을 실행할 때,
@@ -1331,18 +1539,27 @@ class StorePipelineEngine:
 
         for cycle_idx in range(1, self.max_rescan_loops + 1):
             scan_zone = "flip_zone" if staged_flip else zone
-            # 입고(inbound) 단계에서는 VLM 없이 좌표/앞뒤만 즉시 스캔하고, 후속 inspect 단계에서 VLM 일괄 검수
-            # camera_orbit_scan(drink_standing reorient) 직후에는 로봇이 90° 측면 촬영 자세이므로 scan_pose 이동 생략
-            ok, _, _ = self._scan_and_sync(
-                trace,
-                zone=scan_zone,
-                run_vlm=(zone != "inbound"),
-                skip_pose_move=skip_next_scan_pose,
+            reused_prev_scan = bool(
+                reuse_verified_scan and cycle_idx == 1 and not staged_flip and self._last_products
             )
-            skip_next_scan_pose = False
-            moved = True
-            if not ok:
-                return trace
+            if reused_prev_scan:
+                self._log(
+                    trace,
+                    "[REUSE_VERIFIED_SCAN] 직전 품절 확인 시 검수 완료된 매대 상태 재사용 (중복 오염·유통기한 확인 생략)",
+                )
+            else:
+                # 입고(inbound) 단계에서는 VLM 없이 좌표/앞뒤만 즉시 스캔하고, 후속 inspect 단계에서 VLM 일괄 검수
+                # camera_orbit_scan(drink_standing reorient) 직후에는 로봇이 90° 측면 촬영 자세이므로 scan_pose 이동 생략
+                ok, _, _ = self._scan_and_sync(
+                    trace,
+                    zone=scan_zone,
+                    run_vlm=(zone != "inbound"),
+                    skip_pose_move=skip_next_scan_pose,
+                )
+                skip_next_scan_pose = False
+                moved = True
+                if not ok:
+                    return trace
 
             snap = self.kg.get_world_state_snapshot(display_tiers=self._display_tiers)
             world_state = self.domain.build_world_state(
@@ -1350,7 +1567,7 @@ class StorePipelineEngine:
                 reorient_counts=reorient_counts,
                 buffer_stack=buffer_stack,
             )
-            if zone in ("inspect", "all") and self.enable_closeup_inspect:
+            if not reused_prev_scan and zone in ("inspect", "all") and self.enable_closeup_inspect:
                 if self._run_closeup_reinspect(
                     trace, world_state, closeup_cache, parsed=parsed, observed_zone=zone
                 ):
@@ -1383,6 +1600,24 @@ class StorePipelineEngine:
                         )
             flip_products = [p for p in world_state.products if p.location == "flip_zone"]
             if staged_flip and not flip_products:
+                if zone in ("inbound", "inspect") and flip_missing_retries < 2:
+                    flip_missing_retries += 1
+                    if hasattr(self.kg, "clear_observed_keys"):
+                        self.kg.clear_observed_keys(["staged_flip_item"])
+                    staged_flip = False
+                    staged_flip_attempts = 0
+                    staged_flip_recentered = False
+                    staged_flip_post_pullout = False
+                    staged_slot = None
+                    self._log(
+                        trace,
+                        f"[FLIP_ZONE_MISSING_RETRY] Flip Zone에 상품 미검출(이송 중 낙하 추정) → "
+                        f"{zone} 재스캔 복귀 ({flip_missing_retries}/2회차)",
+                    )
+                    trace.cycles.append(
+                        {"cycle": cycle_idx, "observed": [], "flip_missing_retry": flip_missing_retries}
+                    )
+                    continue
                 trace.message = "Flip Zone 재스캔에서 뒤집기 대상 상품의 좌표를 확인하지 못했습니다."
                 return trace
             cycle_info: dict[str, Any] = {
@@ -1557,6 +1792,29 @@ class StorePipelineEngine:
                             product, snap["catalog"], parsed, staged_slot, world_state,
                         )
                         if slot is None:
+                            free_buf = self.domain.first_free_buffer_slot(world_state)
+                            if zone == "inbound" and free_buf is not None:
+                                buf_pose = list(self.domain.buffer_slot_poses[free_buf])
+                                overflow_step = RobotActionStep(
+                                    action_type="pick_place",
+                                    track_id=product.track_id,
+                                    product_category=product.execution_category,
+                                    target_pose=list(product.pose),
+                                    dest_pose=buf_pose,
+                                    reason=f"해당 품목 진열 단 만석 → '{product.name or product.track_id}' 임시 보관({free_buf})",
+                                    grasp_point_base=list(product.grasp_point_base),
+                                )
+                                ok_ov, err_ov = self._run_step(trace, overflow_step)
+                                if ok_ov:
+                                    self.kg.apply_robot_move(product.track_id, free_buf, buf_pose)
+                                    staged_flip = False
+                                    self._log(trace, f"[TIER_FULL_BUFFER] {product.track_id} -> {free_buf} 임시 보관 완료")
+                                    trace.cycles.append(cycle_info)
+                                    if resume_inbound:
+                                        continue
+                                    exceeded_loops = False
+                                    break
+                                self._log(trace, f"[TIER_FULL_BUFFER_ERR] ({err_ov})")
                             trace.message = f"'{product.name or product.track_id}'을(를) 진열할 빈 진열대 슬롯이 없습니다."
                             return trace
                         subgoal = Subgoal(
@@ -1582,6 +1840,7 @@ class StorePipelineEngine:
 
             if zone == "inbound" and not staged_flip and task_spec.subgoals:
                 ordered_subgoals = self._prioritize_inbound_subgoals(trace, task_spec.subgoals, world_state)
+                ordered_subgoals = self._prefer_outer_tier1_slots(ordered_subgoals, world_state)
                 if self._maybe_nudge_wall_item(trace, ordered_subgoals, world_state, nudge_counts):
                     trace.cycles.append(cycle_info)
                     continue
@@ -1761,7 +2020,41 @@ class StorePipelineEngine:
             staged_flip_placed = False
             for step, sym_act in zip(plan.actions, plan.symbolic_actions):
                 step_ok, step_err = self._run_step(trace, step)
+                moved = True
                 if not step_ok:
+                    if (
+                        step_err == "WALL_COLLISION_RISK"
+                        and sym_act.action_type == "pick_place"
+                        and sym_act.track_id
+                    ):
+                        blocked_prod = cur_state.get_product(sym_act.track_id)
+                        if blocked_prod is not None and blocked_prod.location == "inbound_box" and blocked_prod.pose_valid:
+                            bounds = self.domain.zone_bounds.get("inbound_box", {})
+                            xr = bounds.get("x_range", [36.1, 425.7])
+                            yr = bounds.get("y_range", [-631.4, -341.3])
+                            bx_p, by_p, bz_p, brz_p = blocked_prod.pose
+                            nkey = (str(blocked_prod.yolo_class), int(round(bx_p / 40.0)), int(round(by_p / 40.0)))
+                            if nudge_counts.get(nkey, 0) < 1 and len(xr) >= 2 and len(yr) >= 2:
+                                nudge_counts[nkey] = 1
+                                cx_b = (float(xr[0]) + float(xr[1])) / 2.0
+                                cy_b = (float(yr[0]) + float(yr[1])) / 2.0
+                                vx_b, vy_b = cx_b - bx_p, cy_b - by_p
+                                norm_b = hypot(vx_b, vy_b)
+                                if norm_b >= 10.0:
+                                    pull_b = min(60.0, norm_b)
+                                    dx_b = max(float(xr[0]) + 85.0, min(float(xr[1]) - 85.0, bx_p + pull_b * vx_b / norm_b))
+                                    dy_b = max(float(yr[0]) + 85.0, min(float(yr[1]) - 85.0, by_p + pull_b * vy_b / norm_b))
+                                    nudge_ok, _ = self._run_step(trace, RobotActionStep(
+                                        action_type="nudge_from_wall",
+                                        track_id=blocked_prod.track_id,
+                                        product_category=blocked_prod.execution_category,
+                                        target_pose=[bx_p, by_p, bz_p, brz_p],
+                                        dest_pose=[dx_b, dy_b, bz_p, brz_p],
+                                        reason=f"{blocked_prod.name or blocked_prod.track_id} 장애물 간섭 감지 → 상자 중앙으로 끌어온 뒤 재파지",
+                                    ))
+                                    if nudge_ok:
+                                        rescan_for_retry = True
+                                        break
                     if self._can_retry_grasp_fail(trace, step, step_err, grasp_retry_counts):
                         rescan_for_retry = True
                         break
@@ -1793,24 +2086,69 @@ class StorePipelineEngine:
                         skip_next_scan_pose = True
 
                 prod = cur_state.get_product(sym_act.track_id)
+                prev_state = cur_state
+                cur_state = self.domain.apply(cur_state, sym_act)
+                moved_prod = cur_state.get_product(sym_act.track_id)
+                if sym_act.action_type in ("pick_place", "move_to_buffer", "restore_from_buffer"):
+                    self.kg.apply_robot_move(
+                        sym_act.track_id,
+                        sym_act.dest_id,
+                        moved_prod.pose if moved_prod is not None else None,
+                    )
+                buffer_stack = list(cur_state.buffer_stack)
+
+                shelf_check_status: str | None = None
                 if (
                     sym_act.action_type == "pick_place" and sym_act.dest_id.startswith("tier_1")
                     and prod and self._is_postick(prod.yolo_class, prod.name)
                 ):
-                    self._align_tier_1_postick(trace, step)
-                if (
+                    shelf_check_status = self._align_tier_1_postick(
+                        trace, step, dest_id=sym_act.dest_id, other_occupied_slots=prev_state.occupied_slots,
+                    )
+                elif (
                     sym_act.action_type == "pick_place" and sym_act.dest_id.startswith("tier_2")
-                    and prod and prod.is_drink and not self._align_tier_2_drink(trace, step)
+                    and prod and prod.is_drink
                 ):
+                    shelf_check_status = self._align_tier_2_drink(
+                        trace, step, dest_id=sym_act.dest_id, other_occupied_slots=prev_state.occupied_slots,
+                    )
+                elif (
+                    sym_act.action_type == "pick_place" and sym_act.dest_id.startswith("tier_3")
+                    and prod and self._is_pepero(prod.yolo_class, prod.name)
+                ):
+                    # 3단 빼빼로는 좁은 선반 위 추가 재파지(align_pepero)는 하지 않되,
+                    # 이송 중 낙하 시 거짓 진열 처리를 막기 위해 안착 존재 여부 스캔만 수행한다.
+                    shelf_check_status = self._verify_tier_3_pepero_presence(
+                        trace, step, dest_id=sym_act.dest_id, other_occupied_slots=prev_state.occupied_slots,
+                    )
+
+                if shelf_check_status == "ERROR":
                     return trace
-                # 3단 빼빼로는 16점 캘리브레이션 + Flip Zone 실측 pick_place만으로 정위치 안착하므로
-                # 3단 좁은 선반 위 추가 재파지(align_pepero)에 의한 가림 오인식·모서리 이탈을 막기 위해 비활성화한다.
+                if shelf_check_status == "MISSING":
+                    if hasattr(self.kg, "rollback_placed_slot"):
+                        self.kg.rollback_placed_slot(sym_act.dest_id)
+                    cur_state = prev_state
+                    buffer_stack = list(cur_state.buffer_stack)
+                    retries = tier_missing_retries.get(sym_act.dest_id, 0) + 1
+                    tier_missing_retries[sym_act.dest_id] = retries
+                    if retries <= 2:
+                        rescan_for_retry = True
+                        break
+                    self._log(
+                        trace,
+                        f"[SHELF_VERIFY_GIVEUP] {sym_act.dest_id} 연속 미검출({retries}회) → 재시도 생략",
+                    )
                 if zone in ("inbound", "inspect") and sym_act.action_type == "pick_place" and prod:
                     if sym_act.dest_id == "flip_zone" and sym_act.needs_rescan:
                         staged_flip = True
                         staged_flip_attempts = 0
                         staged_flip_recentered = False
                         staged_flip_post_pullout = False
+                        for rk in [
+                            k for k in list(reorient_counts.keys())
+                            if k == "det_0" or k.startswith(("flip_zone_", "staged_flip"))
+                        ]:
+                            reorient_counts.pop(rk, None)
                         staged_slot = next((
                             sg.target for sg in task_spec.subgoals
                             if sg.track_id == prod.track_id and sg.goal_type == "on_tier_slot"
@@ -1822,16 +2160,6 @@ class StorePipelineEngine:
                     elif staged_flip and prod.location == "flip_zone":
                         staged_flip = False
                         staged_flip_placed = True
-
-                cur_state = self.domain.apply(cur_state, sym_act)
-                moved_prod = cur_state.get_product(sym_act.track_id)
-                if sym_act.action_type in ("pick_place", "move_to_buffer", "restore_from_buffer"):
-                    self.kg.apply_robot_move(
-                        sym_act.track_id,
-                        sym_act.dest_id,
-                        moved_prod.pose if moved_prod is not None else None,
-                    )
-                buffer_stack = list(cur_state.buffer_stack)
 
             if (
                 rescan_for_retry
@@ -1940,15 +2268,7 @@ class StorePipelineEngine:
     def build_ui_snapshot(self) -> dict[str, Any]:
         """관제 UI(`/store/ui_snapshot`)에 발행할 5개 표준 키 JSON 딕셔너리를 생성한다."""
         kg_json = self.kg.to_networkx_json()
-        inventory = [
-            {
-                "track_id": str(_get_field(p, "track_id", "")),
-                "name": str(_get_field(p, "product_name", "")),
-                "status": str(_get_field(p, "status", "")),
-                "depth_layer": int(_get_field(p, "depth_layer", 1)),
-            }
-            for p in self._last_products
-        ]
+        inventory = self.kg.get_inventory_snapshot()
         return {
             "mode": self.fsm.mode,
             "inventory": inventory,

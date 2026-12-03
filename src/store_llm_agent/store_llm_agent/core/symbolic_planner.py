@@ -106,20 +106,18 @@ class SymbolicPlanner:
             ):
                 return self._candidate_actions(state, Subgoal(goal_type="front_facing", track_id=prod.track_id), domain)
             dest = subgoal.target or ""
-            # 입고 상자 2층 물품이거나 실기(Flip Zone 설정)에서 인접 혼재 상품(<=160mm)이 있으면 꺼낸 뒤 재스캔한다.
-            has_nearby_inbound = (
+            # 입고 상자 2층 물품이거나 실기(Flip Zone 설정)에서 입고 상자에 다른 상품이 남아 있으면
+            # 1개 꺼낼 때마다(및 진열 정렬 스캔 후) 입고 상자를 다시 스캔해 최신 좌표로 다음 상품을 집는다.
+            has_other_inbound = (
                 domain.flip_zone_pose is not None
                 and prod.location == "inbound_box"
-                and prod.pose_valid
                 and any(
                     other.track_id != prod.track_id
                     and other.location == "inbound_box"
-                    and other.pose_valid
-                    and ((other.pose[0] - prod.pose[0]) ** 2 + (other.pose[1] - prod.pose[1]) ** 2) ** 0.5 <= 160.0
                     for other in state.products
                 )
             )
-            rescan = (prod.location == "inbound_box" and (prod.depth_layer == 2 or has_nearby_inbound))
+            rescan = (prod.location == "inbound_box" and (prod.depth_layer == 2 or has_other_inbound))
             return [
                 SymbolicAction(
                     action_type="pick_place",
@@ -245,6 +243,68 @@ class SymbolicPlanner:
 
         return None
 
+    @staticmethod
+    def _prioritize_inbound_subgoals(
+        state: WorldState,
+        subgoals: list[Subgoal],
+        domain: ActionDomain,
+    ) -> list[Subgoal]:
+        """실기 입고(Flip Zone 사용) 다품목 혼재 시 상층·비가림·중앙 상품을 우선 수거하도록 정렬한다."""
+        inbound_bounds = domain.zone_bounds.get("inbound_box") or {}
+        xr = inbound_bounds.get("x_range") or []
+        yr = inbound_bounds.get("y_range") or []
+        has_bounds = len(xr) >= 2 and len(yr) >= 2
+
+        def sort_key(indexed: tuple[int, Subgoal]) -> tuple[int, int, int, int, int, int]:
+            idx, sg = indexed
+            if sg.goal_type == "unblock_layer":
+                return (0, 0, 0, 0, 0, idx)
+            prod = state.get_product(sg.track_id) if sg.track_id else None
+            if prod is None:
+                return (3, 0, 0, 0, 0, idx)
+            if prod.location == "flip_zone":
+                return (1, 0, 0, 0, 0, idx)
+            if prod.location != "inbound_box":
+                return (3, 0, 0, 0, 0, idx)
+
+            is_covered = 0
+            near_wall = 0
+            z_bucket = 0
+            if prod.pose_valid:
+                px, py, pz = prod.pose[0], prod.pose[1], prod.pose[2]
+                is_covered = int(any(
+                    other.track_id != prod.track_id
+                    and other.location == "inbound_box"
+                    and other.pose_valid
+                    and other.depth_layer > prod.depth_layer
+                    and ((other.pose[0] - px) ** 2 + (other.pose[1] - py) ** 2) ** 0.5 <= 85.0
+                    for other in state.products
+                ))
+                if has_bounds:
+                    wall_clear = min(
+                        px - float(xr[0]),
+                        float(xr[1]) - px,
+                        py - float(yr[0]),
+                        float(yr[1]) - py,
+                    )
+                    near_wall = int(wall_clear < 65.0)
+                z_bucket = -int(round(pz / 25.0))
+            is_postick = int(
+                prod.execution_category == "postick"
+                or prod.robot_product_key == "postick"
+                or "postick" in prod.yolo_class.lower()
+                or "포스틱" in prod.name
+            )
+            return (2, is_covered, -int(prod.depth_layer), is_postick, near_wall, z_bucket, idx)
+
+        inbound_count = sum(
+            1 for sg in subgoals
+            if sg.track_id and (p := state.get_product(sg.track_id)) is not None and p.location == "inbound_box"
+        )
+        if inbound_count < 2:
+            return subgoals
+        return [sg for _, sg in sorted(enumerate(subgoals), key=sort_key)]
+
     def plan(
         self,
         initial_state: WorldState,
@@ -258,9 +318,14 @@ class SymbolicPlanner:
         sym_steps: list[SymbolicAction] = []
         disposals: list[dict[str, str]] = []
         solved = 0
-        total = len(task_spec.subgoals)
+        ordered_subgoals = (
+            self._prioritize_inbound_subgoals(initial_state, list(task_spec.subgoals), domain)
+            if (task_spec.intent == "inbound" and domain.flip_zone_pose is not None)
+            else list(task_spec.subgoals)
+        )
+        total = len(ordered_subgoals)
 
-        for subgoal in task_spec.subgoals:
+        for subgoal in ordered_subgoals:
             if is_subgoal_satisfied(cur_state, subgoal):
                 solved += 1
                 continue

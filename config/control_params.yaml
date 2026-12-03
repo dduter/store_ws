@@ -47,7 +47,7 @@ gripper:
   type: "rg2"
   ip: "192.168.1.1"
   port: 502
-  wait_after_move_sec: 0.6
+  wait_after_move_sec: 0.25
 
 health:
   heartbeat_period_sec: 1.0

@@ -302,6 +302,20 @@
       </div>
     </div>
   </main>
+  <div id="voice-hud" class="voice-hud" role="status" aria-live="polite" hidden>
+    <div class="voice-hud-orb" aria-hidden="true">
+      <span class="orb-ring"></span>
+      <span class="orb-core"></span>
+    </div>
+    <div class="voice-hud-body">
+      <div class="voice-hud-title" id="voice-hud-title">듣고 있어요... 말씀해 주세요</div>
+      <div class="voice-hud-sub" id="voice-hud-sub">음성 명령을 기다리는 중</div>
+      <div class="voice-hud-progress" aria-hidden="true"><span id="voice-hud-bar"></span></div>
+    </div>
+    <div class="voice-hud-wave" aria-hidden="true">
+      <span></span><span></span><span></span><span></span><span></span>
+    </div>
+  </div>
   <output id="toast" role="status" hidden></output>
 </body>
 </html>

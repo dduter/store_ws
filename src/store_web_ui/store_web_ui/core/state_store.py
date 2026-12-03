@@ -175,6 +175,8 @@ class StateStore:
         self._health = {}
         self._vest_status = {"detected": False, "confidence": 0.0, "source": ""}
         self._vest_received = None
+        self._voice_state = {"state": "idle", "source": "", "text": "", "duration_sec": 0.0, "message": ""}
+        self._voice_received = None
         self._remote_request = {"active": False, "item": "", "message": "", "requested_at": ""}
         self._payload = {
             "inventory": [], "disposal_history": [], "agent_log": [],
@@ -267,6 +269,32 @@ class StateStore:
             self._vest_received = monotonic()
             self._version += 1
 
+    def update_voice_state(self, raw: str):
+        try:
+            payload = json.loads(raw) if isinstance(raw, str) else raw
+        except (ValueError, TypeError, RecursionError):
+            return
+        if not isinstance(payload, dict):
+            return
+        state = str(payload.get("state", "idle") or "idle").strip().lower()
+        if state not in ("idle", "listening", "transcribing", "processing", "done", "empty", "error"):
+            state = "idle"
+        duration = payload.get("duration_sec", 0.0)
+        try:
+            duration_val = float(duration) if math.isfinite(float(duration)) else 0.0
+        except (TypeError, ValueError):
+            duration_val = 0.0
+        with self._lock:
+            self._voice_state = {
+                "state": state,
+                "source": str(payload.get("source", "") or ""),
+                "text": str(payload.get("text", "") or ""),
+                "duration_sec": max(0.0, duration_val),
+                "message": str(payload.get("message", "") or ""),
+            }
+            self._voice_received = monotonic()
+            self._version += 1
+
     def set_remote_request(self, active: bool, item: str = "", message: str = ""):
         with self._lock:
             self._remote_request = {
@@ -287,11 +315,21 @@ class StateStore:
                     **deepcopy(status), "age_sec": age, "stale": age > self._stale_timeout,
                 }
             vest_age = now - self._vest_received if self._vest_received is not None else None
+            voice = dict(self._voice_state)
+            voice_age = now - self._voice_received if self._voice_received is not None else None
+            if voice["state"] in ("listening", "transcribing") and voice_age is not None and voice_age > 15.0:
+                voice = {"state": "idle", "source": "", "text": "", "duration_sec": 0.0, "message": ""}
+            elif voice["state"] == "processing" and voice_age is not None and voice_age > 300.0:
+                voice = {"state": "idle", "source": "", "text": "", "duration_sec": 0.0, "message": ""}
+            elif voice["state"] in ("done", "empty", "error") and voice_age is not None and voice_age > 4.0:
+                voice = {"state": "idle", "source": "", "text": "", "duration_sec": 0.0, "message": ""}
+            voice["age_sec"] = voice_age
             return {
                 "vest_status": {
                     **self._vest_status, "age_sec": vest_age,
                     "live": vest_age is not None and vest_age <= self._stale_timeout,
                 },
+                "voice_state": voice,
                 "remote_request": dict(self._remote_request),
                 **deepcopy(self._payload), "version": self._version,
                 "mode": "REMOTE" if self._remote_override else self._mode,

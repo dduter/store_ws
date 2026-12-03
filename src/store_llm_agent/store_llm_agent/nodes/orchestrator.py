@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
 import rclpy
@@ -79,7 +80,7 @@ class OrchestratorNode(Node):
         self.declare_parameter("ontology_path", str(WS_ROOT / "config" / "ontology" / "store_ontology.ttl"))
         self.declare_parameter("catalog_path", str(WS_ROOT / "config" / "products_catalog.yaml"))
         self.declare_parameter("zones_path", str(WS_ROOT / "config" / "workspace_zones.yaml"))
-        self.declare_parameter("scan_timeout_sec", 15.0)
+        self.declare_parameter("scan_timeout_sec", 45.0)
         self.declare_parameter("action_timeout_sec", 90.0)
         self.declare_parameter("enable_front_scan", True)
         self.declare_parameter("enable_closeup_inspect", True)
@@ -131,10 +132,12 @@ class OrchestratorNode(Node):
         self._cmd_lock = threading.Lock()
         self._active_goal_handle: Any = None
         self._emergency_stopped = False
+        self._last_busy_tts_ts = 0.0
 
         # Publishers
         self._pub_mode = self.create_publisher(String, "/store/mode/state", 10)
         self._pub_ui = self.create_publisher(String, "/store/ui_snapshot", 10)
+        self._pub_voice_state = self.create_publisher(String, "/store/voice/state", 10)
         self._pub_health = self.create_publisher(NodeHealth, "/store/node_health", 10)
 
         # Subscriptions
@@ -240,24 +243,48 @@ class OrchestratorNode(Node):
         text, src = parse_text_payload(msg.data, default_source="text")
         self._dispatch_command(text, src)
 
+    def _publish_voice_state(self, state: str, *, source: str = "", text: str = "", message: str = "") -> None:
+        if not hasattr(self, "_pub_voice_state") or self._pub_voice_state is None:
+            return
+        msg = String()
+        msg.data = json.dumps(
+            {"state": state, "source": source, "text": text, "duration_sec": 0.0, "message": message},
+            ensure_ascii=False,
+        )
+        self._pub_voice_state.publish(msg)
+
     def _dispatch_command(self, text: str, source: str) -> None:
         if not text:
             return
         if self._emergency_stopped:
             self.get_logger().warn("비상정지 상태이므로 명령을 무시합니다.")
+            self._publish_voice_state("error", source=source, text=text, message="비상정지 상태입니다. 해제 후 다시 말씀해 주세요.")
             return
         if not self._cmd_lock.acquire(blocking=False):
-            self.get_logger().warn("이전 작업 수행 중이므로 새 명령을 건너뜁니다.")
+            busy_msg = f"현재 이전 작업을 진행 중이므로 새 명령('{text}')을 건너뜁니다. 완료 후 다시 말씀해 주세요."
+            self.get_logger().warn(busy_msg)
+            if hasattr(self._engine, "_agent_logs"):
+                self._engine._agent_logs.append(f"[BUSY] {busy_msg}")
+            self._publish_ui_snapshot()
+            now = time.monotonic()
+            if self._tts is not None and (now - self._last_busy_tts_ts) >= 3.0:
+                self._last_busy_tts_ts = now
+                self._tts.speak_async("현재 이전 작업을 진행 중입니다. 완료 후 다시 말씀해 주세요.")
             return
         try:
+            self._publish_voice_state("processing", source=source, text=text)
             trace = self._engine.handle_command(text, source=source)
             self.get_logger().info(
                 f"명령 처리 종료: success={trace.success}, actions={[a.action_type for a in trace.executed_actions]}, msg={trace.message}"
             )
             if self._tts is not None and trace.message:
                 self._tts.speak_async(trace.message)
+            self._publish_voice_state("done", source=source, text=text, message=str(trace.message or ""))
             self._publish_mode()
             self._publish_ui_snapshot()
+        except Exception as exc:
+            self._publish_voice_state("error", source=source, text=text, message=str(exc))
+            raise
         finally:
             self._cmd_lock.release()
 

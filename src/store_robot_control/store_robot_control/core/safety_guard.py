@@ -29,6 +29,7 @@ class SafetyGuard:
         config = load_settings(source)
         self.settings = config["safety"]
         self.poses = config["poses"]
+        self.zones = config.get("zones") or {}
         self.bounds = self.settings["workspace_bounds_mm"]
         self.max_radial_reach_mm = self.settings.get(
             "max_radial_reach_mm", self.bounds.get("max_radial_reach_mm"),

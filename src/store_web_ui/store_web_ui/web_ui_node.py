@@ -77,6 +77,7 @@ class WebUiNode(Node):
         )
         for kind, topic, handler, qos in (
             (String, "/store/ui_snapshot", lambda msg: self._state.update_snapshot(msg.data), 10),
+            (String, "/store/voice/state", lambda msg: self._state.update_voice_state(msg.data), 10),
             (String, "/store/vision/vest_detected", self._on_vest_detected, 10),
             (String, "/store/yolo_detections", self._on_yolo_detections, 10),
             (String, "/store/vlm_inspection_debug", self._on_vlm_debug, 10),

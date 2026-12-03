@@ -111,6 +111,8 @@ def test_e2e_1_normal_order() -> None:
     assert trace.executed_actions[1].product_category == "postick"
     snap = engine.build_ui_snapshot()
     assert set(snap.keys()) == {"mode", "inventory", "disposal_history", "kg_graph", "agent_log"}
+    assert snap["inventory"] == []
+    assert snap["kg_graph"]["stats"]["instance_count"] == 0
 
 
 def test_e2e_2_expired_order_with_alternative() -> None:
@@ -612,3 +614,117 @@ def test_e2e_14_clarification_for_ambiguous_noise_and_followup() -> None:
     assert tr2.needs_clarification is False
     assert [a.action_type for a in tr2.executed_actions] == ["scan_pose", "pick_place", "home"]
     assert "previous_clarification" in calls[1]["messages"][0]["content"]
+
+
+def test_e2e_cluttered_inbound_det0_reuse_and_flip_zone_preserves_occupied_slots() -> None:
+    from store_llm_agent.core.pipeline_engine import load_flip_zone
+
+    kg = KGManager()
+    kg.load_initial_graph(TTL_PATH, CATALOG_PATH, zones_yaml=ZONES_PATH)
+    fsm = ModeFSM()
+    fsm.set_employee_mode(True)
+    tiers = load_display_tiers(ZONES_PATH)
+    domain = ActionDomain(
+        display_tiers=tiers,
+        buffer_slots=load_buffer_slots(ZONES_PATH),
+        zone_bounds=load_zone_bounds(ZONES_PATH),
+        flip_zone=load_flip_zone(ZONES_PATH),
+    )
+
+    inbound_scans = iter([
+        [
+            {
+                "track_id": "det_0", "product_name": "포스틱", "yolo_class": "postick_front",
+                "is_backside": False, "pose_3d_base": [230.0, -485.0, -60.0, 0.0],
+                "depth_layer": 2, "status": "Normal",
+            },
+            {
+                "track_id": "det_1", "product_name": "", "yolo_class": "product_back",
+                "is_backside": True, "pose_3d_base": [150.0, -485.0, -95.0, 0.0],
+                "depth_layer": 1, "status": "NeedsReorientation",
+            },
+        ],
+        # 첫 상품(det_0) 수거 후 남은 상품이 새 스캔에서 동일 ID 'det_0'으로 들어오는 실기 상황 재현
+        [
+            {
+                "track_id": "det_0", "product_name": "", "yolo_class": "product_back",
+                "is_backside": True, "pose_3d_base": [150.0, -485.0, -95.0, 0.0],
+                "depth_layer": 1, "status": "NeedsReorientation",
+            },
+        ],
+        [],
+    ])
+    flip_scans = iter([
+        [{
+            "track_id": "det_0", "product_name": "", "yolo_class": "product_back",
+            "is_backside": True, "pose_3d_base": [250.1, -14.9, 15.0, 0.0],
+            "depth_layer": 1, "status": "NeedsReorientation",
+        }],
+        [{
+            "track_id": "det_0", "product_name": "포스틱", "yolo_class": "postick_front",
+            "is_backside": False, "pose_3d_base": [250.1, -14.9, 15.0, 0.0],
+            "depth_layer": 1, "status": "Normal",
+        }],
+    ])
+
+    placed_display: list[dict] = []
+
+    def exec_fn(step):
+        if step.action_type == "pick_place" and step.dest_pose[0] > 400.0:
+            placed_display.append({
+                "track_id": f"disp_{len(placed_display)}",
+                "product_name": "포스틱",
+                "yolo_class": "postick_front",
+                "is_backside": False,
+                "pose_3d_base": [step.dest_pose[0], step.dest_pose[1], step.dest_pose[2], 90.0],
+                "depth_layer": 1,
+                "status": "Normal",
+            })
+        return True, "OK"
+
+    def scan_fn(zone: str, _run_vlm: bool):
+        if zone == "inbound":
+            return True, "OK", next(inbound_scans, []), _containers_ok()
+        if zone == "flip_zone":
+            return True, "OK", next(flip_scans, []), _containers_ok()
+        # _align_tier_1_postick용 빠른 display 스캔(실제 안착된 포스틱 관측 반환)
+        return True, "OK", list(placed_display), _containers_ok()
+
+    specs = [
+        TaskSpec(
+            intent="inbound",
+            subgoals=[
+                Subgoal(goal_type="front_facing", track_id="det_1", reason="뒷면 반전"),
+                Subgoal(goal_type="on_tier_slot", track_id="det_0", target="tier_1_0", reason="1단 배치"),
+            ],
+        ),
+        TaskSpec(
+            intent="inbound",
+            subgoals=[Subgoal(goal_type="front_facing", track_id="det_0", reason="뒷면 반전")],
+        ),
+        TaskSpec(intent="inbound", subgoals=[]),
+    ]
+
+    eng = StorePipelineEngine(
+        kg_manager=kg,
+        mode_fsm=fsm,
+        llm_parser=_make_mock_parser(OrderConditions(intent="inbound", raw_text="입고 정리해줘")),
+        task_formalizer=_make_mock_formalizer(specs),
+        action_domain=domain,
+        symbolic_planner=SymbolicPlanner(),
+        scan_fn=scan_fn,
+        execute_action_fn=exec_fn,
+        display_tiers=tiers,
+    )
+    tr = eng.handle_command("입고 정리해줘", source="text")
+    assert tr.success is True
+    tier_drops = [
+        tuple(round(v, 1) for v in a.dest_pose[:2])
+        for a in tr.executed_actions
+        if a.action_type == "pick_place" and a.dest_pose[0] > 400.0
+    ]
+    # Flip Zone 작업 공간 확보를 위해 첫 포스틱은 바깥쪽 tier_1_1(459.3, -202.5)에 먼저 채우고,
+    # 두 번째 포스틱은 남은 빈 슬롯 tier_1_0(445.5, -6.2)에 배치되어야 한다.
+    assert tier_drops == [(459.3, -202.5), (445.5, -6.2)]
+    snap = eng.build_ui_snapshot()
+    assert len(snap["inventory"]) == 2
