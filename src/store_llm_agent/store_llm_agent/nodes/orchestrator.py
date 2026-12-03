@@ -170,7 +170,7 @@ class OrchestratorNode(Node):
             self, ExecuteRobotTask, "/store/execute_robot_task", callback_group=self._cb_group
         )
 
-        self.create_timer(2.0, self._publish_health, callback_group=self._cb_group)
+        self.create_timer(1.0, self._publish_health, callback_group=self._cb_group)
         self._publish_mode()
         self._publish_ui_snapshot()
         self.get_logger().info("orchestrator 노드 초기화 완료")
@@ -186,11 +186,33 @@ class OrchestratorNode(Node):
         self._pub_ui.publish(msg)
 
     def _publish_health(self) -> None:
+        prev_mode = self._fsm.mode
+        new_mode = self._fsm.check_employee_timeout()
+        if new_mode != prev_mode:
+            self.get_logger().info(f"모드 자동 전환(유휴 만료): {prev_mode} -> {new_mode}")
+            if new_mode == "CUSTOMER" and self._tts is not None:
+                self._tts.speak_async("직원 모드가 만료되어 직원 인증 대기 상태로 전환되었습니다.")
+            self._publish_mode()
+            self._publish_ui_snapshot()
+        rem = self._fsm.employee_remaining_sec()
+        if (
+            rem is not None
+            and not self._fsm.task_active
+            and 0.0 < rem <= 30.0
+            and self._fsm.employee_timeout_sec >= 30.0
+            and not self._fsm._expiry_warned
+        ):
+            self._fsm._expiry_warned = True
+            warn_msg = f"직원 모드 만료 {int(round(rem))}초 전입니다. 연장하려면 카메라에 조끼를 비춰 주세요."
+            self.get_logger().info(f"[직원 만료 사전 알림] {warn_msg}")
+            if self._tts is not None:
+                self._tts.speak_async(warn_msg)
         msg = NodeHealth()
         msg.node_name = "orchestrator"
         msg.alive = True
         msg.state = "WARN" if self._emergency_stopped else "OK"
-        msg.message = f"mode={self._fsm.mode}"
+        extra = f" rem={rem:.1f} task={'true' if self._fsm.task_active else 'false'}" if rem is not None else ""
+        msg.message = f"mode={self._fsm.mode}{extra}"
         msg.stamp = self.get_clock().now().to_msg()
         self._pub_health.publish(msg)
 
@@ -207,11 +229,17 @@ class OrchestratorNode(Node):
             self._cancel_active_goal("emergency_stop")
 
     def _on_remote_override(self, msg: Bool) -> None:
+        prev_mode = self._fsm.mode
         if msg.data:
             self._fsm.enter_remote()
             self._cancel_active_goal("REMOTE 모드 진입")
         else:
             self._fsm.exit_remote()
+        if self._fsm.mode != prev_mode and self._tts is not None:
+            if self._fsm.mode == "REMOTE":
+                self._tts.speak_async("원격 손 제어 모드가 시작되었습니다.")
+            else:
+                self._tts.speak_async("원격 제어 모드를 종료합니다.")
         self._publish_mode()
         self._publish_ui_snapshot()
 
@@ -231,7 +259,11 @@ class OrchestratorNode(Node):
                 if notice:
                     self.get_logger().info(f"[직원 전환 폐기 안내] {notice}")
                     if self._tts is not None:
-                        self._tts.speak_async(notice)
+                        self._tts.speak_async(f"직원 모드로 전환되었습니다. {notice}")
+                elif self._tts is not None:
+                    self._tts.speak_async("직원 조끼가 인증되어 직원 모드로 전환되었습니다.")
+            elif new_mode == "CUSTOMER" and self._tts is not None:
+                self._tts.speak_async("직원 모드가 만료되어 직원 인증 대기 상태로 전환되었습니다.")
             self._publish_mode()
             self._publish_ui_snapshot()
 
@@ -271,8 +303,20 @@ class OrchestratorNode(Node):
                 self._last_busy_tts_ts = now
                 self._tts.speak_async("현재 이전 작업을 진행 중입니다. 완료 후 다시 말씀해 주세요.")
             return
+        started_in_employee = self._fsm.mode == "EMPLOYEE"
+        if started_in_employee:
+            # 만료 직전에 지시된 직원 명령(폐기·입고·검수 등)이 LLM 의도 파싱 도중 만료로 끊기지 않도록 즉시 보호한다.
+            self._fsm.set_task_active(True)
         try:
             self._publish_voice_state("processing", source=source, text=text)
+            if self._tts is not None and "담배" not in text:
+                low_txt = text.replace(" ", "")
+                if any(k in low_txt for k in ("입고", "정리")):
+                    self._tts.speak_async("네, 입고 상품 정리를 시작합니다.")
+                elif any(k in low_txt for k in ("폐기", "유통기한", "검수", "검사")):
+                    self._tts.speak_async("네, 매대 검수 및 폐기 확인을 시작합니다.")
+                elif any(k in low_txt for k in ("빼빼로", "포스틱", "토마토", "주스", "음료", "과자", "줘", "주세요", "주문")):
+                    self._tts.speak_async("네, 요청하신 상품을 확인하고 준비하겠습니다.")
             trace = self._engine.handle_command(text, source=source)
             self.get_logger().info(
                 f"명령 처리 종료: success={trace.success}, actions={[a.action_type for a in trace.executed_actions]}, msg={trace.message}"
@@ -286,6 +330,8 @@ class OrchestratorNode(Node):
             self._publish_voice_state("error", source=source, text=text, message=str(exc))
             raise
         finally:
+            if started_in_employee or self._fsm.task_active:
+                self._fsm.set_task_active(False)
             self._cmd_lock.release()
 
     def _call_scan_workspace(self, zone: str, run_vlm: bool) -> tuple[bool, str, list[Any], list[Any]]:

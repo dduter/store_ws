@@ -68,7 +68,8 @@ teleop:
   px_to_mm_scale: 0.25
   max_step_mm: 15.0
   min_move_mm: 1.0
-  control_rate_hz: 10.0
-  gripper_open_width_mm: 90.0
-  gripper_close_width_mm: 20.0
-  gripper_force_n: 18.0
+  control_rate_hz: 20.0
+  # 빈 담뱃갑(가로 55mm×세로 88mm×두께 22.5mm) 눕혀진 상태 파손 방지를 위해 RG2 최소 힘(3.0N) 및 80->46mm 완만 파지 폭 사용
+  gripper_open_width_mm: 80.0
+  gripper_close_width_mm: 46.0
+  gripper_force_n: 3.0

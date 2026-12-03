@@ -135,9 +135,10 @@ def test_lower_box_descent_and_desk_boundary(rig, zoned_workspace, monkeypatch):
 def test_gripper_debounce_closes_and_opens(rig):
     node, clock, _ = rig
     assert verify(node).granted
+    assert node._force == pytest.approx(3.0)
     for now, closed, width in [
-        (0.0, True, 110), (0.49, True, 110), (0.5, True, 20),
-        (0.6, False, 20), (1.09, False, 20), (1.1, False, 90),
+        (0.0, True, 110), (0.49, True, 110), (0.5, True, 46),
+        (0.6, False, 46), (1.09, False, 46), (1.1, False, 80),
     ]:
         clock.now = now
         send(node, gripper_closed=closed)
@@ -392,3 +393,57 @@ def test_edge_pan_xy_and_finger_z_mode():
         make_hand(0.1, 0.9, (8, 12)), 640, 480, prev_gripper_closed=False,
     )
     assert hud["mode"] == "Z" and cmd["dz_px"] < -15.0 and cmd["gripper_closed"] is False
+
+
+def test_real_remote_cigarette_safety_envelope_and_bag_drop(rig, monkeypatch):
+    from conftest import REPO_CONFIG
+
+    node, _, _ = rig
+    real_guard = SafetyGuard(REPO_CONFIG / "workspace_zones.yaml")
+    monkeypatch.setattr(node, "_guard", real_guard)
+    assert verify(node).granted
+
+    # 1) 1단 포스틱 구역(445.5, -6.2) 담배 픽업 허용 + 두산 작업대 하한(8.0mm) 충돌 방지
+    node._robot.set_simulated_reference_pose([445.5, -6.2, 12.0, 0.0, 180.0, 0.0])
+    send(node, dz_px=-1000)
+    node._control_tick()
+    wb_pose = node._robot.get_current_pose_4d()
+    assert wb_pose[2] == pytest.approx(8.001, abs=0.01)
+
+    # 2) 진열대 2단(+X >= 525mm) 진입 차단
+    node._robot.set_simulated_reference_pose([520.0, -6.2, 120.0, 0.0, 180.0, 0.0])
+    send(node, dx=1000)
+    node._control_tick()
+    assert node._robot.get_current_pose_4d()[0] <= 525.0
+
+    # 3) 진열대 3단(+Y >= 95mm) 진입 차단
+    node._robot.set_simulated_reference_pose([450.0, 90.0, 180.0, 0.0, 180.0, 0.0])
+    send(node, dy=1000)
+    node._control_tick()
+    assert node._robot.get_current_pose_4d()[1] <= 95.0
+
+    # 4) 로봇 본체(원점 주변 r < 250mm) 진입 차단
+    node._robot.set_simulated_reference_pose([255.0, 0.0, 150.0, 0.0, 180.0, 0.0])
+    send(node, dx=-1000)
+    node._control_tick()
+    p_base = node._robot.get_current_pose_4d()
+    assert hypot(p_base[0], p_base[1]) >= 250.0
+
+    # 5) 입고상자·폐기통 방향(X > 60, Y < -335) 진입 차단
+    node._robot.set_simulated_reference_pose([300.0, -332.0, 100.0, 0.0, 180.0, 0.0])
+    send(node, dy=-1000)
+    node._control_tick()
+    assert node._robot.get_current_pose_4d()[1] >= -335.0
+
+    # 6) 구매쇼핑백(-69.8, -477.4) 구역 진입 및 투하 높이(-40 ~ -45mm) 하강 허용
+    node._robot.set_simulated_reference_pose([-69.8, -477.4, -35.0, 0.0, 180.0, 0.0])
+    send(node, dz_px=-1000)
+    node._control_tick()
+    bag_pose = node._robot.get_current_pose_4d()
+    assert bag_pose[2] == pytest.approx(-44.999, abs=0.01)
+
+    # 7) 쇼핑백 내부 저고도(-45mm)에서 위로 들어올리지 않고 작업대 턱(Y > -335)으로 직진 시도 시 충돌 차단
+    node._robot.set_simulated_reference_pose([-69.8, -338.0, -35.0, 0.0, 180.0, 0.0])
+    send(node, dy=1000)
+    node._control_tick()
+    assert node._robot.get_current_pose_4d()[1] <= -335.0

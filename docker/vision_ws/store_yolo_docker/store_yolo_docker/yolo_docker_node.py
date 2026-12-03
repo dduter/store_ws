@@ -9,12 +9,12 @@ from cv_bridge import CvBridge
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
-from std_msgs.msg import Bool, String
+from std_msgs.msg import String
 from ultralytics import YOLO
 
 
 class YoloDockerNode(Node):
-    """한 프로세스에서 상품과 조끼를 검출한다."""
+    """한 프로세스에서 상품(D435i)과 직원 조끼(웹캠)를 검출한다."""
 
     def __init__(self) -> None:
         super().__init__('yolo_docker_node')
@@ -22,10 +22,6 @@ class YoloDockerNode(Node):
         self.declare_parameter('conf_threshold', 0.40)
         self.declare_parameter('vest_weights_path', '/config/weights/vest.pt')
         self.declare_parameter('vest_conf_threshold', 0.70)
-        self._d435i_vest_estop_enabled = self.declare_parameter('d435i_vest_estop_enabled', False).value
-        self._d435i_vest_conf_threshold = self.declare_parameter('d435i_vest_conf_threshold', 0.85).value
-        self._d435i_vest_min_frames = int(self.declare_parameter('d435i_vest_min_frames', 3).value)
-        self._d435i_vest_hit_streak = 0
 
         weights_path = self.get_parameter('weights_path').get_parameter_value().string_value
         self.conf_threshold = (
@@ -39,7 +35,6 @@ class YoloDockerNode(Node):
         vest_weights_path = self.get_parameter('vest_weights_path').value
         self.vest_model = self._load_model(vest_weights_path, '조끼', optional=True)
 
-        self.estop_pub = self.create_publisher(Bool, '/store/emergency_stop', 10)
         self.det_pub = self.create_publisher(String, '/store/yolo_detections', 10)
         self.vest_pub = self.create_publisher(String, '/store/vision/vest_detected', 10)
         self.health_pub = self.create_publisher(String, '/store/node_health_raw', 10)
@@ -87,64 +82,20 @@ class YoloDockerNode(Node):
             angle += 180.0
         return round(float(angle), 2)
 
-    def _has_workspace_vest(self, model, result) -> bool:
-        if result.boxes is None:
-            return False
-        frame_shape = getattr(result, 'orig_shape', None)
-        h = int(frame_shape[0]) if frame_shape is not None and len(frame_shape) >= 2 else 0
-        w = int(frame_shape[1]) if frame_shape is not None and len(frame_shape) >= 2 else 0
-        for box in result.boxes:
-            name = str(model.names.get(int(box.cls[0].item()), '')).strip().lower()
-            conf = float(box.conf[0].item())
-            if name not in ('vest', 'fluorescent_vest') or conf < self._d435i_vest_conf_threshold:
-                continue
-            if h >= 240 and w >= 240 and getattr(box, 'xyxy', None) is not None:
-                x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
-                area_ratio = max(0.0, (x2 - x1) * (y2 - y1)) / float(w * h)
-                # 그리퍼 노란 패드(화면 하단 끝) 또는 작은 노란 배경 조각 오탐 제외
-                if y1 >= 0.82 * h or area_ratio < 0.025:
-                    continue
-            return True
-        return False
-
     def on_color_image(self, msg: Image) -> None:
-        enabled = self._d435i_vest_estop_enabled
-        if self.model is None and (not enabled or self.vest_model is None):
+        if self.model is None:
             return
         try:
             frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
         except Exception as exc:
             self.get_logger().warning(f'D435i 이미지 변환 실패: {exc}')
             return
-        res = None
-        vest_detected = False
         try:
-            if self.model is not None:
-                threshold = min(self.conf_threshold, self._d435i_vest_conf_threshold) if enabled else self.conf_threshold
-                results = self.model.predict(frame, conf=threshold, device=self.device, verbose=False)
-                if results:
-                    res = results[0]
-                    vest_detected = enabled and self._has_workspace_vest(self.model, res)
-            if enabled and not vest_detected and self.vest_model is not None:
-                vest_results = self.vest_model.predict(
-                    frame, conf=self._d435i_vest_conf_threshold, device=self.device, verbose=False,
-                )
-                if vest_results:
-                    vest_detected = self._has_workspace_vest(self.vest_model, vest_results[0])
+            results = self.model.predict(frame, conf=self.conf_threshold, device=self.device, verbose=False)
+            res = results[0] if results else None
         except Exception as exc:
             self.get_logger().warning(f'D435i YOLO 추론 실패: {exc}')
             return
-        min_frames = int(getattr(self, '_d435i_vest_min_frames', 1))
-        if vest_detected:
-            streak = int(getattr(self, '_d435i_vest_hit_streak', 0)) + 1
-            self._d435i_vest_hit_streak = streak
-            if streak >= min_frames:
-                self.estop_pub.publish(Bool(data=True))
-                self.get_logger().warning(
-                    f'D435i 작업공간에서 조끼를 연속 {streak}프레임 감지해 비상 정지를 요청합니다.'
-                )
-        else:
-            self._d435i_vest_hit_streak = 0
         if res is None:
             return
         h, w = frame.shape[:2]

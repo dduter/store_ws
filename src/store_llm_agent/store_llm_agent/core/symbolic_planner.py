@@ -277,7 +277,7 @@ class SymbolicPlanner:
                     and other.location == "inbound_box"
                     and other.pose_valid
                     and other.depth_layer > prod.depth_layer
-                    and ((other.pose[0] - px) ** 2 + (other.pose[1] - py) ** 2) ** 0.5 <= 85.0
+                    and ((other.pose[0] - px) ** 2 + (other.pose[1] - py) ** 2) ** 0.5 <= 120.0
                     for other in state.products
                 ))
                 if has_bounds:
@@ -290,12 +290,15 @@ class SymbolicPlanner:
                     near_wall = int(wall_clear < 65.0)
                 z_bucket = -int(round(pz / 25.0))
             is_postick = int(
-                prod.execution_category == "postick"
-                or prod.robot_product_key == "postick"
-                or "postick" in prod.yolo_class.lower()
-                or "포스틱" in prod.name
+                domain.flip_zone_pose is not None
+                and (
+                    prod.execution_category == "postick"
+                    or prod.robot_product_key == "postick"
+                    or "postick" in prod.yolo_class.lower()
+                    or "포스틱" in prod.name
+                )
             )
-            return (2, is_covered, -int(prod.depth_layer), is_postick, near_wall, z_bucket, idx)
+            return (2, is_covered, is_postick, -int(prod.depth_layer), near_wall, z_bucket, idx)
 
         inbound_count = sum(
             1 for sg in subgoals

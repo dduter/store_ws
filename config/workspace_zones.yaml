@@ -22,6 +22,22 @@ safety:
     - -620.0
     - -335.0
     z_min_mm: -105.0
+  remote_safety:
+    x_min_mm: -160.0
+    x_max_mm: 525.0
+    y_min_mm: -580.0
+    y_max_mm: 95.0
+    min_radial_mm: 250.0
+    workbench_y_min_mm: -335.0
+    workbench_z_min_mm: 8.0
+    bag_corridor_x_max_mm: 60.0
+    bag_drop_x_range:
+    - -160.0
+    - 20.0
+    bag_drop_y_range:
+    - -580.0
+    - -335.0
+    bag_drop_z_min_mm: -45.0
   safe_transit_z_mm: 125.0
   approach_offset_z_mm: 80.0
   j6_min_deg: -170.0

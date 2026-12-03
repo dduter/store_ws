@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 from typing import Any
@@ -138,26 +139,43 @@ class SpeechTTS:
             with self._lock:
                 try:
                     self.speak(text)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[SpeechTTS] 음성 재생 실패: {exc}", file=sys.stderr, flush=True)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        # 노드 종료 직전 발화도 끊기지 않도록 non-daemon 스레드로 짧게 마무리한다.
+        threading.Thread(target=_worker, daemon=False).start()
 
     @staticmethod
     def _play_audio(audio_path: str | Path, speed: float = 1.0) -> None:
-        """ffplay(배속 적용) → sounddevice(WAV) → paplay → aplay 순으로 재생한다."""
+        """PipeWire/Pulse 환경 호환 ffplay → gst-play-1.0 → pw-play → sounddevice → paplay/aplay 순으로 재생한다."""
         path_str = str(audio_path)
-        try:
-            subprocess.run(
-                [
-                    "ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
-                    "-af", f"atempo={speed}", path_str,
-                ],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            return
-        except Exception:
-            pass
+        env = os.environ.copy()
+        env.setdefault("SDL_VIDEODRIVER", "dummy")
+        for driver in ("pulseaudio", "pipewire", ""):
+            run_env = env.copy()
+            if driver:
+                run_env["SDL_AUDIODRIVER"] = driver
+            try:
+                subprocess.run(
+                    [
+                        "ffplay", "-nodisp", "-autoexit", "-loglevel", "error",
+                        "-af", f"atempo={speed}", path_str,
+                    ],
+                    check=True, env=run_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                return
+            except Exception:
+                continue
+
+        for cmd in (
+            ["gst-play-1.0", "--no-interactive", "--quiet", path_str],
+            ["pw-play", path_str],
+        ):
+            try:
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except Exception:
+                continue
 
         if path_str.endswith(".wav"):
             try:

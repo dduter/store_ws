@@ -178,6 +178,7 @@ class StateStore:
         self._voice_state = {"state": "idle", "source": "", "text": "", "duration_sec": 0.0, "message": ""}
         self._voice_received = None
         self._remote_request = {"active": False, "item": "", "message": "", "requested_at": ""}
+        self._remote_request_stage = "idle"
         self._payload = {
             "inventory": [], "disposal_history": [], "agent_log": [],
             "kg_graph": {"nodes": [], "links": [], "stats": {}},
@@ -295,8 +296,10 @@ class StateStore:
             self._voice_received = monotonic()
             self._version += 1
 
-    def set_remote_request(self, active: bool, item: str = "", message: str = ""):
+    def set_remote_request(self, active: bool, item: str = "", message: str = "", stage: str = ""):
+        resolved_stage = stage if stage in ("idle", "requested", "approved", "completed") else ("requested" if active else "idle")
         with self._lock:
+            self._remote_request_stage = resolved_stage
             self._remote_request = {
                 "active": active,
                 "item": item if active else "",
@@ -324,13 +327,38 @@ class StateStore:
             elif voice["state"] in ("done", "empty", "error") and voice_age is not None and voice_age > 4.0:
                 voice = {"state": "idle", "source": "", "text": "", "duration_sec": 0.0, "message": ""}
             voice["age_sec"] = voice_age
+            orch = health.get("orchestrator")
+            emp_rem = None
+            emp_task = False
+            if (
+                not self._remote_override
+                and self._mode == "EMPLOYEE"
+                and orch
+                and not orch.get("stale")
+            ):
+                msg_str = str(orch.get("message") or "")
+                for token in msg_str.split():
+                    if token.startswith("rem="):
+                        try:
+                            val = float(token[4:])
+                            if math.isfinite(val):
+                                emp_rem = max(0.0, val)
+                        except ValueError:
+                            pass
+                    elif token.startswith("task="):
+                        emp_task = token[5:].lower() == "true"
             return {
                 "vest_status": {
                     **self._vest_status, "age_sec": vest_age,
                     "live": vest_age is not None and vest_age <= self._stale_timeout,
                 },
+                "employee_timer": {
+                    "remaining_sec": emp_rem,
+                    "task_active": emp_task,
+                },
                 "voice_state": voice,
                 "remote_request": dict(self._remote_request),
+                "remote_request_stage": self._remote_request_stage,
                 **deepcopy(self._payload), "version": self._version,
                 "mode": "REMOTE" if self._remote_override else self._mode,
                 "remote_override": self._remote_override,

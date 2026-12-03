@@ -1734,7 +1734,7 @@ def test_lying_drink_from_inbound_box_to_tier_2(node, monkeypatch, category, x, 
     assert result.success, result.error_code
     assert poses["descend"][2] == pytest.approx(pick_z)
     assert poses["transit"] == pytest.approx([x, y, 180.0, 0.0, 180.0, 90.0])
-    assert poses["place"] == pytest.approx([x, y, 125.0, 0.0, 180.0, 90.0])
+    assert poses["place"] == pytest.approx([x, y, 120.0, 0.0, 180.0, 90.0])
     assert poses["retreat"] == poses["transit"]
     assert poses["release"] == poses["place"]
     assert not any(stage.startswith("push_") for stage in poses)
@@ -1742,14 +1742,15 @@ def test_lying_drink_from_inbound_box_to_tier_2(node, monkeypatch, category, x, 
     assert release.call_args_list == [call(95.0, 28.0), call(95.0, 28.0)]
 
 
-@pytest.mark.parametrize(("observation", "push_y", "repick"), [
-    ([652.0, 21.0, 151.0, -85.0], 9.8, (652.0, 21.0, 90.0)),
-    ([650.0, 9.8, 151.0, -55.0], 9.8, (650.0, 9.8, 55.0)),
-    ([690.0, 60.0, 151.0, -90.0], 9.8, (665.0, 44.8, 90.0)),
-    ([], 9.8, None),
-    ([652.0, 21.0, 151.0, float("nan")], 9.8, None),
+@pytest.mark.parametrize(("observation", "push_y", "repick", "push_start_x"), [
+    ([652.0, 21.0, 151.0, -85.0], 9.8, (652.0, 21.0, 90.0), 490.0),
+    ([650.0, 9.8, 151.0, -55.0], 9.8, (650.0, 9.8, 55.0), 490.0),
+    ([595.0, 21.0, 151.0, -75.0], 9.8, (595.0, 21.0, 75.0), 460.0),
+    ([690.0, 60.0, 151.0, -90.0], 9.8, (665.0, 44.8, 90.0), 490.0),
+    ([], 9.8, None, 490.0),
+    ([652.0, 21.0, 151.0, float("nan")], 9.8, None, 490.0),
 ])
-def test_align_drink_from_scan_pose(node, monkeypatch, observation, push_y, repick):
+def test_align_drink_from_scan_pose(node, monkeypatch, observation, push_y, repick, push_start_x):
     from store_robot_control.nodes.mock_robot import find_config_dir
 
     node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
@@ -1785,8 +1786,8 @@ def test_align_drink_from_scan_pose(node, monkeypatch, observation, push_y, repi
     assert steps["push_open"][2] == (95.0, 20.0)
 
     for stage, x, z in [
-        ("push_pre", 490.0, 180.0),
-        ("push_down", 490.0, 145.0),
+        ("push_pre", push_start_x, 180.0),
+        ("push_down", push_start_x, 145.0),
         ("push_forward", 570.0, 145.0),
         ("push_retreat", 570.0, 180.0),
     ]:
@@ -1800,10 +1801,10 @@ def test_align_drink_from_scan_pose(node, monkeypatch, observation, push_y, repi
         ]
         assert steps["repick_down"][0] == pytest.approx([x, y, 130.0, 0.0, 180.0, rz])
         assert steps["repick_pre"][0] == pytest.approx([x, y, 180.0, 0.0, 180.0, rz])
-        assert steps["repick_lift"][0] == pytest.approx([x, y, 150.0, 0.0, 180.0, rz])
-        assert steps["replace_down"][0] == pytest.approx([655.0, 9.8, 130.0, 0.0, 180.0, 90.0])
-        assert steps["replace_pre"][0] == pytest.approx([655.0, 9.8, 150.0, 0.0, 180.0, 90.0])
-        assert steps["replace_retreat"][0] == pytest.approx([655.0, 9.8, 180.0, 0.0, 180.0, 90.0])
+        assert steps["repick_lift"][0] == pytest.approx([x, y, 145.0, 0.0, 180.0, rz])
+        assert steps["replace_down"][0] == pytest.approx([x, 9.8, 130.0, 0.0, 180.0, 90.0])
+        assert steps["replace_pre"][0] == pytest.approx([x, 9.8, 145.0, 0.0, 180.0, 90.0])
+        assert steps["replace_retreat"][0] == pytest.approx([x, 9.8, 180.0, 0.0, 180.0, 90.0])
         assert steps["repick_open"][2] == steps["replace_release"][2] == (95.0, 28.0)
         assert steps["repick_grip"][2] == (47.0, 28.0)
     else:
@@ -2165,3 +2166,167 @@ def test_soft_place_stop_uses_driver_service_without_api_wrapper(monkeypatch):
     assert dsr_node.create_client.call_args.args[1] == "dsr_controller2/motion/move_stop"
     assert client.call_async.call_args.args[0].stop_mode == 1
     spin.assert_called_once_with(dsr_node, future, timeout_sec=1.0)
+
+
+def test_postick_tier1_place_and_align_avoid_tier2_wall(node, monkeypatch):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    monkeypatch.setattr(node, "_guard", SafetyGuard(find_config_dir() / "workspace_zones.yaml"))
+    node._inbound_box = node._guard.zones.get("inbound_box")
+
+    # 1) 입고상자 두산 작업대 근처 포스틱 코너 회피 후 tier_1_1(459.3, -202.5) 배치 시에도
+    #    그리퍼 TCP가 2단 선반 앞벽(X>=490mm)으로 밀리지 않고 로봇 쪽(X<490mm, Z=95mm)에 놓여야 한다.
+    res_place = run_goal(node, GoalHandle(
+        "pick_place",
+        target=[230.9, -486.35, -50.0, 0.0],
+        destination=[459.3, -202.5, 15.0, -90.0],
+        category="postick",
+    ))
+    assert res_place.success
+    assert res_place.final_pose[0] < 490.0
+    assert -285.0 < res_place.final_pose[1] < 65.0
+
+    # 2) tier_1_0 및 tier_1_1에서 align_postick 수행 시에도 항상 2단·3단·입고상자 테두리를 피한 로봇 쪽 코너를 선택한다.
+    orig_linear = node._move_linear
+    visited = []
+    monkeypatch.setattr(node, "_move_linear", lambda p, *a, **kw: (visited.append(list(p)), orig_linear(p, *a, **kw))[1])
+    for slot_xy, obs_xy in (
+        ((445.5, -6.2), (435.0, -18.0)),
+        ((459.3, -202.5), (450.0, -190.0)),
+    ):
+        visited.clear()
+        res_align = run_goal(node, GoalHandle(
+            "align_postick",
+            target=[obs_xy[0], obs_xy[1], 45.0, 75.0],
+            destination=[slot_xy[0], slot_xy[1], 15.0, -90.0],
+            category="postick",
+        ))
+        assert res_align.success
+        assert visited
+        for pose in visited:
+            assert pose[0] < 490.0
+            assert -285.0 < pose[1] < 65.0
+
+
+def test_live_pepero_deep_grasp_soft_flip_place_and_standing_tip(node, monkeypatch):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    monkeypatch.setattr(node, "_guard", SafetyGuard(find_config_dir() / "workspace_zones.yaml"))
+    node._flip_zone = node._guard.zones.get("flip_zone")
+    node._inbound_box = node._guard.zones.get("inbound_box")
+    monkeypatch.setattr(node, "_dry_run", False)
+    monkeypatch.setattr(node, "_check_grip", False)
+    monkeypatch.setattr(node._gripper, "verify_ready", lambda: None, raising=False)
+    monkeypatch.setattr(node._robot, "solve_continuous_ik", lambda p, ref, **kw: list(ref))
+    monkeypatch.setattr(node._robot, "predict_linear_joints", lambda p, reference_joints: list(reference_joints))
+    monkeypatch.setattr(node._robot, "predict_linear_j6", lambda p, **kw: (0.0, 0.0))
+    monkeypatch.setattr(node, "_check_joint_path_fkin", lambda *a, **kw: None)
+
+    stages = {}
+    orig_step = node._step
+
+    def record_step(handle, stage, idx, total, cmd, *args):
+        out = orig_step(handle, stage, idx, total, cmd, *args)
+        stages[stage] = list(node._robot.get_current_pose_6d())
+        return out
+
+    monkeypatch.setattr(node, "_step", record_step)
+
+    # 1) 입고상자 빼빼로 -> Flip Zone 배치: TCP Z=-131.5mm 깊숙한 파지 & Flip Zone Z=+2.0mm 순응 안착
+    res_in = run_goal(node, GoalHandle(
+        "pick_place",
+        target=[250.0, -470.0, -90.0, 0.0],
+        destination=[275.1, 0.1, 15.0, 0.0],
+        category="pepero_almond",
+    ))
+    assert res_in.success, res_in.error_code
+    assert stages["descend"][2] == pytest.approx(-131.5)
+    assert stages["place"][2] == pytest.approx(2.0)
+
+    # 2) Flip Zone 직립 빼빼로(Z=160mm) -> 상단 옆면(Z=105mm) 수평 밀기로 눕히기
+    stages.clear()
+    res_tip = run_goal(node, GoalHandle(
+        "nudge_from_wall",
+        target=[265.0, -45.0, 160.0, 90.0],
+        destination=[275.1, 0.1, 160.0, 0.0],
+        category="pepero_almond",
+    ))
+    assert res_tip.success, res_tip.error_code
+    assert "tip_flat" in stages
+    assert stages["descend"][2] == pytest.approx(105.0)
+    assert stages["tip_flat"][2] == pytest.approx(105.0)
+
+    # 3) 입고상자 벽 밀착 토마토주스(직육면체, Z=-57.05mm): 구르지 않게 정중앙(tx,ty) 평행 슬라이드(5.5N)
+    #    및 빼빼로(종이상자): 세 상품 중 가장 약하게(3.0N, 강성 150, -1.5mm) 끌어오기 검증
+    soft_calls = []
+
+    def fake_soft_place(pose_4d, vel=10.0, acc=10.0, **kw):
+        soft_calls.append((list(pose_4d), kw))
+        node._robot.set_simulated_reference_pose([pose_4d[0], pose_4d[1], pose_4d[2] + 1.5, 0.0, 180.0, pose_4d[3]])
+
+    monkeypatch.setattr(node._robot, "soft_place_linear_4d", fake_soft_place)
+    res_nudge_drink = run_goal(node, GoalHandle(
+        "nudge_from_wall",
+        target=[267.19, -590.88, -57.05, -92.6],
+        destination=[249.15, -538.92, -57.05, -92.6],
+        category="drink_lying",
+    ))
+    assert res_nudge_drink.success, res_nudge_drink.error_code
+    assert len(soft_calls) == 1
+    assert soft_calls[0][0][:2] == pytest.approx([267.19, -590.88])  # 모서리 굴림 없이 윗면 정중앙 슬라이드
+    assert soft_calls[0][0][2] == pytest.approx(-59.05)  # -2.0mm 소프트 목표
+    assert soft_calls[0][1]["force_threshold_n"] == pytest.approx(5.5)
+
+    soft_calls.clear()
+    res_nudge_pepero = run_goal(node, GoalHandle(
+        "nudge_from_wall",
+        target=[240.0, -585.0, -92.0, 0.0],
+        destination=[235.0, -530.0, -92.0, 0.0],
+        category="pepero_almond",
+    ))
+    assert res_nudge_pepero.success, res_nudge_pepero.error_code
+    assert len(soft_calls) == 1
+    assert soft_calls[0][0][2] == pytest.approx(-93.5)  # -1.5mm 최소 깊이
+    assert soft_calls[0][1]["force_threshold_n"] == pytest.approx(3.0)  # 세 상품 중 최소 압력(3.0N)
+    assert soft_calls[0][1]["stiffness_z"] == pytest.approx(150.0)
+
+
+def test_live_lift_slip_aborts_before_transit(node, monkeypatch):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    monkeypatch.setattr(node, "_guard", SafetyGuard(find_config_dir() / "workspace_zones.yaml"))
+    node._flip_zone = node._guard.zones.get("flip_zone")
+    node._inbound_box = node._guard.zones.get("inbound_box")
+    monkeypatch.setattr(node, "_dry_run", False)
+    monkeypatch.setattr(node, "_check_grip", True)
+    monkeypatch.setattr(node._gripper, "verify_ready", lambda: None, raising=False)
+    monkeypatch.setattr(node._robot, "solve_continuous_ik", lambda p, ref, **kw: list(ref))
+    monkeypatch.setattr(node._robot, "predict_linear_joints", lambda p, reference_joints: list(reference_joints))
+    monkeypatch.setattr(node._robot, "predict_linear_j6", lambda p, **kw: (0.0, 0.0))
+    monkeypatch.setattr(node, "_check_joint_path_fkin", lambda *a, **kw: None)
+
+    executed_stages = []
+    orig_step = node._step
+
+    def track_step(handle, stage, idx, total, cmd, *args):
+        executed_stages.append(stage)
+        return orig_step(handle, stage, idx, total, cmd, *args)
+
+    monkeypatch.setattr(node, "_step", track_step)
+    # open_gripper(108.0mm) -> grasp 직후(96.7mm, 모서리 걸림) -> lift 직후(50.0mm, 빠져 닫힘) 재현
+    widths = iter([108.0, 96.7, 50.0])
+    monkeypatch.setattr(node._gripper, "get_width_mm", lambda: next(widths, 50.0), raising=False)
+    monkeypatch.setattr(node._gripper, "is_grip_detected", lambda: True)
+
+    res = run_goal(node, GoalHandle(
+        "pick_place",
+        target=[277.0, -475.0, -40.0, 86.0],
+        destination=[275.1, 0.1, 15.0, 0.0],
+        category="product_back",
+    ))
+    assert not res.success
+    assert res.error_code == "GRASP_FAIL"
+    assert "lift" in executed_stages
+    assert "grasp_fail_release" in executed_stages
+    assert "transit" not in executed_stages
+    assert "place" not in executed_stages

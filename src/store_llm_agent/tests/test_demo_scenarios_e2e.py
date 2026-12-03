@@ -808,3 +808,86 @@ def test_scenario_postick_pepero_and_flip_zone_drop_recover_cleanly(
     assert len(snap["inventory"]) == 2
     assert snap["kg_graph"]["stats"]["instance_count"] == 2
     assert {r["name"] for r in snap["inventory"]} == {"포스틱", "아몬드 빼빼로"}
+
+
+def test_scenario_standing_pepero_in_flip_zone_tips_flat_and_completes(
+    sim_harness: StatefulStoreHarness,
+) -> None:
+    """Flip Zone에 빼빼로가 세로로 직립(Z=160mm)하더라도 자동으로 눕힌 뒤 뒤집어 3단에 정상 진열한다."""
+    h = sim_harness
+    h.fsm.set_employee_mode(True)
+    h.items = [
+        LiveSimItem("b_stand", "아몬드 빼빼로", "pepero_almond_front", [220.0, -500.0, -92.0, 0.0], is_backside=True),
+    ]
+    orig_execute = h.engine._execute_fn
+    stood_up_once = {"done": False}
+
+    def execute_with_standing(step):
+        ok, msg = orig_execute(step)
+        if not ok:
+            return ok, msg
+        if step.action_type == "pick_place" and math.hypot(step.dest_pose[0] - 275.1, step.dest_pose[1] - 0.1) < 40.0 and not stood_up_once["done"]:
+            stood_up_once["done"] = True
+            # Flip Zone 착지 직후 세로로 직립(Z=160mm, product_back 폴백 상태) 재현
+            h.items[0].pose_mm = [265.0, -45.0, 160.0, 90.0]
+        elif step.action_type == "nudge_from_wall" and h.items and h.items[0].pose_mm[2] >= 95.0:
+            # 옆면 밀기(tip_flat)로 평평하게(Z=22mm) 누움
+            h.items[0].pose_mm = [275.1, 0.1, 22.0, 0.0]
+        return ok, msg
+
+    h.engine._execute_fn = execute_with_standing
+    trace = h.run_cmd("입고 정리해줘", OrderConditions(intent="inbound", raw_text="입고 정리해줘"))
+    assert trace.success is True, trace.message
+    assert any("[FLIP_STANDING_TIP]" in lg for lg in trace.logs)
+    snap = h.engine.build_ui_snapshot()
+    assert len(snap["inventory"]) == 1
+    assert snap["inventory"][0]["name"] == "아몬드 빼빼로"
+
+
+def test_scenario_lost_flip_zone_item_reports_incomplete_not_false_success(
+    sim_harness: StatefulStoreHarness,
+) -> None:
+    """Flip Zone 이송 중 작업대 밖으로 완전히 이탈해 미검출된 경우 거짓 완료(success=True) 대신 미완료를 보고한다."""
+    h = sim_harness
+    h.fsm.set_employee_mode(True)
+    h.items = [
+        LiveSimItem("b_lost", "아몬드 빼빼로", "pepero_almond_front", [220.0, -500.0, -92.0, 0.0], is_backside=True),
+    ]
+    orig_execute = h.engine._execute_fn
+
+    def execute_vanish_on_flip(step):
+        if step.action_type == "pick_place" and math.hypot(step.dest_pose[0] - 275.1, step.dest_pose[1] - 0.1) < 40.0:
+            h.items.clear()  # 입고상자와 Flip Zone 모두에서 사라짐
+            return True, "OK"
+        return orig_execute(step)
+
+    h.engine._execute_fn = execute_vanish_on_flip
+    trace = h.run_cmd("입고 정리해줘", OrderConditions(intent="inbound", raw_text="입고 정리해줘"))
+    assert trace.success is False
+    assert any("[INCOMPLETE_FLIP_DROP]" in lg for lg in trace.logs)
+
+
+def test_scenario_stacked_cross_and_uncovered_nonpostick_before_postick_tier1_1(
+    sim_harness: StatefulStoreHarness,
+) -> None:
+    """포스틱이 2층에 있어도 옆에 노출된 비포스틱(토마토주스)을 먼저 끝내고, 포스틱은 tier_1_1부터 채운다."""
+    h = sim_harness
+    h.fsm.set_employee_mode(True)
+    h.items = [
+        # 빼빼로 위에 포스틱이 2층으로 덮여 있고, 옆에는 아무것도 덮이지 않은 토마토주스(1층)가 있는 상황
+        LiveSimItem("b_under", "아몬드 빼빼로", "pepero_almond_front", [150.0, -520.0, -92.0, 0.0], is_backside=True, depth_layer=1),
+        LiveSimItem("p_cover", "포스틱", "postick_front", [155.0, -515.0, -35.0, 0.0], is_backside=False, depth_layer=2),
+        LiveSimItem("d_free", "토마토주스", "drink_front", [340.0, -470.0, -55.0, 90.0], is_backside=False, depth_layer=1),
+    ]
+    trace = h.run_cmd("입고 정리해줘", OrderConditions(intent="inbound", raw_text="입고 정리해줘"))
+    assert trace.success is True, trace.message
+    shelf_picks = [
+        a for a in trace.executed_actions
+        if a.action_type == "pick_place" and a.dest_pose[0] > 400.0
+    ]
+    assert len(shelf_picks) == 3
+    # 1순위: 노출된 토마토주스(tier_2) -> 2순위: 빼빼로를 덮고 있는 포스틱(tier_1_1, Flip Zone 앞 tier_1_0 비움!) -> 3순위: 빼빼로(tier_3)
+    assert shelf_picks[0].product_category in ("drink", "drink_lying")
+    assert shelf_picks[1].product_category == "postick"
+    assert shelf_picks[1].dest_pose[:2] == pytest.approx(h.tiers["tier_1"][1][:2])
+    assert shelf_picks[2].product_category == "pepero_almond"

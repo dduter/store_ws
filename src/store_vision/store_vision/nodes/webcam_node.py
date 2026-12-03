@@ -1,4 +1,5 @@
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 
 import cv2
@@ -38,6 +39,45 @@ def resolve_webcam_source(
     return camera_index
 
 
+def _iter_non_realsense_video_devices(primary: int | str) -> list[int | str]:
+    """primary 후보 뒤에 RealSense·IPU6 raw 서브디바이스를 제외한 V4L2 캡처 장치를 후순위로 추가한다."""
+    candidates: list[int | str] = []
+    sys_v4l = Path('/sys/class/video4linux')
+    primary_is_realsense = False
+    if isinstance(primary, int) and (sys_v4l / f'video{primary}' / 'name').is_file():
+        pname = (sys_v4l / f'video{primary}' / 'name').read_text(encoding='utf-8', errors='ignore').lower()
+        if 'realsense' in pname or 'ipu6 isys' in pname:
+            primary_is_realsense = True
+    if not primary_is_realsense:
+        candidates.append(primary)
+
+    if _BY_ID_DIR.is_dir():
+        for entry in sorted(_BY_ID_DIR.glob('*video-index0')):
+            low = entry.name.lower()
+            if 'realsense' in low:
+                continue
+            path_str = str(entry)
+            if path_str not in candidates:
+                candidates.append(path_str)
+
+    if sys_v4l.is_dir():
+        for dev_dir in sorted(sys_v4l.glob('video*'), key=lambda p: int(p.name[5:]) if p.name[5:].isdigit() else 999):
+            name_file = dev_dir / 'name'
+            idx_file = dev_dir / 'index'
+            dev_name = name_file.read_text(encoding='utf-8', errors='ignore').strip().lower() if name_file.is_file() else ''
+            sub_idx = idx_file.read_text(encoding='utf-8', errors='ignore').strip() if idx_file.is_file() else '0'
+            if sub_idx != '0' or 'realsense' in dev_name or 'ipu6 isys' in dev_name or 'metadata' in dev_name:
+                continue
+            dev_num = int(dev_dir.name[5:]) if dev_dir.name[5:].isdigit() else None
+            cand: int | str = dev_num if dev_num is not None else f'/dev/{dev_dir.name}'
+            if cand not in candidates:
+                candidates.append(cand)
+
+    if primary not in candidates:
+        candidates.append(primary)
+    return candidates
+
+
 class WebcamNode(Node):
     """조끼 검출용 USB 영상 발행과 원격 모드의 카메라 인계를 담당한다."""
 
@@ -45,7 +85,8 @@ class WebcamNode(Node):
         super().__init__('webcam_node')
         self.declare_parameters('', [
             ('camera_index', 0), ('device_path', ''), ('width', 640), ('height', 480),
-            ('fps', 15.0), ('mock_mode', False), ('heartbeat_period_sec', 2.0),
+            ('fps', 24.0), ('mirror', True), ('release_on_remote', False),
+            ('mock_mode', False), ('heartbeat_period_sec', 2.0),
         ])
         param = self.get_parameter
         self._camera_index = param('camera_index').value
@@ -54,8 +95,11 @@ class WebcamNode(Node):
         self._width = param('width').value
         self._height = param('height').value
         self._fps = param('fps').value
+        self._mirror = bool(param('mirror').value)
+        self._release_on_remote = bool(param('release_on_remote').value)
         self._mock = param('mock_mode').value
         self._mock_frame = np.zeros((self._height, self._width, 3), dtype=np.uint8) if self._mock else None
+        self._cap_lock = Lock()
         self._capture = None
         self._mode = ''
         self._override = False
@@ -74,7 +118,7 @@ class WebcamNode(Node):
 
     @property
     def _remote(self) -> bool:
-        return self._override or self._mode == 'REMOTE'
+        return self._release_on_remote and (self._override or self._mode == 'REMOTE')
 
     def on_mode_state(self, msg: String) -> None:
         was_remote = self._remote
@@ -88,9 +132,12 @@ class WebcamNode(Node):
 
     def _update_capture(self, was_remote: bool) -> None:
         if self._remote:
-            self._release_capture()
+            with self._cap_lock:
+                self._release_capture()
+            self.publish_heartbeat()
         elif was_remote:
-            self._retry_at = 0.0
+            # 브라우저 getUserMedia 트랙 종료 직후 V4L2 드라이버가 장치를 완전히 놓을 시간을 확보한다.
+            self._retry_at = monotonic() + 0.5
 
     def _release_capture(self) -> None:
         if self._capture is not None:
@@ -102,25 +149,37 @@ class WebcamNode(Node):
             return
         frame = self._mock_frame
         if not self._mock:
-            if self._capture is None:
-                if monotonic() < self._retry_at:
+            with self._cap_lock:
+                if self._remote:
                     return
-                self._retry_at = monotonic() + 1.0
-                source = resolve_webcam_source(self._camera_index, self._device_path)
-                self._active_source = source
-                capture = cv2.VideoCapture(source)
-                if not capture.isOpened():
-                    capture.release()
+                if self._capture is None:
+                    if monotonic() < self._retry_at:
+                        return
+                    self._retry_at = monotonic() + 1.0
+                    primary = resolve_webcam_source(self._camera_index, self._device_path)
+                    candidates = [primary] if (self._device_path or '').strip() else _iter_non_realsense_video_devices(primary)
+                    opened_cap = None
+                    for source in candidates:
+                        self._active_source = source
+                        capture = cv2.VideoCapture(source)
+                        if capture.isOpened():
+                            opened_cap = capture
+                            break
+                        capture.release()
+                    if opened_cap is None:
+                        return
+                    self._capture = opened_cap
+                    opened_cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._width)
+                    opened_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._height)
+                    opened_cap.set(cv2.CAP_PROP_FPS, self._fps)
+                ok, frame = self._capture.read()
+                if not ok:
+                    self._release_capture()
+                    self._retry_at = monotonic() + 1.0
                     return
-                self._capture = capture
-                capture.set(cv2.CAP_PROP_FRAME_WIDTH, self._width)
-                capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self._height)
-                capture.set(cv2.CAP_PROP_FPS, self._fps)
-            ok, frame = self._capture.read()
-            if not ok:
-                self._release_capture()
-                self._retry_at = monotonic() + 1.0
-                return
+
+        if self._mirror and frame is not None:
+            frame = cv2.flip(frame, 1)
 
         stamp = self.get_clock().now().to_msg()
         self.image_pub.publish(numpy_to_image_msg(frame, 'bgr8', stamp, 'webcam_optical_frame'))
@@ -140,7 +199,8 @@ class WebcamNode(Node):
         ))
 
     def destroy_node(self):
-        self._release_capture()
+        with self._cap_lock:
+            self._release_capture()
         return super().destroy_node()
 
 

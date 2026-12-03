@@ -37,6 +37,7 @@ class ModeFSM:
         self._consecutive_vest_frames: int = 0
         self._last_vest_seen_time: float | None = None
         self._task_active: bool = False
+        self._expiry_warned: bool = False
 
     @property
     def mode(self) -> str:
@@ -50,8 +51,19 @@ class ModeFSM:
         """현재 로봇/작업 수행 중 여부를 설정한다. 작업 종료 시 타임아웃 기준 시각을 갱신한다."""
         ts = time.monotonic() if now is None else now
         self._task_active = active
-        if not active and self._mode == MODE_EMPLOYEE:
-            self._last_vest_seen_time = ts
+        if self._mode == MODE_EMPLOYEE:
+            self._expiry_warned = False
+            if not active:
+                self._last_vest_seen_time = ts
+
+    def employee_remaining_sec(self, now: float | None = None) -> float | None:
+        """EMPLOYEE 모드에서 만료까지 남은 시간(초)을 반환한다. 작업 수행 중에는 만료 카운트다운을 멈춘다."""
+        if self._mode != MODE_EMPLOYEE:
+            return None
+        if self._task_active or self._last_vest_seen_time is None:
+            return float(self.employee_timeout_sec)
+        ts = time.monotonic() if now is None else now
+        return max(0.0, float(self.employee_timeout_sec) - (ts - self._last_vest_seen_time))
 
     def update_vest_detection(
         self,
@@ -69,12 +81,18 @@ class ModeFSM:
         if is_valid_vest:
             self._consecutive_vest_frames += 1
             self._last_vest_seen_time = ts
+            self._expiry_warned = False
             if self._consecutive_vest_frames >= self.required_vest_frames:
                 self._mode = MODE_EMPLOYEE
             return self._mode
 
         # 미감지 또는 신뢰도 미달
         self._consecutive_vest_frames = 0
+        return self.check_employee_timeout(now=ts)
+
+    def check_employee_timeout(self, now: float | None = None) -> str:
+        """새 조끼 프레임이 들어오지 않더라도 직원 모드 유휴 시간이 만료되었는지 검사한다."""
+        ts = time.monotonic() if now is None else now
         if (
             self._mode == MODE_EMPLOYEE
             and not self._task_active
@@ -82,7 +100,9 @@ class ModeFSM:
             and (ts - self._last_vest_seen_time) >= self.employee_timeout_sec
         ):
             self._mode = MODE_CUSTOMER
+            self._consecutive_vest_frames = 0
             self._last_vest_seen_time = None
+            self._expiry_warned = False
 
         return self._mode
 
@@ -91,6 +111,7 @@ class ModeFSM:
         self._mode = MODE_EMPLOYEE if enabled else MODE_CUSTOMER
         self._consecutive_vest_frames = self.required_vest_frames if enabled else 0
         self._last_vest_seen_time = time.monotonic() if enabled else None
+        self._expiry_warned = False
         return self._mode
 
     def enter_remote(self) -> str:

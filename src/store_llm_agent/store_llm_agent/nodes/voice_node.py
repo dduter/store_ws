@@ -14,6 +14,30 @@ from store_interfaces.msg import NodeHealth
 from store_llm_agent.core.voice_stt import DEFAULT_MODEL_PATH, WakeWordDetector, WhisperSTT
 
 
+_WHISPER_SILENCE_HALLUCINATIONS = (
+    "시청해 주셔서 감사합니다",
+    "시청해주셔서 감사합니다",
+    "구독과 좋아요",
+    "알림 설정",
+    "자막 제공",
+    "mbc 뉴스",
+    "kbs 뉴스",
+    "sbs 뉴스",
+    "뉴스 김",
+    "감사합니다.",
+    "고맙습니다.",
+)
+
+
+def _is_whisper_hallucination(text: str) -> bool:
+    norm = (text or "").strip().lower()
+    if not norm:
+        return True
+    if norm in ("감사합니다.", "감사합니다", "고맙습니다.", "고맙습니다", "네.", "음"):
+        return True
+    return any(phrase in norm for phrase in _WHISPER_SILENCE_HALLUCINATIONS[:-2])
+
+
 class VoiceNode(Node):
     """호출어(openWakeWord) 및 PTT 트리거 기반 음성 인식 노드."""
 
@@ -129,11 +153,13 @@ class VoiceNode(Node):
                 on_record_done=lambda _sec: self._publish_voice_state("transcribing", source=source)
             )
             cleaned = (text or "").strip()
-            if cleaned:
+            if cleaned and not _is_whisper_hallucination(cleaned):
                 # 인식 직후 processing 상태를 먼저 표시해 오케스트레이터 실행 중 UI가 처리중을 유지하게 한다.
                 self._publish_voice_state("processing", source=source, text=cleaned)
                 self._publish_transcript(cleaned, source=source)
             else:
+                if cleaned:
+                    self.get_logger().info(f"무음 환각 문구 무시({source}): {cleaned}")
                 seq = self._publish_voice_state("empty", source=source)
                 self._schedule_idle(seq, 1.8)
         except Exception as exc:

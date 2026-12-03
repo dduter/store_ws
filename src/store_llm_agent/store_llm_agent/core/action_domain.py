@@ -262,12 +262,13 @@ class ActionDomain:
             return "unknown"
 
         x, y, z, _ = pose
-        # 0) 고정 Flip Zone 근접 확인 (180° 반전 시 +Y/+X 착지 이동 수용, Z<130mm 조건으로 3단 진열대와 분리)
+        # 0) 고정 Flip Zone 근접 확인 (180° 반전 시 +Y/+X 착지 이동 및 진열대 밖 X<340 세워진 상자 Z<185mm 수용)
         if self.flip_zone_pose is not None:
             dx_fz = x - self.flip_zone_pose[0]
             dy_fz = y - self.flip_zone_pose[1]
             if (
                 math.hypot(dx_fz, dy_fz) <= 95.0
+                or (x < 340.0 and -130.0 <= dx_fz <= 75.0 and -115.0 <= dy_fz <= 115.0 and z < 185.0)
                 or (-130.0 <= dx_fz <= 135.0 and -100.0 <= dy_fz <= 260.0 and z < 130.0)
             ):
                 return "flip_zone"

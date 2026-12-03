@@ -10,11 +10,12 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallb
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image, JointState
 from std_msgs.msg import Bool, String
 from store_interfaces.msg import NodeHealth
 from store_interfaces.srv import VerifyRemoteKey
 
+from .core.pointcloud_builder import PointCloudBuffer, extract_joint_angles_rad
 from .core.state_store import (
     FrameBuffer,
     StateStore,
@@ -52,6 +53,7 @@ class WebUiNode(Node):
         self._scheme = "https" if (ssl_certfile and ssl_keyfile) else "http"
         self._state = StateStore(stale_timeout)
         self._frames = FrameBuffer()
+        self._pointcloud = PointCloudBuffer()
         self._vest_boxes = []
         self._vest_boxes_at = 0.0
         self._yolo_boxes = []
@@ -81,6 +83,7 @@ class WebUiNode(Node):
             (String, "/store/vision/vest_detected", self._on_vest_detected, 10),
             (String, "/store/yolo_detections", self._on_yolo_detections, 10),
             (String, "/store/vlm_inspection_debug", self._on_vlm_debug, 10),
+            (String, "/store/vision/grasp_3d_markers", lambda msg: self._pointcloud.update_markers(msg.data), 10),
             (NodeHealth, "/store/node_health", self._on_health, 10),
             (String, "/store/mode/state", lambda msg: self._state.set_mode(msg.data), 10),
             (Bool, "/store/mode/remote_override",
@@ -96,10 +99,44 @@ class WebUiNode(Node):
                 Image, topic, lambda msg, camera=name: self._on_image(camera, msg),
                 image_qos, callback_group=MutuallyExclusiveCallbackGroup(),
             )
+        self.create_subscription(
+            Image,
+            "/camera/aligned_depth_to_color/image_raw",
+            self._on_depth_image,
+            image_qos,
+            callback_group=MutuallyExclusiveCallbackGroup(),
+        )
+        self.create_subscription(
+            CameraInfo,
+            "/camera/color/camera_info",
+            self._on_camera_info,
+            image_qos,
+            callback_group=self._callbacks,
+        )
+        for j_topic in ("/dsr01/joint_states", "/joint_states"):
+            self.create_subscription(
+                JointState,
+                j_topic,
+                self._on_joint_states,
+                image_qos,
+                callback_group=self._callbacks,
+            )
+        for g_topic in ("/onrobot_joint_states", "/gripper_joint_states"):
+            self.create_subscription(
+                JointState,
+                g_topic,
+                self._on_gripper_joint_states,
+                image_qos,
+                callback_group=self._callbacks,
+            )
         self.create_timer(heartbeat_period, self._heartbeat, callback_group=self._callbacks)
 
         app = create_app(
-            self._state, self, self._frames, allow_vest_simulation=allow_vest_sim,
+            self._state,
+            self,
+            self._frames,
+            allow_vest_simulation=allow_vest_sim,
+            pointcloud_buffer=self._pointcloud,
         )
         uvicorn_kwargs = {
             "host": self._host,
@@ -143,6 +180,17 @@ class WebUiNode(Node):
     def _on_image(self, name, msg):
         now = monotonic()
         if name == "realsense":
+            if self._state.remote_override:
+                # 원격 담배 판매 시 지연이 전혀 없도록 박스 합성·중복 인코딩 없이 즉시 원본 프레임을 송출한다.
+                fast_jpeg = ros_image_to_jpeg(
+                    msg.width, msg.height, msg.encoding, msg.data, self._max_width,
+                    self._jpeg_quality, step=msg.step, boxes=None,
+                )
+                if fast_jpeg is not None:
+                    self._frames.update("realsense", fast_jpeg)
+                    self._frames.update("realsense_customer", fast_jpeg)
+                return
+            self._pointcloud.update_color_ros(msg.width, msg.height, msg.encoding, msg.data, step=msg.step)
             yolo_boxes = self._yolo_boxes if (now - self._yolo_boxes_at) <= 2.0 else []
             customer_jpeg = ros_image_to_jpeg(
                 msg.width, msg.height, msg.encoding, msg.data, self._max_width,
@@ -162,7 +210,11 @@ class WebUiNode(Node):
             elif customer_jpeg is not None:
                 self._frames.update("realsense", customer_jpeg)
             return
-        boxes = self._vest_boxes if (name == "webcam" and (now - self._vest_boxes_at) <= 1.5) else None
+        boxes = (
+            self._vest_boxes
+            if (name == "webcam" and not self._state.remote_override and (now - self._vest_boxes_at) <= 1.5)
+            else None
+        )
         jpeg = ros_image_to_jpeg(
             msg.width, msg.height, msg.encoding, msg.data, self._max_width,
             self._jpeg_quality, step=msg.step, boxes=boxes,
@@ -184,6 +236,30 @@ class WebUiNode(Node):
         if boxes:
             self._vlm_boxes = boxes
             self._vlm_boxes_at = monotonic()
+
+    def _on_depth_image(self, msg):
+        self._pointcloud.update_depth_ros(msg.width, msg.height, msg.encoding, msg.data, step=msg.step)
+
+    def _on_camera_info(self, msg):
+        if len(msg.k) >= 6:
+            self._pointcloud.update_intrinsics(msg.k[0], msg.k[4], msg.k[2], msg.k[5])
+
+    def _on_joint_states(self, msg):
+        joints_rad = extract_joint_angles_rad(msg.name, msg.position)
+        if joints_rad is not None:
+            self._pointcloud.update_joints_rad(joints_rad)
+        for name, pos in zip(msg.name, msg.position):
+            if "finger_joint" in str(name):
+                self._pointcloud.update_finger_rad(float(pos))
+                break
+
+    def _on_gripper_joint_states(self, msg):
+        for name, pos in zip(msg.name, msg.position):
+            if "finger_joint" in str(name):
+                self._pointcloud.update_finger_rad(float(pos))
+                return
+        if msg.position:
+            self._pointcloud.update_finger_rad(float(msg.position[0]))
 
     def publish_ptt_trigger(self):
         self._ptt_pub.publish(Bool(data=True))
@@ -220,11 +296,17 @@ class WebUiNode(Node):
     def publish_emergency_stop(self, stop):
         self._stop_pub.publish(Bool(data=stop))
 
-    def publish_hand_cmd(self, dx_px, dy_px, dz_px, gripper_closed=None, stop=False):
+    def publish_hand_cmd(
+        self, dx_px, dy_px, dz_px, gripper_closed=None, stop=False, return_home=False, gripper_immediate=False,
+    ):
         command = {"dx_px": dx_px, "dy_px": dy_px, "dz_px": dz_px, "stop": stop}
         # 기존 원격 노드는 그리퍼 유지 시 필드 생략을 요구합니다.
         if gripper_closed is not None:
             command["gripper_closed"] = gripper_closed
+        if gripper_immediate:
+            command["gripper_immediate"] = True
+        if return_home:
+            command["return_home"] = True
         self._hand_pub.publish(String(data=json.dumps(command, allow_nan=False)))
 
     def verify_remote_key(self, admin_key, enable_remote):

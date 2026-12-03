@@ -183,12 +183,27 @@ class MockRobot(Node):
             return [MotionWaypoint(action, pose, j6, self._guard.poses[f"{action}_cartesian"][3:])]
 
         guard = self._guard
-        if action in ("align_drink", "align_pepero"):
+        if action in ("align_drink", "align_pepero", "align_postick"):
             x, y, z, rz = self._checked_pose(destination)
             transit_z = min(guard.safe_transit_z(z), z + 60.0)
-            end_xy = (x, y - 60.0) if action == "align_pepero" else (x - 85.0, y)
+            if action == "align_pepero":
+                end_xy = (x, y - 60.0)
+            elif action == "align_postick":
+                end_xy = (x, y)
+            else:
+                end_xy = (x - 85.0, y)
             pose = self._checked_pose([*end_xy, transit_z, rz])
             return [MotionWaypoint("push_retreat", pose, self._j6)]
+        if action == "closeup_inspect":
+            tx, ty, tz = float(target[0]), float(target[1]), float(target[2])
+            hover_z = min(guard.bounds["z_max"], max(tz + 85.0, 130.0))
+            pose = self._checked_pose([tx, ty, hover_z, 0.0])
+            return [MotionWaypoint("closeup_move", pose, self._j6)]
+        if action == "nudge_from_wall":
+            dx, dy, dz = float(destination[0]), float(destination[1]), float(destination[2])
+            transit_z = min(guard.bounds["z_max"], max(dz + 150.0, 140.0))
+            pose = self._checked_pose([dx, dy, transit_z, 0.0])
+            return [MotionWaypoint("retreat", pose, self._j6)]
         target = self._checked_pose(target)
         if action == "reorient" and grasp_plan.reorient_mode == "camera_orbit_scan":
             points = plan_camera_orbit_scan(target, guard, **camera_orbit_options(self._reorient))
@@ -394,7 +409,10 @@ class MockRobot(Node):
                 else:
                     error_code, stopped_for_safety = self._interruption(goal_handle)
                 action = request.action_type
-                if not error_code and action not in TRANSFER_ACTIONS | {"align_drink", "align_pepero", "reorient", "scan_pose", "scan_front_pose", "scan_inbound_pose", "scan_flip_pose", "home"}:
+                if not error_code and action not in TRANSFER_ACTIONS | {
+                    "align_drink", "align_pepero", "align_postick", "closeup_inspect", "nudge_from_wall",
+                    "reorient", "scan_pose", "scan_front_pose", "scan_inbound_pose", "scan_flip_pose", "home",
+                }:
                     error_code = "INVALID_ACTION"
                 if not error_code:
                     if action in TRANSFER_ACTIONS or action == "reorient":

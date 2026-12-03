@@ -24,6 +24,7 @@
       </div>
       <label class="auto-follow"><input id="auto-follow" type="checkbox" checked> 형광조끼 자동 전환</label>
       <div class="actions">
+        <button id="tts-test-btn" type="button" title="음성 안내 활성화 및 테스트">🔊 음성 안내</button>
         <button id="estop" class="danger">비상 정지 (E-STOP)</button>
         <button id="resume">해제</button>
       </div>
@@ -118,8 +119,8 @@
                 <rect x="66" y="94" width="14" height="14" rx="4" fill="#334155"/>
               </svg>
             </div>
-            <div class="kiosk-progress-box">
-              <p id="customer-progress" role="status">주문을 기다리고 있습니다.</p>
+              <div class="kiosk-progress-box">
+              <p id="customer-progress" role="status">원하시는 상품을 선택하거나 음성으로 편하게 주문해 주세요.</p>
             </div>
             <p id="customer-request" class="kiosk-request-notice" role="status" hidden>담배 구매 요청을 접수했습니다. 관리자 인증 및 전달을 기다려 주세요.</p>
             <div class="kiosk-stock-wrap">
@@ -139,49 +140,38 @@
     </div>
 
     <div id="view-admin" class="view" aria-labelledby="admin-view-tab" hidden>
-      <section id="admin-request" class="request-notice" hidden>
-        <div>
-          <h2>고객 원격 요청 알림</h2>
-          <p role="status">고객 담배 구매 요청이 접수되었습니다. 원격 제어 모드로 전환해 전달해 주세요.</p>
-          <p id="admin-request-details"></p>
-        </div>
-        <div class="actions">
-          <button id="open-remote-from-request" class="primary" type="button">🖐️ 원격 제어로 이동</button>
-          <button id="complete-request" type="button">요청 처리 완료</button>
-        </div>
-      </section>
-
       <section id="admin-gate">
+        <p id="gate-pending-request" class="request-notice" hidden>🔔 고객 담배 구매 요청이 대기 중입니다. 먼저 형광조끼 인식 또는 관리자 비밀번호로 직원 인증을 완료해 주세요.</p>
         <div class="gate-split">
           <div class="gate-card">
             <div class="vest-heading">
               <h2>🦺 현장 직원 입장 (매장 관리) <span id="vest-status" class="badge">형광조끼: 미연결</span></h2>
               <button id="gate-manual-toggle" type="button" hidden>직접 비밀번호 입력</button>
             </div>
-            <p class="hint">카메라에 형광조끼가 인식되면 관리자 비밀번호 입력창이 열립니다.</p>
+            <p class="hint">카메라에 형광조끼가 인식되면 자동으로 직원 화면이 열립니다.</p>
             <figure class="gate-cam">
               <figcaption>형광조끼 인식 카메라 <span class="badge" id="webcam">대기</span></figcaption>
               <img src="/stream/webcam" alt="형광조끼 인식 카메라 영상">
             </figure>
             <div id="vest-auth-box" class="gate-auth">
-              <h3>현장 직원 인증</h3>
-              <p class="hint">형광조끼가 인식되었습니다. 관리자 비밀번호를 입력하세요.</p>
+              <h3>현장 직원 비밀번호 인증</h3>
+              <p class="hint">형광조끼 미착용 시 관리자 비밀번호를 입력해 입장할 수 있습니다.</p>
               <form id="vest-gate-form" class="actions">
-                <input id="vest-gate-admin-key" type="password" autocomplete="off" aria-label="관리자 비밀번호" placeholder="관리자 비밀번호 (비워도 입장 가능)">
+                <input id="vest-gate-admin-key" type="password" autocomplete="off" aria-label="관리자 비밀번호" placeholder="관리자 비밀번호 입력" required>
                 <button class="primary">📦 매장 관리 입장</button>
               </form>
             </div>
           </div>
 
           <div class="gate-card">
-            <h2>🌐 부재 시 원격 제어 (물건 전달)</h2>
-            <p class="hint">편의점 외부에서 원격으로 물건을 전달할 때 관리자 비밀번호로 바로 입장합니다.</p>
+            <h2>🌐 부재 시 원격 관리자 입장</h2>
+            <p class="hint">편의점 외부에서 원격으로 물건을 전달할 때 관리자 비밀번호로 인증해 입장합니다.</p>
             <div id="gate-auth-box" class="gate-auth">
               <h3>원격 관리자 인증</h3>
-              <p class="hint" id="gate-auth-hint">관리자 비밀번호를 입력하면 원격 손 제어 화면으로 바로 이동합니다.</p>
+              <p class="hint" id="gate-auth-hint">관리자 비밀번호를 입력해 직원 관제 화면으로 입장한 뒤 고객 담배 요청을 승인해 주세요.</p>
               <form id="gate-form" class="actions">
-                <input id="gate-admin-key" type="password" autocomplete="off" aria-label="관리자 비밀번호" placeholder="관리자 비밀번호 (비워도 입장 가능)">
-                <button class="primary">🖐️ 원격 제어 입장</button>
+                <input id="gate-admin-key" type="password" autocomplete="off" aria-label="관리자 비밀번호" placeholder="관리자 비밀번호 입력" required>
+                <button class="primary">🔑 관리자 인증 입장</button>
               </form>
             </div>
           </div>
@@ -189,93 +179,78 @@
       </section>
 
       <div id="admin-workspace" class="view" hidden>
-        <div class="admin-bar">
-          <div class="admin-mode-switch" role="tablist" aria-label="관리자 작업 모드">
-            <button id="admin-mode-store-tab" type="button" role="tab" aria-controls="admin-mode-store" aria-selected="true">📦 매장 관리 (재고 · 폐기 · 명령)</button>
-            <button id="admin-mode-remote-tab" type="button" role="tab" aria-controls="admin-mode-remote" aria-selected="false" tabindex="-1">🖐️ 원격 제어 (부재 시 전달)</button>
-          </div>
-          <button id="admin-lock" type="button">🔒 대기 화면(조끼 인식)으로 돌아가기</button>
-        </div>
-
-        <div id="admin-mode-store" class="view" role="tabpanel" aria-labelledby="admin-mode-store-tab">
-          <section>
-            <h2>직원 명령 · 음성 지시 (PTT)</h2>
-            <div class="command-bar">
-              <form id="command-form" class="actions command-input-form">
-                <input id="command" aria-label="텍스트 명령" placeholder="로봇에게 요청할 내용을 입력하세요" required>
-                <button class="primary">전송</button>
-              </form>
-              <button id="admin-ptt" class="primary" type="button">🎙️ 음성 입력 (PTT)</button>
+        <section id="admin-request" class="request-notice" hidden>
+          <div class="request-notice-main">
+            <div>
+              <h2 id="admin-request-title">🚬 고객 담배 성인 인증 및 구매 요청</h2>
+              <p id="admin-request-subtitle" role="status">고객이 담배 구매를 요청했습니다. 아래 웹캠으로 성인 확인 후 승인하면 원격 모드가 자동으로 켜집니다.</p>
+              <p id="admin-request-details"></p>
             </div>
-            <div class="actions presets" id="presets">
-              <button type="button">입고 정리해줘</button>
-              <button type="button">유통기한 지난 거 폐기통에 버려줘</button>
-              <button type="button">폐기 박스 전달해줘</button>
-            </div>
-          </section>
-
-          <section class="store-camera">
-            <h2>매장 · 로봇 카메라 (RealSense · YOLO/VLM) <span class="badge" id="store-realsense">대기</span></h2>
-            <figure>
-              <img src="/stream/realsense" alt="RealSense Eye-in-Hand 영상">
+            <figure class="verify-cam-box" id="verify-cam-box">
+              <img src="/stream/webcam" alt="고객 성인 인증 웹캠 영상">
+              <figcaption>고객 성인 인증 카메라</figcaption>
             </figure>
-          </section>
+          </div>
+          <div class="actions">
+            <button id="approve-remote-request" class="primary" type="button">✅ 성인 인증 승인 (원격 제어 시작)</button>
+            <button id="cancel-remote-request" type="button">❌ 요청 취소</button>
+            <button id="complete-request" class="primary" type="button" hidden>✅ 담배 판매 완료 (원격 종료 · 홈 복귀)</button>
+          </div>
+        </section>
 
-          <section>
-            <div class="actions tabs" role="tablist" aria-label="매장 관리 내역">
-              <button id="inventory-tab" role="tab" aria-controls="inventory" aria-selected="true">재고 내역</button>
-              <button id="disposal-tab" role="tab" aria-controls="disposal" aria-selected="false" tabindex="-1">폐기 이력</button>
-              <button id="commands-tab" role="tab" aria-controls="commands" aria-selected="false" tabindex="-1">명령 · 에이전트 로그</button>
-            </div>
-
-            <div id="inventory" role="tabpanel" aria-labelledby="inventory-tab">
-              <table>
-                <thead><tr><th>추적 ID</th><th>상품명</th><th>상태</th><th>깊이</th></tr></thead>
-                <tbody id="inventory-rows"></tbody>
-              </table>
-            </div>
-
-            <div id="disposal" role="tabpanel" aria-labelledby="disposal-tab" hidden>
-              <table>
-                <thead><tr><th>추적 ID</th><th>폐기 사유</th></tr></thead>
-                <tbody id="disposal-rows"></tbody>
-              </table>
-            </div>
-
-            <div id="commands" role="tabpanel" aria-labelledby="commands-tab" hidden>
-              <div class="log-grid">
-                <div><h3>에이전트 로그</h3><ul class="feed" id="agent-log"></ul></div>
-                <div><h3>웹 UI 이벤트</h3><ul class="feed" id="events"></ul></div>
-              </div>
-            </div>
-          </section>
+        <div id="employee-expiry-banner" class="expiry-banner" role="alert" hidden>
+          <strong id="employee-expiry-title">⏰ 직원 모드 만료 30초 전입니다!</strong>
+          <span id="employee-expiry-desc">카메라에 형광조끼를 비추면 시간이 자동 연장됩니다. (진행 중인 직원 작업은 중단 없이 끝까지 완료됩니다)</span>
         </div>
 
-        <div id="admin-mode-remote" class="view" role="tabpanel" aria-labelledby="admin-mode-remote-tab" hidden>
-          <div class="workspace">
-            <section>
-              <h2>매장 · 로봇 카메라 (RealSense) <span class="badge" id="realsense">대기</span></h2>
-              <figure>
-                <img src="/stream/realsense" alt="RealSense Eye-in-Hand 영상">
-              </figure>
-            </section>
-
-            <section>
-              <h2>MediaPipe 손 제어 · 관리자 원격 조작 <span class="badge" id="remote-state">비활성</span></h2>
-              <fieldset id="controls" disabled>
-                <legend>손 스켈레톤 · XY/Z 이동</legend>
-                <div class="hand-teleop">
-                  <div class="hand-teleop-head">
-                    <p class="hint" style="margin:0">🖐️ 보(열림)/✊ 주먹(닫힘): 가장자리 상하좌우 XY 이동 · ✌️ 브이(2개): 위아래 Z 이동</p>
-                    <button id="hand-cam-toggle" type="button" hidden>웹캠 손 제어</button>
-                    <span id="hand-cam-status" class="badge">대기</span>
+        <div id="admin-mode-store" class="view">
+          <section class="unified-vision-section">
+            <div class="unified-top-row">
+              <aside class="vest-pip-sidebar">
+                <div class="vest-pip-card">
+                  <div class="vest-pip-head">
+                    <strong>🦺 조끼 · 손 인식 (PiP)</strong>
+                    <span class="badge" id="vest-pip-badge">대기</span>
                   </div>
-                  <div class="hand-stage" id="hand-stage" hidden>
-                    <video id="hand-video" autoplay playsinline muted hidden></video>
-                    <canvas id="hand-canvas" width="640" height="480"></canvas>
-                    <p id="hand-telemetry" class="hint">대기 중</p>
+                  <div class="vest-pip-frame">
+                    <img id="vest-pip-img" src="/stream/webcam" alt="조끼 인식 PiP 영상">
+                    <video id="vest-pip-video" autoplay playsinline muted hidden></video>
                   </div>
                 </div>
+
+                <div class="vest-pip-actions">
+                  <button id="remote-toggle-btn" type="button" disabled>🚬 고객 담배 승인 대기 중</button>
+                  <div class="badges">
+                    <span>원격:</span><span class="badge" id="remote-state">비활성</span>
+                    <span id="hand-cam-status" class="badge">손 인식 대기</span>
+                  </div>
+                  <button id="admin-lock" type="button">🔒 대기 화면(조끼 인식)으로 복귀</button>
+                </div>
+              </aside>
+
+              <div class="realsense-primary-box">
+                <div class="remote-ar-head">
+                  <h2>매장 · 로봇 카메라 (RealSense + 손 스켈레톤 제어) <span class="badge" id="realsense">대기</span> <span class="badge" id="store-realsense" hidden>대기</span></h2>
+                  <div class="actions">
+                    <button id="hand-cam-toggle" type="button">📷 손 스켈레톤 시작</button>
+                    <button id="realsense-fullscreen-btn" class="primary" type="button">⛶ 전체화면</button>
+                  </div>
+                </div>
+                <figure class="remote-ar-stage" id="hand-stage">
+                  <img src="/stream/realsense" alt="RealSense Eye-in-Hand 영상">
+                  <video id="hand-video" autoplay playsinline muted hidden></video>
+                  <canvas id="hand-canvas" width="640" height="360"></canvas>
+                  <button id="stage-fullscreen-exit" class="stage-fs-btn" type="button" hidden>✕ 전체화면 종료 (ESC)</button>
+                  <div class="remote-ar-hud">
+                    <p id="hand-telemetry" class="hint">대기 중 · 원격 손 제어를 켜면 이 RealSense 화면 위에 손 스켈레톤이 바로 표시됩니다</p>
+                  </div>
+                </figure>
+              </div>
+            </div>
+
+            <fieldset id="controls" disabled>
+              <legend>방향키 수동 조종 · 손 스켈레톤 조작 방법 (원격 제어 시 활성화)</legend>
+              <div class="remote-controls-grid">
                 <div class="manual-jog-row">
                   <div class="jog">
                     <button class="up" data-vector="0,1,0" aria-label="위">↑</button>
@@ -295,7 +270,77 @@
                     </div>
                   </div>
                 </div>
-              </fieldset>
+
+                <div class="remote-guide-box">
+                  <h3>손 스켈레톤 &amp; 방향키 조종 안내</h3>
+                  <ul class="remote-guide-list">
+                    <li><strong>🖐️ 손바닥 펴기 (손가락 3개↑)</strong>: 그리퍼 <b>열기</b> · 손을 화면 상·하·좌·우 가장자리로 옮기면 <b>XY 수평 이동</b></li>
+                    <li><strong>✊ 주먹 쥐기 (손가락 0개)</strong>: 그리퍼 <b>닫기(파지)</b> · 가장자리로 옮기면 잡은 채 <b>XY 이동</b></li>
+                    <li><strong>✌️ 브이 포즈 (검지·중지 2개)</strong>: <b>높이(Z축) 이동</b> — 화면 위쪽 <b>+Z 상승</b> / 아래쪽 <b>−Z 하강</b></li>
+                    <li><strong>🎯 정지 및 방향키 조종</strong>: 화면 중앙 사각형 안에서는 <b>정지 유지</b> · 좌측 <b>↑ ↓ ← → / +Z / −Z</b> 및 <b>열기·닫기</b> 버튼으로 직접 조작 가능</li>
+                  </ul>
+                </div>
+              </div>
+            </fieldset>
+          </section>
+
+          <div class="store-vision-grid">
+            <section>
+              <h2>직원 명령 · 음성 지시 (PTT)</h2>
+              <div class="command-bar">
+                <form id="command-form" class="actions command-input-form">
+                  <input id="command" aria-label="텍스트 명령" placeholder="로봇에게 요청할 내용을 입력하세요" required>
+                  <button class="primary">전송</button>
+                </form>
+                <button id="admin-ptt" class="primary" type="button">🎙️ 음성 입력 (PTT)</button>
+              </div>
+              <div class="actions presets" id="presets">
+                <button type="button">입고 정리해줘</button>
+                <button type="button">유통기한 지난 거 폐기통에 버려줘</button>
+              </div>
+
+              <div class="actions tabs" role="tablist" aria-label="매장 관리 내역" style="margin-top:14px">
+                <button id="inventory-tab" role="tab" aria-controls="inventory" aria-selected="true">재고 내역</button>
+                <button id="disposal-tab" role="tab" aria-controls="disposal" aria-selected="false" tabindex="-1">폐기 이력</button>
+                <button id="commands-tab" role="tab" aria-controls="commands" aria-selected="false" tabindex="-1">명령 · 에이전트 로그</button>
+              </div>
+
+              <div id="inventory" role="tabpanel" aria-labelledby="inventory-tab">
+                <table>
+                  <thead><tr><th>추적 ID</th><th>상품명</th><th>상태</th><th>깊이</th></tr></thead>
+                  <tbody id="inventory-rows"></tbody>
+                </table>
+              </div>
+
+              <div id="disposal" role="tabpanel" aria-labelledby="disposal-tab" hidden>
+                <table>
+                  <thead><tr><th>추적 ID</th><th>폐기 사유</th></tr></thead>
+                  <tbody id="disposal-rows"></tbody>
+                </table>
+              </div>
+
+              <div id="commands" role="tabpanel" aria-labelledby="commands-tab" hidden>
+                <div class="log-grid">
+                  <div><h3>에이전트 로그</h3><ul class="feed" id="agent-log"></ul></div>
+                  <div><h3>웹 UI 이벤트</h3><ul class="feed" id="events"></ul></div>
+                </div>
+              </div>
+            </section>
+
+            <section class="pointcloud-panel">
+              <div class="pc-head">
+                <h2>3D 포인트 클라우드 · 파지 마커 <span class="badge" id="pointcloud-status">대기</span></h2>
+                <div class="pc-toolbar">
+                  <button type="button" id="pc-view-default" class="pc-btn">기본 시점</button>
+                  <button type="button" id="pc-view-inbound" class="pc-btn">입고상자</button>
+                  <button type="button" id="pc-view-top" class="pc-btn">상단 시점</button>
+                  <button type="button" id="pc-toggle-restricted" class="pc-btn">제한구역 표시</button>
+                </div>
+              </div>
+              <figure class="pc-figure">
+                <canvas id="pointcloud-canvas" width="640" height="360" aria-label="실시간 3D 포인트 클라우드 뷰어"></canvas>
+                <div class="pc-hint">좌클릭 드래그: 회전 · 우클릭(또는 Shift) 드래그: 이동 · 마우스 휠: 확대/축소</div>
+              </figure>
             </section>
           </div>
         </div>

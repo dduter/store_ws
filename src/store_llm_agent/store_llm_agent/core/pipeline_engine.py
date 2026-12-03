@@ -572,9 +572,9 @@ class StorePipelineEngine:
         x_hi: float,
         y_lo: float,
         y_hi: float,
-        body_half: float = 25.0,
+        body_half: float = 18.0,
     ) -> float:
-        """입고상자 4면(특히 +Y 두산 작업대)과 RG2 외곽 너클/본체 간의 최소 여유 거리(mm)를 계산한다."""
+        """입고상자 4면(특히 +Y 두산 작업대)과 RG2 핑거·링크 외곽 간의 최소 여유 거리(mm)를 계산한다."""
         rad = radians(prz_zyz)
         ex = jaw_half * abs(cos(rad)) + body_half * abs(sin(rad))
         ey = jaw_half * abs(sin(rad)) + body_half * abs(cos(rad))
@@ -589,25 +589,27 @@ class StorePipelineEngine:
         y_lo: float,
         y_hi: float,
     ) -> float:
-        """입고상자 상품의 실제 파지점(포스틱은 4개 납작 코너 중 최대 여유) 기준 벽/두산 작업대 여유(mm)를 반환한다."""
+        """입고상자 상품의 실제 파지점(포스틱은 4개 납작 코너 중 도달 가능·최대 여유) 기준 벽/두산 작업대 여유(mm)를 반환한다."""
         px, py, _, prz = prod.pose
         brz = 180.0 if abs(abs(prz) - 180.0) < 1e-6 else (-prz)
         if prod.execution_category == "postick":
             rad = radians(brz)
-            ox, oy = 66.0, -102.0
+            ox, oy = 63.0, -100.0
             best_m = -999.0
             for c_ox, c_oy, c_yaw in ((ox, oy, -45.0), (-ox, -oy, 135.0), (-ox, oy, 45.0), (ox, -oy, -135.0)):
                 cx_p = px + c_ox * cos(rad) + c_oy * sin(rad)
                 cy_p = py - c_ox * sin(rad) + c_oy * cos(rad)
                 crz_p = (brz + c_yaw + 180.0) % 360.0 - 180.0
-                best_m = max(best_m, cls._inbound_rg2_margin(cx_p, cy_p, crz_p, 60.0, x_lo, x_hi, y_lo, y_hi))
+                if hypot(cx_p, cy_p) > 635.0:
+                    continue
+                best_m = max(best_m, cls._inbound_rg2_margin(cx_p, cy_p, crz_p, 43.0, x_lo, x_hi, y_lo, y_hi))
             return best_m
         if prod.robot_product_key == "pepero_almond" or prod.is_backside:
-            jaw_half = 74.0
+            jaw_half = 58.0
         elif prod.is_drink:
-            jaw_half = 68.0
+            jaw_half = 44.0
         else:
-            jaw_half = 60.0
+            jaw_half = 43.0
         return cls._inbound_rg2_margin(px, py, brz, jaw_half, x_lo, x_hi, y_lo, y_hi)
 
     def _ordered_tier_slots(self, tier_prefix: str) -> list[str]:
@@ -661,12 +663,19 @@ class StorePipelineEngine:
         x_lo, x_hi = (float(xr[0]), float(xr[1])) if len(xr) >= 2 else (36.1, 425.7)
         y_lo, y_hi = (float(yr[0]), float(yr[1])) if len(yr) >= 2 else (-631.4, -341.3)
 
-        def extraction_score(sg: Subgoal, orig_idx: int) -> tuple[int, int, int, int, float, int]:
+        def extraction_score(sg: Subgoal, orig_idx: int) -> tuple[int, int, int, int, int, float, int]:
             prod = world_state.get_product(sg.track_id) if sg.track_id else None
             if prod is None or prod.location != "inbound_box" or not prod.pose_valid:
                 # 이미 flip_zone/buffer에 있는 상품은 입고상자 상품보다 먼저 마무리한다.
-                return (3, 1, 0, 0, 9999.0, -orig_idx)
+                return (2, 1, 3, 0, 0, 9999.0, -orig_idx)
             px, py, pz, prz = prod.pose
+            is_covered = any(
+                other.track_id != prod.track_id
+                and other.pose_valid
+                and other.depth_layer > prod.depth_layer
+                and hypot(px - other.pose[0], py - other.pose[1]) <= 120.0
+                for other in inbound_prods
+            )
             # 1) 인접 상품까지의 최소 XY 거리 (클수록 다른 상품을 덜 건드리고 안전하게 빼낼 수 있음)
             min_neighbor = min(
                 (
@@ -680,13 +689,15 @@ class StorePipelineEngine:
             wall_margin = self._product_inbound_wall_margin(prod, x_lo, x_hi, y_lo, y_hi)
             clearance = min(min_neighbor, wall_margin + 90.0)
             z_bin = int(round(pz / 15.0))
-            # 같은 층(특히 1층)에서는 부피가 큰 포스틱을 가장 나중에 진열해 Flip Zone 작업 공간을 확보한다.
-            # 단, 2층(depth_layer>=2) 적층 포스틱은 아래 상품을 가리고 있으므로 1층 상품보다 먼저 치운다.
+            # 위에 다른 상품이 덮여 있지 않은(not is_covered) 상품 중에서는 항상 비포스틱(빼빼로·토마토주스)을
+            # 먼저 처리해 포스틱 진열을 최대한 나중으로 미루고(Flip Zone 공간 확보), 포스틱은 tier_1_1부터 채운다.
             is_postick = prod.execution_category == "postick" or self._is_postick(prod.yolo_class, prod.name)
+            not_covered_rank = 0 if is_covered else 1
             non_postick_rank = 0 if (self.domain.flip_zone_pose is not None and is_postick) else 1
             return (
-                int(prod.depth_layer),
+                not_covered_rank,
                 non_postick_rank,
+                int(prod.depth_layer),
                 z_bin,
                 1 if wall_margin >= 5.0 else 0,
                 round(clearance, 1),
@@ -780,7 +791,7 @@ class StorePipelineEngine:
         px, py, pz, prz = prod.pose
         # 포스틱(4개 코너 중 안전 코너 유무) 및 모든 상품의 RG2 외곽 너클+본체 기준 두산 작업대/벽 여유 검사
         wall_margin = self._product_inbound_wall_margin(prod, x_lo, x_hi, y_lo, y_hi)
-        if wall_margin >= 5.0:
+        if wall_margin >= 2.0:
             return False
 
         key = (str(prod.yolo_class), int(round(px / 40.0)), int(round(py / 40.0)))
@@ -932,10 +943,10 @@ class StorePipelineEngine:
                     cands = [c["name"] for c in rel["related_candidates"] if c.get("name")]
                     clar_reason = f"온톨로지 관계 추론: {', '.join(rel['relation_reasons'][:3])}"
                 if cands:
-                    clar_question = (
-                        f"온톨로지 추론 결과 관련 상품으로 {', '.join(cands)}이(가) 있습니다. "
-                        "이 중 원하시는 상품이 있나요?"
-                    )
+                    if len(cands) == 1:
+                        clar_question = f"원하시는 상품이 {cands[0]} 맞나요?"
+                    else:
+                        clar_question = f"원하시는 상품이 {', '.join(cands)} 중에 있나요? 어떤 상품으로 드릴까요?"
             return self._finish_with_clarification(
                 trace,
                 question=clar_question,
@@ -969,7 +980,8 @@ class StorePipelineEngine:
                 if not sellable:
                     trace.message = self._format_stock_notice(parsed, fulfilled=0, total=1)
                 else:
-                    trace.message = f"판매 가능 재고 {len(sellable)}건: {[s['name'] for s in sellable]}"
+                    uniq_names = list(dict.fromkeys(str(s["name"]) for s in sellable if s.get("name")))
+                    trace.message = f"현재 구매 가능한 상품은 {', '.join(uniq_names)}입니다. 총 {len(sellable)}개가 준비되어 있습니다."
                 self._log(trace, f"[STOCK] {trace.message}")
                 return trace
 
@@ -1010,8 +1022,8 @@ class StorePipelineEngine:
                         )
                         trace.allowed = False
                         trace.message = (
-                            f"원격 관리자 인증이 필요한 상품입니다 ({names or '원격 전용'}). "
-                            "원격 제어 전환을 대기합니다."
+                            f"{names or '해당 상품'}은 성인 확인 및 원격 관리자 인증이 필요한 상품입니다. "
+                            "담당 직원을 호출했으니 잠시만 기다려 주세요."
                         )
                         self._log(trace, f"[REMOTE_AUTH_REQUIRED] {trace.message}")
                         return trace
@@ -1019,13 +1031,13 @@ class StorePipelineEngine:
                     if rel["match_type"] == "related":
                         rel_names = [c["name"] for c in rel["related_candidates"] if c.get("name")]
                         if len(rel_names) == 1:
-                            q_msg = f"말씀하신 상품이 '{rel_names[0]}'이(가) 맞나요?"
+                            q_msg = f"원하시는 상품이 {rel_names[0]} 맞나요?"
                         else:
-                            q_msg = f"말씀하신 내용과 관련된 매장의 상품은 {', '.join(rel_names)}입니다. 어느 상품을 원하시나요?"
+                            q_msg = f"원하시는 상품이 {', '.join(rel_names)} 중에 있나요? 어떤 상품으로 드릴까요?"
                         return self._finish_with_clarification(
                             trace,
                             question=q_msg,
-                            reason=f"온톨로지 관계 추론: {', '.join(rel['relation_reasons'][:3])}",
+                            reason=f"유사 상품 확인: {', '.join(rel_names)}",
                             candidates=rel_names,
                             raw_text=text,
                         )
@@ -1039,10 +1051,10 @@ class StorePipelineEngine:
                         return self._finish_with_clarification(
                             trace,
                             question=(
-                                f"말씀하신 상품은 매장 카탈로그에서 찾지 못했습니다. "
-                                f"취급 상품({sellable_names or '등록 상품'}) 중 찾으시는 상품을 다시 말씀해 주세요."
+                                f"죄송해요, 말씀하신 상품은 현재 매장에 없어요. "
+                                f"저희 매장에는 {sellable_names or '과자와 음료'}가 준비되어 있는데, 이 중 원하시는 상품이 있으실까요?"
                             ),
-                            reason="온톨로지 카탈로그 미매칭",
+                            reason="미취급 상품 안내",
                             candidates=[],
                             raw_text=text,
                         )
@@ -1290,7 +1302,7 @@ class StorePipelineEngine:
         dy = abs(nearest[1] - dest_y)
         obs_rz_zyz = 180.0 if abs(abs(nearest[3]) - 180.0) < 1e-6 else (-nearest[3])
         axis_err = abs((obs_rz_zyz - step.dest_pose[3] + 90.0) % 180.0 - 90.0)
-        if dx <= 25.0 and dy <= 25.0 and axis_err <= 12.0:
+        if dx <= 25.0 and dy <= 15.0 and axis_err <= 7.0:
             self._log(
                 trace,
                 f"[ALIGN_TIER2_PUSH_ONLY] 2단 음료 각도 정상(dx={dx:.1f}mm, dy={dy:.1f}mm, err={axis_err:.1f}°) → 재파지 생략, 뒤로 밀어넣기만 실행",
@@ -1520,6 +1532,9 @@ class StorePipelineEngine:
         nudge_counts: dict[tuple[str, int, int], int] = {}
         tier_missing_retries: dict[str, int] = {}
         flip_missing_retries = 0
+        pending_flip_recovery = False
+        flip_direct_rescan_done = False
+        staged_standing_tip_attempts = 0
 
         if zone in ("inbound", "inspect", "display") and hasattr(self.kg, "_observed_memory") and hasattr(self.kg, "clear_observed_keys"):
             # 이전 명령이 Flip Zone 단계에서 실패/중단된 뒤 새 명령을 실행할 때,
@@ -1599,9 +1614,13 @@ class StorePipelineEngine:
                             buffer_stack=buffer_stack,
                         )
             flip_products = [p for p in world_state.products if p.location == "flip_zone"]
+            if flip_products:
+                pending_flip_recovery = False
             if staged_flip and not flip_products:
                 if zone in ("inbound", "inspect") and flip_missing_retries < 2:
                     flip_missing_retries += 1
+                    pending_flip_recovery = True
+                    staged_standing_tip_attempts = 0
                     if hasattr(self.kg, "clear_observed_keys"):
                         self.kg.clear_observed_keys(["staged_flip_item"])
                     staged_flip = False
@@ -1653,6 +1672,47 @@ class StorePipelineEngine:
             try:
                 if staged_flip:
                     product = flip_products[0]
+                    if (
+                        not product.is_drink
+                        and product.pose_valid
+                        and product.pose[2] >= 95.0
+                        and staged_standing_tip_attempts < 2
+                    ):
+                        staged_standing_tip_attempts += 1
+                        fz_ref = self.domain.flip_zone_pose or (275.1, 0.1, 15.0, 0.0)
+                        px_s, py_s, pz_s, prz_s = product.pose
+                        # 직립 단면(88x23mm)의 단축(prz_s) 방향 중 Flip Zone 중심 쪽을 선택해 상단 옆면을 밀어 평평하게 눕힌다.
+                        ang_thin = radians(prz_s)
+                        nx, ny = cos(ang_thin), sin(ang_thin)
+                        if nx * (fz_ref[0] - px_s) + ny * (fz_ref[1] - py_s) < 0.0:
+                            nx, ny = -nx, -ny
+                        tip_dest = [
+                            max(220.0, min(335.0, px_s + 45.0 * nx)),
+                            max(-95.0, min(85.0, py_s + 45.0 * ny)),
+                            pz_s,
+                            0.0,
+                        ]
+                        tip_cat = (
+                            product.execution_category
+                            if product.execution_category in ("pepero_almond", "product_back", "paper_box")
+                            else "pepero_almond"
+                        )
+                        ok_tip, err_tip = self._run_step(trace, RobotActionStep(
+                            action_type="nudge_from_wall",
+                            track_id=product.track_id,
+                            product_category=tip_cat,
+                            target_pose=[px_s, py_s, pz_s, prz_s],
+                            dest_pose=tip_dest,
+                            reason=f"Flip Zone에 세워진 '{product.name or product.track_id}'(Z={pz_s:.0f}mm) 눕히기",
+                        ))
+                        if ok_tip:
+                            self._log(
+                                trace,
+                                f"[FLIP_STANDING_TIP] {product.track_id} 직립 감지(Z={pz_s:.1f}mm) -> 눕히기 완료 후 재스캔",
+                            )
+                            trace.cycles.append(cycle_info)
+                            continue
+                        self._log(trace, f"[FLIP_STANDING_TIP_SKIP] ({err_tip})")
                     # 아직 1회도 뒤집기(reorient)를 수행하지 않았는데 재정렬(pick_place) 직후 YOLO가
                     # 뒷면을 앞면으로 오탐한 경우에도 뒤집기를 건너뛰지 않도록 강제 유지한다.
                     needs_flip_now = (
@@ -1903,6 +1963,15 @@ class StorePipelineEngine:
                         last_unfulfillable = "판매 가능한 정상 재고가 없어 현재 판매 불가(품절) 상태입니다"
 
             if not task_spec.subgoals:
+                if pending_flip_recovery and not flip_direct_rescan_done and zone in ("inbound", "inspect"):
+                    flip_direct_rescan_done = True
+                    staged_flip = True
+                    self._log(
+                        trace,
+                        "[FLIP_ZONE_FINAL_CHECK] 입고상자 잔여 상품 없음 → 미회수 Flip Zone 상품 최종 재스캔",
+                    )
+                    trace.cycles.append(cycle_info)
+                    continue
                 trace.cycles.append(cycle_info)
                 exceeded_loops = False
                 break
@@ -2144,6 +2213,7 @@ class StorePipelineEngine:
                         staged_flip_attempts = 0
                         staged_flip_recentered = False
                         staged_flip_post_pullout = False
+                        staged_standing_tip_attempts = 0
                         for rk in [
                             k for k in list(reorient_counts.keys())
                             if k == "det_0" or k.startswith(("flip_zone_", "staged_flip"))
@@ -2160,6 +2230,15 @@ class StorePipelineEngine:
                     elif staged_flip and prod.location == "flip_zone":
                         staged_flip = False
                         staged_flip_placed = True
+                    if (
+                        shelf_check_status != "MISSING"
+                        and (
+                            sym_act.dest_id.startswith(("tier_", "buffer_"))
+                            or sym_act.dest_id in ("disposal", "checkout")
+                        )
+                    ):
+                        pending_flip_recovery = False
+                        flip_direct_rescan_done = False
 
             if (
                 rescan_for_retry
@@ -2194,15 +2273,12 @@ class StorePipelineEngine:
         if parsed.intent == "order":
             if checkout_fulfilled >= total_requested and total_requested > 0:
                 trace.success = True
-                trace.message = self._summarize_completion(
-                    "주문하신 상품 전달을 완료했습니다.", trace.executed_actions
-                )
+                item_names = list(dict.fromkeys(i.name for i in parsed.items if i.name))
+                item_str = f"주문하신 {', '.join(item_names)}" if item_names else "주문하신 상품"
+                trace.message = f"{item_str} 준비가 완료되었습니다. 구매 쇼핑백에서 상품을 수령해 주세요."
             elif checkout_fulfilled > 0 and confirm_partial:
                 trace.success = True
-                trace.message = self._summarize_completion(
-                    f"요청하신 상품 중 준비 가능한 {checkout_fulfilled}개를 전달했습니다.",
-                    trace.executed_actions,
-                )
+                trace.message = f"요청하신 상품 중 준비 가능한 {checkout_fulfilled}개를 쇼핑백에 담아 드렸습니다. 감사합니다."
             elif checkout_fulfilled > 0:
                 trace.success = False
                 trace.message = self._format_stock_notice(
@@ -2224,6 +2300,15 @@ class StorePipelineEngine:
         if last_unfulfillable and len(trace.executed_actions) <= 2:
             trace.success = False
             trace.message = last_unfulfillable
+            return trace
+
+        if pending_flip_recovery:
+            trace.success = False
+            trace.message = (
+                "Flip Zone으로 옮긴 상품이 재스캔에서 인식되지 않아 진열을 완료하지 못했습니다. "
+                "작업대 위 상품 상태를 확인해 주세요."
+            )
+            self._log(trace, f"[INCOMPLETE_FLIP_DROP] {trace.message}")
             return trace
 
         trace.success = True

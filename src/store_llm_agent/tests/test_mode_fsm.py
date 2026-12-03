@@ -56,3 +56,17 @@ def test_permissions_by_mode() -> None:
     allowed_remote, msg_remote = fsm.check_permission("remote")
     assert allowed_remote is False
     assert "verify_remote_key" in msg_remote
+
+
+def test_check_employee_timeout_without_vest_frames() -> None:
+    fsm = ModeFSM(required_vest_frames=2, employee_timeout_sec=120.0)
+    fsm.set_employee_mode(True)
+    fsm._last_vest_seen_time = 10.0
+    assert abs((fsm.employee_remaining_sec(now=100.0) or 0.0) - 30.0) < 1e-6
+    # 만료 직전(2초 전)에 시작된 직원 작업(폐기·입고 등)은 작업 중 절대 만료되지 않고 끝까지 유지되어야 한다.
+    fsm.set_task_active(True, now=128.0)
+    assert fsm.check_employee_timeout(now=250.0) == MODE_EMPLOYEE
+    fsm.set_task_active(False, now=250.0)
+    assert abs((fsm.employee_remaining_sec(now=250.0) or 0.0) - 120.0) < 1e-6
+    assert fsm.check_employee_timeout(now=369.9) == MODE_EMPLOYEE
+    assert fsm.check_employee_timeout(now=370.0) == MODE_CUSTOMER

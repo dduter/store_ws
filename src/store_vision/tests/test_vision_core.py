@@ -475,30 +475,24 @@ def test_scan_front_pose_loader_and_fallback(tmp_path):
     assert load_scan_front_pose_6d(zones) == [1, 2, 3, 4, 90, 6]
 
 
-@pytest.mark.parametrize('name, confidence, enabled, stopped', [
-    ('vest', 0.70, True, True),
-    ('fluorescent_vest', 0.90, True, True),
-    ('vest', 0.69, True, False),
-    ('vest', 'NaN', True, False),
-    ('vest', None, True, False),
-    ('vest', 0.90, False, False),
-    ('drink_front', 0.99, True, False),
+@pytest.mark.parametrize('name, confidence', [
+    ('vest', 0.90),
+    ('fluorescent_vest', 0.95),
+    ('drink_front', 0.99),
 ])
-def test_d435i_vest_estop_on_yolo(name, confidence, enabled, stopped):
+def test_on_yolo_stores_detections_without_vest_estop(name, confidence):
     import json
     from threading import Lock
 
     from store_vision.nodes.perception_node import PerceptionNode
 
-    messages = []
     detections = [{'class_name': name, 'conf': confidence}]
     node = SimpleNamespace(
-        _lock=Lock(), _d435i_vest_estop_enabled=enabled, _d435i_vest_conf_threshold=0.70,
-        _estop_pub=SimpleNamespace(publish=messages.append),
+        _lock=Lock(),
         get_logger=lambda: SimpleNamespace(warning=lambda _: None),
     )
     PerceptionNode.on_yolo(node, SimpleNamespace(data=json.dumps({'detections': detections})))
-    assert [message.data for message in messages] == ([True] if stopped else [])
+    assert not hasattr(node, '_estop_pub')
     assert node._latest_detections == detections
 
 @pytest.mark.parametrize('zone, name, bbox, backside, expected, width', [
@@ -726,14 +720,13 @@ def docker_yolo_node_class(monkeypatch):
     return module.YoloDockerNode
 
 
-@pytest.mark.parametrize('camera, product_class, vest_conf, enabled, stopped', [
-    ('d435i', 'vest', None, True, True),
-    ('d435i', None, 0.85, True, True),
-    ('d435i', None, 0.69, True, False),
-    ('d435i', None, 0.85, False, False),
-    ('webcam', None, 0.85, True, False),
+@pytest.mark.parametrize('camera, product_class, vest_conf, expected_detected', [
+    ('d435i', 'drink_front', 0.95, None),
+    ('d435i', 'vest', 0.95, None),
+    ('webcam', None, 0.85, True),
+    ('webcam', None, 0.69, False),
 ])
-def test_docker_vest_camera_roles(docker_yolo_node_class, camera, product_class, vest_conf, enabled, stopped):
+def test_docker_vest_camera_roles(docker_yolo_node_class, camera, product_class, vest_conf, expected_detected):
     import json
 
     class Boxes(list):
@@ -750,59 +743,35 @@ def test_docker_vest_camera_roles(docker_yolo_node_class, camera, product_class,
         )
 
     cls = docker_yolo_node_class
-    stops, employee_messages = [], []
+    assert not hasattr(cls, '_has_workspace_vest')
+    det_messages, employee_messages = [], []
     node = SimpleNamespace(
-        _d435i_vest_estop_enabled=enabled, _d435i_vest_conf_threshold=0.70,
         _vest_conf_threshold=0.70, conf_threshold=0.40, device='cpu',
         model=model(product_class, 0.70) if product_class else None,
         vest_model=model('fluorescent_vest', vest_conf) if vest_conf is not None else None,
         bridge=SimpleNamespace(imgmsg_to_cv2=lambda *args, **kwargs: np.zeros((20, 20, 3))),
-        estop_pub=SimpleNamespace(publish=stops.append),
         vest_pub=SimpleNamespace(publish=employee_messages.append),
-        det_pub=SimpleNamespace(publish=lambda _: None),
+        det_pub=SimpleNamespace(publish=det_messages.append),
         get_logger=lambda: SimpleNamespace(warning=lambda _: None),
         _estimate_yaw_deg=lambda _: 0.0,
     )
-    node._has_workspace_vest = lambda model, result: cls._has_workspace_vest(node, model, result)
     message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=0)))
     if camera == 'd435i':
         cls.on_color_image(node, message)
         assert not employee_messages
+        assert len(det_messages) == 1
     else:
         cls.on_webcam_image(node, message)
-        assert json.loads(employee_messages[0].data)['detected']
-    assert [message.data for message in stops] == ([True] if stopped else [])
+        assert json.loads(employee_messages[0].data)['detected'] is expected_detected
 
 
-def test_dimension_no_overlap_and_strict_vest_conf():
+def test_dimension_no_overlap():
     from store_vision.core.catalog_utils import infer_product_from_dimensions
 
     # 80x180mm는 빼빼로 영역이며 35N 병(drink_lying)으로 오분류되면 안 됩니다.
     assert infer_product_from_dimensions(80.0, 180.0) == 'pepero_almond'
     assert infer_product_from_dimensions(63.0, 208.0) == 'drink_lying'
     assert infer_product_from_dimensions(63.0, 63.0) == 'drink_standing'
-
-    # bool(True) 및 >1.0 비정상 conf는 비상정지를 유발하지 않아야 합니다.
-    import json
-    from threading import Lock
-    from unittest.mock import Mock
-    from std_msgs.msg import String
-    from store_vision.nodes.perception_node import PerceptionNode
-
-    node = PerceptionNode.__new__(PerceptionNode)
-    node._lock = Lock()
-    node._latest_detections = []
-    node._d435i_vest_estop_enabled = True
-    node._d435i_vest_conf_threshold = 0.7
-    node._estop_pub = Mock()
-    node.get_logger = Mock(return_value=Mock())
-    node.on_yolo(String(data=json.dumps({
-        'detections': [
-            {'class_name': 'vest', 'conf': True, 'bbox_px': [0, 0, 10, 10]},
-            {'class_name': 'vest', 'conf': 2.0, 'bbox_px': [0, 0, 10, 10]},
-        ]
-    })))
-    node._estop_pub.publish.assert_not_called()
 
 
 
@@ -1144,3 +1113,183 @@ def test_depth_silhouette_disambiguates_180_with_feature_pose_and_preserves_box_
     assert 'box_pts_img' in meta_down and meta_down['box_pts_img'].shape == (4, 2)
     assert abs(normalize_rz_360_deg(yaw_down - 0.0)) <= 2.0
     assert v_down < 240.0
+
+
+def test_inbound_3d_top_layer_isolates_cross_stacked_pepero_on_postick():
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    # 하향 수직 스캔 카메라: Base 중심(250, -480) 상공 Z=490mm (바닥 Z=-115mm -> 거리 605mm)
+    # cam +X -> base +X, cam +Y -> base -Y, cam +Z -> base -Z
+    t_base2cam = np.array([
+        [1.0, 0.0, 0.0, 250.0],
+        [0.0, -1.0, 0.0, -480.0],
+        [0.0, 0.0, -1.0, 490.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+    fx = fy = 600.0
+    cx, cy = 320.0, 240.0
+
+    # 1) 1층 단품 포스틱(Z=-56mm -> depth=546mm)은 적층 분리 미발동(None)
+    depth_single = np.full((480, 640), 605.0, dtype=np.float32)
+    depth_single[145:335, 190:450] = 546.0
+    assert PerceptionNode._extract_inbound_top_layer_3d(
+        depth_single, [180, 135, 460, 345], t_base2cam, fx, fy, cx, cy,
+    ) is None
+
+    # 2) +모양 적층: 가로 포스틱(235x180mm, Z=-58mm -> depth=548mm) 위에
+    #    세로 빼빼로(88x162mm, Base X폭 88mm x Base Y길이 162mm, Z=-34mm -> depth=524mm)가 겹치고
+    #    YOLO가 두 뒷면을 하나의 큰 bbox [180, 135, 460, 345]로 병합한 상황
+    depth_cross = np.full((480, 640), 605.0, dtype=np.float32)
+    depth_cross[145:335, 190:450] = 548.0  # 아래층 가로 포스틱 (260x190px)
+    depth_cross[154:326, 273:367] = 524.0  # 위층 세로 빼빼로 (94x172px -> ~82x150mm)
+
+    info = PerceptionNode._extract_inbound_top_layer_3d(
+        depth_cross, [180, 135, 460, 345], t_base2cam, fx, fy, cx, cy,
+    )
+    assert info is not None
+    assert info['inferred_product'] == 'pepero_almond'
+    assert 70.0 <= info['dims_mm'][0] <= 100.0
+    assert 135.0 <= info['dims_mm'][1] <= 175.0
+    assert abs(info['p_base'][2] - (-34.0)) <= 2.0
+    # 빼빼로의 단축(88mm)이 Base X축 방향이므로 그리퍼 파지각(base_rz)은 90°(세로)가 아니라 0°(가로)여야 한다!
+    assert abs(info['base_rz']) <= 8.0
+
+    # 3) 경사진 적층 빼빼로(상단 Z=-28mm ~ 하단 Z=-50mm, 중앙 Z=-39mm): 높은 끝단이 아닌 중심 높이(-39mm)를 반환해야 한다
+    depth_tilted = np.full((480, 640), 605.0, dtype=np.float32)
+    depth_tilted[145:335, 190:450] = 548.0
+    for row in range(154, 326):
+        frac = (row - 154) / max(1, (325 - 154))
+        z_row = -28.0 - 22.0 * frac  # -28mm -> -50mm (중심 -39mm)
+        depth_tilted[row, 273:367] = 490.0 - z_row
+    tilted_info = PerceptionNode._extract_inbound_top_layer_3d(
+        depth_tilted, [180, 135, 460, 345], t_base2cam, fx, fy, cx, cy,
+    )
+    assert tilted_info is not None
+    assert tilted_info['inferred_product'] == 'pepero_almond'
+    assert abs(tilted_info['p_base'][2] - (-39.0)) <= 2.5
+
+    # 3-b) 실물 1단계 실패 재현: 세로 포스틱(Z=-58mm, 중앙 볼록 에어돔 Z=-51mm) 위에
+    #      가로 빼빼로(Z=-40mm, 88x162mm)가 +자로 얹힌 경우 — 아래 포스틱 볼록면(-51mm)이 합쳐져
+    #      폭이 118mm로 부풀거나 중심 Y가 밀리지 않고 정중앙(±2.5mm)과 pepero_almond를 유지해야 한다.
+    depth_puffy = np.full((480, 640), 605.0, dtype=np.float32)
+    depth_puffy[110:370, 225:415] = 548.0  # 아래층 세로 포스틱 기본면 (-58mm)
+    depth_puffy[240:335, 248:392] = 541.0  # 빼빼로 바로 아래쪽 포스틱 볼록 에어돔 (-51mm)
+    depth_puffy[192:288, 228:412] = 530.0  # 위층 가로 빼빼로 (-40mm, 184x96px -> ~85x162mm, 중심 Y=-480mm)
+    puffy_info = PerceptionNode._extract_inbound_top_layer_3d(
+        depth_puffy, [215, 100, 425, 380], t_base2cam, fx, fy, cx, cy,
+    )
+    assert puffy_info is not None
+    assert puffy_info['inferred_product'] == 'pepero_almond'
+    assert 74.0 <= puffy_info['dims_mm'][0] <= 96.0
+    assert abs(puffy_info['p_base'][1] - (-480.0)) <= 2.5
+    assert abs(puffy_info['p_base'][2] - (-40.0)) <= 1.5
+
+    # 3-c) 좌·우 손가락 방향(Roll) + 장축(Pitch) 복합 경사 적층 빼빼로:
+    #      단축 좌측(Z=-34mm) ~ 우측(Z=-46mm, 평균 -40mm)일 때 대칭 절사평균 + Roll 하향 보정이 적용되어야 한다.
+    depth_roll = np.full((480, 640), 605.0, dtype=np.float32)
+    depth_roll[145:335, 190:450] = 548.0
+    for col in range(273, 367):
+        s_frac = (col - 273) / max(1, (366 - 273))
+        for row in range(154, 326):
+            l_frac = (row - 154) / max(1, (325 - 154)) - 0.5
+            z_pt = -34.0 - 12.0 * s_frac - 6.0 * l_frac  # 평균 Z=-40mm, 좌우 편차 12mm
+            depth_roll[row, col] = 490.0 - z_pt
+    roll_info = PerceptionNode._extract_inbound_top_layer_3d(
+        depth_roll, [180, 135, 460, 345], t_base2cam, fx, fy, cx, cy,
+    )
+    assert roll_info is not None
+    assert roll_info['inferred_product'] == 'pepero_almond'
+    assert roll_info['roll_dz_mm'] >= 5.0
+    assert -43.5 <= roll_info['p_base'][2] <= -40.0
+
+    # 3-d) 1층 단품 기울어진 빼빼로(좌측 Z=-76mm ~ 우측 Z=-88mm, 중심 -82mm, roll_dz=12mm) Z 보정 검증
+    depth_single_tilt = np.full((480, 640), 605.0, dtype=np.float32)
+    for col in range(273, 367):
+        s_frac = (col - 273) / max(1, (366 - 273))
+        z_pt = -76.0 - 12.0 * s_frac
+        depth_single_tilt[154:326, col] = 490.0 - z_pt
+    single_res = PerceptionNode._estimate_single_layer_tilt_z_3d(
+        depth_single_tilt,
+        [260, 145, 380, 335],
+        np.array([250.0, -480.0, -82.0], dtype=np.float64),
+        0.0,
+        t_base2cam,
+        fx,
+        fy,
+        cx,
+        cy,
+    )
+    assert single_res is not None
+    assert single_res[2] >= 8.0
+    assert -85.5 <= single_res[0] <= -82.5
+
+    # 4) 포스틱 코너 펴짐(n_pts=4, 기존 포인트) vs 접힘/들뜸(n_pts=8, 꼭짓점 외곽 이동) 판별 검증
+    t_b2g = np.eye(4, dtype=np.float64)
+    box_pts = np.array([[228.0, 118.0], [412.0, 118.0], [412.0, 362.0], [228.0, 362.0]], dtype=np.float64)
+    p_postick = np.array([250.0, -480.0, -58.0], dtype=np.float64)
+    depth_flat_corner = np.full((480, 640), 595.0, dtype=np.float32)  # Z = -105mm (평평하게 펴진 실링 코너)
+    m_flat = PerceptionNode._extract_3d_grasp_point(
+        'postick', box_pts, depth_flat_corner, 548.0, p_postick.copy(), 0.0,
+        t_b2g, t_base2cam, fx, fy, cx, cy,
+    )
+    assert m_flat is not None and m_flat[5] == 4
+    assert 59.0 <= m_flat[3] <= 66.0 and -105.0 <= m_flat[4] <= -95.0
+
+    depth_folded_corner = depth_flat_corner.copy()
+    depth_folded_corner[330:368, 380:418] = 568.0  # 우하단 코너가 접혀 Z = -78mm로 들뜸
+    m_fold = PerceptionNode._extract_3d_grasp_point(
+        'postick', box_pts, depth_folded_corner, 548.0, p_postick.copy(), 0.0,
+        t_b2g, t_base2cam, fx, fy, cx, cy,
+    )
+    assert m_fold is not None and m_fold[5] == 8
+    assert m_fold[3] >= m_flat[3] + 5.0 and m_fold[4] <= m_flat[4] - 5.0  # 꼭짓점 바깥쪽으로 이동!
+
+
+def test_webcam_mirror_and_remote_handover():
+    from threading import Lock
+    from types import SimpleNamespace
+    from store_vision.nodes.webcam_node import WebcamNode
+    from store_vision.nodes.image_utils import image_msg_to_numpy
+
+    published = []
+    released = []
+
+    class DummyCap:
+        def read(self):
+            img = np.zeros((4, 6, 3), dtype=np.uint8)
+            img[:, 0, 2] = 255  # 왼쪽 끝 열만 빨간색(255)
+            return True, img
+
+        def release(self):
+            released.append(True)
+
+    node = object.__new__(WebcamNode)
+    node._override = False
+    node._mode = 'CUSTOMER'
+    node._mock = False
+    node._mock_frame = None
+    node._mirror = True
+    node._release_on_remote = False
+    node._cap_lock = Lock()
+    node._capture = DummyCap()
+    node._retry_at = 0.0
+    node._active_source = 0
+    node.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=lambda: SimpleNamespace(sec=0, nanosec=0)))
+    node.get_name = lambda: 'webcam_node'
+    node.image_pub = SimpleNamespace(publish=lambda msg: published.append(msg))
+    node._health_pub = SimpleNamespace(publish=lambda msg: None)
+
+    WebcamNode._publish_frame(node)
+    assert len(published) == 1
+    mirrored = image_msg_to_numpy(published[0])
+    # 거울 좌우반전으로 왼쪽 끝(col=0) 빨간색이 오른쪽 끝(col=5)으로 이동해야 한다.
+    assert int(mirrored[0, 5, 2]) == 255 and int(mirrored[0, 0, 2]) == 0
+
+    # 기본 설정(release_on_remote=False)에서는 원격 모드에서도 웹캠을 끄지 않고 유지해 /stream/webcam 기반 손 스켈레톤을 공급한다.
+    WebcamNode.on_override(node, SimpleNamespace(data=True))
+    assert node._capture is not None and len(released) == 0
+    # release_on_remote=True일 때만 V4L2 점유를 해제한다.
+    node._release_on_remote = True
+    node._override = False
+    WebcamNode.on_override(node, SimpleNamespace(data=True))
+    assert node._capture is None and len(released) == 1

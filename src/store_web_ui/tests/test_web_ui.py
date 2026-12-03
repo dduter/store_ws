@@ -515,3 +515,111 @@ def test_remote_verify_allows_keyless_toggle(dashboard):
     assert resp.status_code == 200
     assert resp.json()["granted"] is True
     bridge.verify_remote_key.assert_called_once_with("", True)
+
+
+def test_employee_pointcloud_endpoint_and_viewer_panel():
+    from store_web_ui.core.pointcloud_builder import PointCloudBuffer, extract_joint_angles_rad
+
+    state = core.StateStore()
+    frames = core.FrameBuffer()
+    bridge = Mock()
+    pc = PointCloudBuffer()
+    client = ApiClient(create_app(state, bridge, frames, pointcloud_buffer=pc))
+
+    html = client.get("/").text
+    assert 'id="pointcloud-canvas"' in html
+    assert 'class="store-vision-grid"' in html
+    meshes_resp = client.get("/static/robot_meshes.json")
+    assert meshes_resp.status_code == 200
+    meshes = meshes_resp.json()
+    assert "link_0" in meshes and "rg2_base" in meshes and "rg2_inner_finger" in meshes
+
+    # 초기 상태(Depth 미수신): 3D 로봇 링크 체인 + 매장 설비(폐기상자/구매쇼핑백/진열대) 포함
+    init_res = client.get("/api/pointcloud").json()
+    assert init_res["ok"] is True
+    assert init_res["live_depth"] is False
+    assert len(init_res["links_mm"]) == 8
+    assert len(init_res["link_frames"]) == 7
+    assert "disposal_box" in init_res["zones"] and "checkout_bag" in init_res["zones"]
+    assert len(init_res["zones"]["shelves"]) == 3
+
+    # 순서가 뒤섞인 JointState 이름 정렬 + RGB-D 프레임 + 3D 파지 마커 반영 검증
+    ordered = extract_joint_angles_rad(
+        ["joint_3", "joint_1", "joint_6", "joint_2", "joint_5", "joint_4"],
+        [1.57, 0.0, 0.0, 0.0, 1.57, 0.0],
+    )
+    assert ordered == [0.0, 0.0, 1.57, 0.0, 1.57, 0.0]
+    pc.update_joints_rad(ordered)
+    pc.update_intrinsics(300.0, 300.0, 60.0, 40.0)
+    rgb = np.full((80, 120, 3), (40, 180, 90), dtype=np.uint8)
+    depth = np.full((80, 120), 520, dtype=np.uint16)
+    pc.update_color_ros(120, 80, "rgb8", rgb.tobytes())
+    pc.update_depth_ros(120, 80, "16UC1", depth.tobytes())
+    pc.update_markers(json.dumps({
+        "markers": [{
+            "track_id": "det_0",
+            "label": "아몬드 빼빼로",
+            "yolo_class": "pepero_almond_front",
+            "is_backside": False,
+            "depth_layer": 2,
+            "pose_mm": [260.0, -470.0, -34.0, 0.0],
+            "dims_mm": [88.0, 162.0, 23.0],
+            "grasp_point_mm": [260.0, -470.0, -34.0],
+        }]
+    }))
+
+    live_res = client.get("/api/pointcloud").json()
+    assert live_res["live_depth"] is True
+    assert live_res["live_joints"] is True
+    assert live_res["count"] > 0
+    assert len(live_res["pts_b64"]) > 0
+    assert len(live_res["markers"]) == 1
+    assert live_res["markers"][0]["depth_layer"] == 2
+
+
+def test_employee_expiry_auto_reload_and_handcam_toggle_ui(dashboard):
+    client, state, *_ = dashboard
+    html = client.get("/").text
+    assert '<button id="hand-cam-toggle" type="button">' in html
+    assert 'id="employee-expiry-banner"' in html
+    assert 'id="vest-pip-img"' in html
+    assert 'id="vest-pip-video"' in html
+    assert 'id="remote-toggle-btn"' in html
+    assert 'id="realsense-fullscreen-btn"' in html
+    assert 'id="admin-mode-remote"' not in html
+    assert 'class="remote-ar-stage"' in html
+    assert 'class="remote-guide-list"' in html
+    assert "폐기 박스 전달해줘" not in html
+    js = client.get("/static/app.js").text
+    assert "triggerVestGateReload" in js
+    assert "renderEmployeeExpiryAlarm" in js
+    assert "formatCustomerProgress" in js
+    assert "yaw: Math.PI * 1.5" in js
+    assert "ctx.clearRect(0, 0, width, height)" in js
+    assert 'sessionStorage.setItem("reloadToVestGate", "1")' in js
+    assert "location.reload()" in js
+
+    state.set_mode("EMPLOYEE")
+    state.update_node_health("orchestrator", True, "OK", "mode=EMPLOYEE rem=24.5 task=false", {"sec": 1, "nanosec": 0})
+    snap = client.get("/api/state").json()
+    assert snap["employee_timer"] == {"remaining_sec": 24.5, "task_active": False}
+
+    pc_init = client.get("/api/pointcloud").json()
+    ib = pc_init["zones"]["inbound_box"]
+    disp = pc_init["zones"]["disposal_box"]
+    assert abs((disp["x_range"][1] - disp["x_range"][0]) - (ib["x_range"][1] - ib["x_range"][0])) <= 0.2
+    assert disp["y_range"] == ib["y_range"]
+    # 기본 초기 로봇팔 자세가 홈자세(TCP X≈367mm, Y≈0mm)인지 검증
+    tcp_pt = pc_init["links_mm"][-1]
+    assert 340.0 <= tcp_pt[0] <= 410.0 and abs(tcp_pt[1]) <= 20.0
+    assert "remote_safety" in pc_init["zones"]
+    assert 'id="verify-cam-box"' in html and 'id="approve-remote-request"' in html
+    assert 'id="pc-toggle-restricted"' in html
+
+    # 담배 요청 -> 승인 -> 판매완료(/api/remote/complete_sale) 상태 전이 검증
+    client.post("/api/remote_request", json={"active": True, "stage": "requested", "item": "담배", "message": "요청"})
+    assert client.get("/api/state").json()["remote_request_stage"] == "requested"
+    client.post("/api/remote_request", json={"active": True, "stage": "approved", "item": "담배", "message": "승인"})
+    assert client.get("/api/state").json()["remote_request_stage"] == "approved"
+    r3 = client.post("/api/remote/complete_sale", json={}).json()
+    assert r3["ok"] is True and r3["remote_request"]["active"] is False and r3["remote_request_stage"] == "completed"
