@@ -6,5 +6,5 @@ services:
           devices: !reset []
     volumes:
       - ../config/weights:/config/weights:ro
-      - /home/yongsoo/.config/cyclonedds/cyclonedds.xml:/config/cyclonedds.xml:ro
+      - ../config/cyclonedds.xml:/config/cyclonedds.xml:ro
       - ./vision_ws/store_yolo_docker/store_yolo_docker/yolo_docker_node.py:/workspace/install/store_yolo_docker/lib/python3.12/site-packages/store_yolo_docker/yolo_docker_node.py:ro

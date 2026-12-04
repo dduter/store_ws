@@ -4,13 +4,19 @@
             xsi:schemaLocation="https://cdds.io/config https://raw.githubusercontent.com/eclipse-cyclonedds/cyclonedds/master/etc/cyclonedds.xsd">
   <Domain id="any">
     <General>
-      <AllowMulticast>true</AllowMulticast>
+      <!-- 단일 PC (호스트 + Docker) 기본 설정. 다중 PC 통신 시 아래 주석 참고 -->
+      <Interfaces>
+        <NetworkInterface name="lo"/>
+      </Interfaces>
+      <AllowMulticast>false</AllowMulticast>
     </General>
     <Discovery>
       <Peers>
         <Peer address="127.0.0.1"/>
+        <!-- 다중 PC 통신 시 Interfaces 제거, AllowMulticast=true 및 아래 Peer IP 복원:
         <Peer address="172.24.1.204"/>
         <Peer address="172.24.2.132"/>
+        -->
       </Peers>
     </Discovery>
     <Internal>

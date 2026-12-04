@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live USB webcam + vest YOLO detection overlay viewer for laptop display."""
+"""Live USB webcam + vest YOLO detection overlay viewer with Korean banner."""
 
 import json
 from pathlib import Path
@@ -11,6 +11,7 @@ from PIL import ImageDraw, ImageFont
 import rclpy
 from cv_bridge import CvBridge
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 
@@ -43,7 +44,8 @@ class VestOverlayViewer(Node):
         self._vest_detected = False
         self._latest_dets: list[dict] = []
 
-        self.create_subscription(Image, '/webcam/image_raw', self.on_image, 10)
+        sensor_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(Image, '/webcam/image_raw', self.on_image, sensor_qos)
         self.create_subscription(String, '/store/vision/vest_detected', self.on_vest, 10)
         self.create_timer(1.0 / 30.0, self.on_render)
         self.get_logger().info('Vest viewer started. Press "q" in the window to quit.')
@@ -54,8 +56,13 @@ class VestOverlayViewer(Node):
     def on_vest(self, msg: String) -> None:
         try:
             payload = json.loads(msg.data)
-            self._vest_detected = bool(payload.get('vest_detected', False))
-            self._latest_dets = payload.get('detections', [])
+            if not isinstance(payload, dict):
+                return
+            self._vest_detected = bool(payload.get('detected', payload.get('vest_detected', False)))
+            boxes = payload.get('boxes')
+            if not isinstance(boxes, list):
+                boxes = payload.get('detections', [])
+            self._latest_dets = boxes if isinstance(boxes, list) else []
         except json.JSONDecodeError:
             pass
 
@@ -75,7 +82,6 @@ class VestOverlayViewer(Node):
         pil_img = PilImage.fromarray(cv2.cvtColor(vis, cv2.COLOR_BGR2RGB))
         draw = ImageDraw.Draw(pil_img)
 
-        # Top-left status banner
         banner = '직원 모드 (조끼 감지됨)' if self._vest_detected else '고객 모드 (조끼 미감지)'
         banner_bg = (0, 180, 0) if self._vest_detected else (60, 60, 60)
         btb = draw.textbbox((0, 0), banner, font=self._font)
