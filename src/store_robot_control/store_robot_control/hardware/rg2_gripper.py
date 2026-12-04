@@ -56,10 +56,19 @@ class RG2Gripper:
             raise ConnectionError("그리퍼 Modbus 연결이 필요합니다.")
         method = getattr(self._client, method_name)
         unit_key = "device_id" if "device_id" in signature(method).parameters else "slave"
-        response = method(**kwargs, **{unit_key: self.UNIT_ID})
-        if response.isError():
-            raise ConnectionError(f"그리퍼 Modbus 요청 실패 ({method_name}): {response}")
-        return response
+        last_error = None
+        for attempt in range(3):
+            try:
+                response = method(**kwargs, **{unit_key: self.UNIT_ID})
+            except Exception as exc:
+                last_error = exc
+            else:
+                if response is not None and not response.isError():
+                    return response
+                last_error = response
+            if attempt < 2:
+                sleep(0.05)
+        raise ConnectionError(f"그리퍼 Modbus 요청 실패 ({method_name}): {last_error}")
 
     def _read_register(self, address):
         return self._request("read_holding_registers", address=address, count=1).registers[0]

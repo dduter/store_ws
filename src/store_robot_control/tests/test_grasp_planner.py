@@ -89,7 +89,7 @@ def test_special_categories_disable_reorient(planner, category):
 def test_measured_product_overrides(planner):
     pepero = planner.plan_grasp("pepero_almond")
     assert pepero.category == "pepero_almond"
-    assert (pepero.open_width_mm, pepero.grasp_width_mm, pepero.grasp_force_n) == (108.0, 84.0, 3.0)
+    assert (pepero.open_width_mm, pepero.grasp_width_mm, pepero.grasp_force_n) == (110.0, 76.0, 5.0)
     assert pepero.reorient_mode == "back_tilt_vertical_flip"
     assert pepero.vertical_edge_offset_mm == 80.0
     assert (
@@ -99,7 +99,7 @@ def test_measured_product_overrides(planner):
         pepero.pick_transit_z_mm,
         pepero.place_z_offset_mm,
         pepero.pick_grasp_force_n,
-    ) == (0.0, 0.0, 0.0, None, 0.0, 10.0)
+    ) == (0.0, 0.0, 0.0, None, 0.0, 5.0)
     assert planner.plan_grasp("pepero_almond_front", force_override_n=14.0).pick_grasp_force_n is None
 
     postick = planner.plan_grasp("postick")

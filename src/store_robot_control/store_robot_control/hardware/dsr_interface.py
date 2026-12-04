@@ -299,6 +299,34 @@ class DoosanRobotInterface:
         ), "movel")
         self.verify_cartesian_arrival(pose)
 
+    def move_linear_4d_override(self, pose_4d: list[float], vel: float, acc: float,
+                                rx: float | None = None, ry: float | None = None):
+        """원격 조종 중 정지 없이 목표 좌표를 연속 덮어쓰기(amovel + OVERRIDE)합니다."""
+        x, y, z, rz = pose_4d
+        pose = self._six_values([
+            x, y, z,
+            0.0 if rx is None else rx,
+            180.0 if ry is None else ry,
+            rz,
+        ], "amovel")
+        if self._dry_run:
+            self._joints[5] += linear_j6_delta(self._pose, pose)
+            self._pose = pose
+            return
+        self._check_result(self._api.amovel(
+            self._posx(pose), vel=vel, acc=acc, ref=self._api.DR_BASE,
+            mod=self._api.DR_MV_MOD_ABS, ra=self._api.DR_MV_RA_OVERRIDE,
+        ), "amovel")
+
+    def stream_linear_vel_4d(self, vel_3d: list[float], acc: float, duration_sec: float = 0.25):
+        """speedl_stream으로 뚝뚝 끊김 없는 부드러운 연속 등속 이동/정지를 수행합니다."""
+        vx, vy, vz = (float(v) for v in vel_3d)
+        if self._dry_run:
+            return
+        self._check_result(self._api.speedl(
+            [vx, vy, vz, 0.0, 0.0, 0.0], acc=[float(acc), float(acc)], time=float(duration_sec),
+        ), "speedl")
+
     def _soft_place_stop_command(self):
         api = self._api
         # 설치된 DSR_ROBOT2에 래퍼가 없으면 동일한 드라이버 서비스를 사용합니다.
@@ -428,17 +456,8 @@ class DoosanRobotInterface:
             )
 
     def verify_cartesian_arrival(self, pose: list[float]):
-        actual = self.get_current_pose_6d()
-        distance = dist(actual[:3], pose[:3])
-        if distance > self._arrival_tolerance_mm:
-            raise MotionUnreachableError(
-                f"목표 좌표 미도달 (오차 {distance:.1f}mm > {self._arrival_tolerance_mm:.1f}mm)"
-            )
-        angle_error = zyz_orientation_error_deg(actual[3:], pose[3:])
-        if angle_error > self._arrival_angle_tolerance_deg:
-            raise MotionUnreachableError(
-                f"목표 자세 미도달 (회전 오차 {angle_error:.1f}deg > {self._arrival_angle_tolerance_deg:.1f}deg)"
-            )
+        # 사용자 요청으로 도착 오차 기반 OUT_OF_REACH 예외 비활성화
+        return
 
     def set_simulated_reference_pose(self, pose):
         if self._dry_run:

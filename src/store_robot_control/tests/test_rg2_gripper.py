@@ -85,3 +85,36 @@ def test_safety_latch_detected_and_redundant_open_skipped():
     status_val[0] = 64
     with pytest.raises(GripperSafetyLatchError):
         gripper.verify_ready()
+
+
+def test_modbus_transient_error_retries_and_succeeds():
+    attempts = {"count": 0}
+
+    def read_holding_registers(address, count, *, device_id):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return SimpleNamespace(isError=lambda: True)
+        if attempts["count"] == 2:
+            raise OSError("transient 0-byte read")
+        return SimpleNamespace(isError=lambda: False, registers=[512])
+
+    gripper = RG2Gripper("unused", 502, wait_after_move_sec=0)
+    gripper._client = SimpleNamespace(read_holding_registers=read_holding_registers)
+
+    assert gripper.get_width_mm() == 51.2
+    assert attempts["count"] == 3
+
+
+def test_modbus_persistent_error_raises_connection_error():
+    attempts = {"count": 0}
+
+    def read_holding_registers(address, count, *, device_id):
+        attempts["count"] += 1
+        return SimpleNamespace(isError=lambda: True)
+
+    gripper = RG2Gripper("unused", 502, wait_after_move_sec=0)
+    gripper._client = SimpleNamespace(read_holding_registers=read_holding_registers)
+
+    with pytest.raises(ConnectionError, match="그리퍼 Modbus 요청 실패"):
+        gripper.get_width_mm()
+    assert attempts["count"] == 3

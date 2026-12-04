@@ -38,3 +38,31 @@ def assign_depth_layers(
                     break
         result.append(dict(det, depth_layer=layer))
     return result
+
+
+def filter_overwhelmingly_highest(
+    detections: list[dict],
+    overwhelming_gap_mm: float = 40.0,
+    similar_tolerance_mm: float = 25.0,
+) -> list[dict]:
+    """높이(depth_mm)가 비슷하면 전체를 유지하고, 압도적으로 높은 객체가 있을 때만 최상단 그룹만 남긴다."""
+    valid_depths = [
+        det.get('depth_mm', 0.0)
+        for det in detections
+        if isfinite(det.get('depth_mm', 0.0)) and det.get('depth_mm', 0.0) > 0
+    ]
+    if len(valid_depths) <= 1:
+        return list(detections)
+
+    min_depth = min(valid_depths)
+    max_depth = max(valid_depths)
+    if max_depth - min_depth <= overwhelming_gap_mm:
+        return list(detections)
+
+    cutoff = min_depth + similar_tolerance_mm
+    return [
+        det
+        for det in detections
+        if isfinite(det.get('depth_mm', 0.0))
+        and 0 < det.get('depth_mm', 0.0) <= cutoff
+    ]

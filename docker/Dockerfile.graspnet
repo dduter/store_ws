@@ -1,0 +1,44 @@
+FROM pytorch/pytorch:2.4.1-cuda12.1-cudnn9-devel
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV TORCH_CUDA_ARCH_LIST="8.9"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    wget \
+    build-essential \
+    libgl1 \
+    libglib2.0-0 \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt
+RUN git clone --depth 1 https://github.com/graspnet/graspnet-baseline.git && \
+    git clone --depth 1 https://github.com/graspnet/graspnetAPI.git
+
+RUN pip3 install --no-cache-dir \
+    "numpy<2" \
+    Cython \
+    scipy \
+    open3d \
+    Pillow \
+    tqdm \
+    fastapi \
+    uvicorn
+
+# Patch deprecated PyTorch C++ headers if needed & compile pointnet2 / knn
+WORKDIR /opt/graspnet-baseline/pointnet2
+RUN python3 setup.py install
+
+WORKDIR /opt/graspnet-baseline/knn
+RUN python3 setup.py install
+
+WORKDIR /opt/graspnetAPI
+RUN pip3 install --no-cache-dir --no-build-isolation .
+
+WORKDIR /opt/graspnet-baseline
+RUN apt-get update && apt-get install -y --no-install-recommends libegl1 libusb-1.0-0 && rm -rf /var/lib/apt/lists/*
+COPY graspnet_server.py /opt/graspnet-baseline/graspnet_server.py
+
+EXPOSE 8091
+CMD ["python3", "/opt/graspnet-baseline/graspnet_server.py"]

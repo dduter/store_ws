@@ -168,6 +168,14 @@ class FeaturePoseEstimator:
             f'{cls}_front',
             f'{low}_front',
         ]
+        if 'back' in low:
+            if low in self._refs:
+                return self._refs[low]
+            merged: list[_PoseReferenceEntry] = []
+            for back_key in ('product_back', 'postick_back', 'pepero_almond_back', 'drink_back'):
+                merged.extend(self._refs.get(back_key, ()))
+            if merged:
+                return merged
         for key in candidates:
             if key and key in self._refs:
                 return self._refs[key]
@@ -266,3 +274,16 @@ class FeaturePoseEstimator:
                 )
 
         return best_result if best_result is not None else empty
+
+    def estimate_front_or_back(self, roi_bgr: np.ndarray, class_name: str) -> tuple[str, FeaturePoseResult]:
+        """Verify *_front YOLO detections against *_back SIFT references when available."""
+        front_res = self.estimate_from_crop(roi_bgr, class_name)
+        low = str(class_name or '').strip().lower()
+        canonical = self._CLASS_ALIASES.get(low, low)
+        if 'front' in canonical:
+            back_key = canonical.replace('_front', '_back')
+            if back_key in self._refs:
+                back_res = self.estimate_from_crop(roi_bgr, back_key)
+                if back_res.matched and back_res.inliers >= max(12, int(front_res.inliers * 1.5)):
+                    return ('product_back', back_res)
+        return (class_name, front_res)

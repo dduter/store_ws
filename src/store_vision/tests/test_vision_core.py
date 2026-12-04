@@ -25,7 +25,7 @@ from store_vision.core.coordinate_math import (
     pixel_to_camera_3d,
     pose_6d_to_matrix,
 )
-from store_vision.core.depth_layer import assign_depth_layers
+from store_vision.core.depth_layer import assign_depth_layers, filter_overwhelmingly_highest
 from store_vision.core.vision_vlm import (
     VlmInspector,
     crop_roi_bgr,
@@ -118,6 +118,22 @@ def test_assign_depth_layers(depths, expected):
     detections = [{'depth_mm': depth} for depth in depths]
     assert [row['depth_layer'] for row in assign_depth_layers(detections)] == expected
     assert all('depth_layer' not in row for row in detections)
+
+
+def test_filter_overwhelmingly_highest():
+    similar = [
+        {'id': 'a', 'depth_mm': 375.0},
+        {'id': 'b', 'depth_mm': 385.0},
+        {'id': 'c', 'depth_mm': 405.0},
+    ]
+    assert [d['id'] for d in filter_overwhelmingly_highest(similar)] == ['a', 'b', 'c']
+    stacked = [
+        {'id': 'top1', 'depth_mm': 300.0},
+        {'id': 'top2', 'depth_mm': 315.0},
+        {'id': 'bottom', 'depth_mm': 380.0},
+    ]
+    assert [d['id'] for d in filter_overwhelmingly_highest(stacked)] == ['top1', 'top2']
+    assert filter_overwhelmingly_highest([]) == []
 
 
 @pytest.mark.parametrize('raw', ['2026.11.26', '26.11.26', '2026-11-26', ' 2026/11/26 '])
@@ -342,9 +358,9 @@ def test_perception_node_scan_split_stages():
 
 
 @pytest.mark.parametrize(('key', 'canonical', 'category', 'width'), [
-    ('pepero_almond_front', 'pepero_almond_front', 'paper_box', 84.0),
-    ('pepero', 'pepero_almond_front', 'paper_box', 84.0),
-    ('PEPERO', 'pepero_almond_front', 'paper_box', 84.0),
+    ('pepero_almond_front', 'pepero_almond_front', 'paper_box', 76.0),
+    ('pepero', 'pepero_almond_front', 'paper_box', 76.0),
+    ('PEPERO', 'pepero_almond_front', 'paper_box', 76.0),
     ('postick_front', 'postick_front', 'snack_bag', 0.0),
     ('drink_front', 'drink_front', 'bottle', 20.0),
     ('product_back', 'product_back', 'product_back', 40.0),
@@ -496,7 +512,7 @@ def test_on_yolo_stores_detections_without_vest_estop(name, confidence):
     assert node._latest_detections == detections
 
 @pytest.mark.parametrize('zone, name, bbox, backside, expected, width', [
-    ('all', 'product_back', [10, 10, 98, 172], True, 'pepero_almond', 84.0),
+    ('all', 'product_back', [10, 10, 98, 172], True, 'pepero_almond', 76.0),
     ('all', 'unknown', [10, 10, 190, 245], True, 'postick', 0.0),
     ('all', 'product_back', [10, 10, 73, 218], True, 'drink_lying', 0.0),
     ('all', 'product_back', [10, 10, 40, 110], True, 'product_back', 40.0),

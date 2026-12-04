@@ -137,8 +137,8 @@ def test_gripper_debounce_closes_and_opens(rig):
     assert verify(node).granted
     assert node._force == pytest.approx(3.0)
     for now, closed, width in [
-        (0.0, True, 110), (0.49, True, 110), (0.5, True, 46),
-        (0.6, False, 46), (1.09, False, 46), (1.1, False, 80),
+        (0.0, True, 110), (0.49, True, 110), (0.5, True, 55),
+        (0.6, False, 55), (1.09, False, 55), (1.1, False, 80),
     ]:
         clock.now = now
         send(node, gripper_closed=closed)
@@ -379,14 +379,25 @@ def test_edge_pan_xy_and_finger_z_mode():
     assert hud["mode"] == "XY" and cmd["dx_px"] > 15.0 and cmd["dy_px"] == 0.0 and cmd["dz_px"] == 0.0
     assert cmd["gripper_closed"] is True
 
-    # 검지 1개(8) 또는 브이 2개(8, 12)를 화면 위쪽(0.1)으로 올리면 +Z, 그리퍼 상태(CLOSED) 유지
-    for tips in ((8,), (8, 12)):
-        cmd, hud = hand_client.landmarks_to_edge_pan_command(
-            make_hand(0.9, 0.1, tips), 640, 480, prev_gripper_closed=True,
-        )
-        assert hud["mode"] == "Z"
-        assert cmd["dx_px"] == 0.0 and cmd["dy_px"] == 0.0 and cmd["dz_px"] > 15.0
-        assert cmd["gripper_closed"] is True
+    # 브이 2개(8, 12)를 화면 위쪽(0.1)으로 올리면 +Z, 그리퍼 상태(CLOSED) 유지
+    cmd, hud = hand_client.landmarks_to_edge_pan_command(
+        make_hand(0.9, 0.1, (8, 12)), 640, 480, prev_gripper_closed=True,
+    )
+    assert hud["mode"] == "Z"
+    assert cmd["dx_px"] == 0.0 and cmd["dy_px"] == 0.0 and cmd["dz_px"] > 15.0
+    assert cmd["gripper_closed"] is True
+
+    # 검지 1개(8)는 Z 모드가 아니라 XY 모드로 동작
+    cmd, hud = hand_client.landmarks_to_edge_pan_command(
+        make_hand(0.95, 0.5, (8,)), 640, 480, prev_gripper_closed=True,
+    )
+    assert hud["mode"] == "XY" and cmd["dx_px"] > 15.0 and cmd["dz_px"] == 0.0
+
+    # 대각선(우상단) 이동 시에도 상하/좌우와 동일한 등속 크기(max_cmd_px=60) 유지
+    cmd_diag, _ = hand_client.landmarks_to_edge_pan_command(
+        make_hand(0.95, 0.05, (8, 12, 16, 20)), 640, 480,
+    )
+    assert hypot(cmd_diag["dx_px"], cmd_diag["dy_px"]) == pytest.approx(60.0, abs=1e-6)
 
     # 브이를 화면 아래쪽(0.9)으로 내리면 -Z, 그리퍼 상태(OPEN) 유지
     cmd, hud = hand_client.landmarks_to_edge_pan_command(
@@ -447,3 +458,89 @@ def test_real_remote_cigarette_safety_envelope_and_bag_drop(rig, monkeypatch):
     send(node, dy=1000)
     node._control_tick()
     assert node._robot.get_current_pose_4d()[1] <= -335.0
+
+
+def test_webcam_sends_stop_once_when_hand_disappears(monkeypatch):
+    monkeypatch.setattr(hand_client, "sleep", lambda _: None)
+    frame = SimpleNamespace(shape=(480, 640, 3))
+    cv2 = SimpleNamespace(flip=lambda f, _: f, cvtColor=lambda f, _: f, COLOR_BGR2RGB=1)
+    landmarks = [SimpleNamespace(x=0.95, y=0.5)] * 21
+    results = iter([
+        SimpleNamespace(multi_hand_landmarks=[SimpleNamespace(landmark=landmarks)]),
+        SimpleNamespace(multi_hand_landmarks=None),
+        SimpleNamespace(multi_hand_landmarks=None),
+    ])
+    detector = SimpleNamespace(process=lambda _: next(results))
+    hands = SimpleNamespace(Hands=lambda **_: nullcontext(detector))
+    camera = SimpleNamespace(read=lambda: (True, frame))
+    published = []
+    running = iter([True, True, True, False])
+
+    hand_client._run_webcam(
+        (cv2, hands, camera), published.append, lambda: next(running), 15.0, no_preview=True,
+    )
+
+    assert len(published) == 2
+    assert published[0]["dx_px"] > 15.0
+    assert published[1] == {
+        "dx_px": 0.0, "dy_px": 0.0, "dz_px": 0.0, "gripper_closed": True, "stop": True,
+    }
+
+
+def test_activate_remote_mode_empty_key_returns_false():
+    assert hand_client.activate_remote_mode(None, "", True) is False
+
+
+def test_one_euro_filter_smooths_and_tracks():
+    filt = hand_client.OneEuroFilter(min_cutoff=1.0, beta=0.05)
+    assert filt.filter(0.0, 0.0) == 0.0
+    # 1프레임 스파이크는 완화되고, 지속 입력은 따라가야 합니다.
+    v1 = filt.filter(100.0, 0.05)
+    assert 0.0 < v1 < 100.0
+    v2 = filt.filter(100.0, 0.10)
+    assert v1 < v2 <= 100.0
+
+
+def test_webcam_confidence_jump_guard_and_shortcuts(monkeypatch):
+    monkeypatch.setattr(hand_client, "sleep", lambda _: None)
+    frame = SimpleNamespace(shape=(480, 640, 3))
+    keys = iter([-1, -1, 32, ord("h"), ord("q")])
+    cv2 = SimpleNamespace(
+        flip=lambda f, _: f,
+        cvtColor=lambda f, _: f,
+        COLOR_BGR2RGB=1,
+        FONT_HERSHEY_SIMPLEX=0,
+        line=lambda *a: None,
+        circle=lambda *a: None,
+        rectangle=lambda *a: None,
+        arrowedLine=lambda *a: None,
+        putText=lambda *a: None,
+        imshow=lambda *a: None,
+        waitKey=lambda _: next(keys),
+        destroyAllWindows=lambda: None,
+    )
+    monkeypatch.setenv("DISPLAY", ":1")
+    hand_r = [SimpleNamespace(x=0.95, y=0.5)] * 21
+    hand_l = [SimpleNamespace(x=0.05, y=0.5)] * 21
+    low_score = [SimpleNamespace(classification=[SimpleNamespace(score=0.3)])]
+    high_score = [SimpleNamespace(classification=[SimpleNamespace(score=0.95)])]
+    results = iter([
+        SimpleNamespace(multi_hand_landmarks=[SimpleNamespace(landmark=hand_r)], multi_handedness=high_score),
+        SimpleNamespace(multi_hand_landmarks=[SimpleNamespace(landmark=hand_l)], multi_handedness=low_score),
+        SimpleNamespace(multi_hand_landmarks=[SimpleNamespace(landmark=hand_r)], multi_handedness=high_score),
+        SimpleNamespace(multi_hand_landmarks=[SimpleNamespace(landmark=hand_r)], multi_handedness=high_score),
+        SimpleNamespace(multi_hand_landmarks=[SimpleNamespace(landmark=hand_r)], multi_handedness=high_score),
+    ])
+    detector = SimpleNamespace(process=lambda _: next(results))
+    hands = SimpleNamespace(Hands=lambda **_: nullcontext(detector))
+    camera = SimpleNamespace(read=lambda: (True, frame))
+    published = []
+
+    hand_client._run_webcam(
+        (cv2, hands, camera), published.append, lambda: True, 15.0, no_preview=False,
+    )
+
+    # 1: 정상 이동, 2: 신뢰도 미달 -> stop=True, 3: Space 일시정지, 4: H 홈 복귀, 5: Q 종료
+    assert published[0]["dx_px"] > 15.0
+    assert published[1]["stop"] is True
+    assert published[2]["go_home"] is True

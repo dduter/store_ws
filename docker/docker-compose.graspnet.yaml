@@ -1,0 +1,20 @@
+services:
+  graspnet:
+    build:
+      context: .
+      dockerfile: Dockerfile.graspnet
+    container_name: graspnet-server
+    network_mode: host
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    environment:
+      - GRASPNET_CHECKPOINT=/config/weights/checkpoint-rs.tar
+    volumes:
+      - ../config/weights:/config/weights:ro
+    restart: unless-stopped

@@ -86,6 +86,44 @@ def camera_yaw_to_base_rz(
     return 180.0 if directed and rz == -180.0 else rz
 
 
+def closing_yaw_to_inbound_raw_rz(yaw_deg: float, *, directed: bool = False) -> float:
+    """base_link 기준 그리퍼 개폐축 yaw(도)를 입고박스 하향 파지용 raw_rz로 변환한다.
+
+    Doosan ZYZ(0, 180, rz)의 tcp_y 방향각(90 - rz)과 executor_node의 -brz 반전을
+    결합해 raw_rz = +yaw 를 넘기면 최종 rz = -yaw 가 되어 yaw≈-45° 부근에서도
+    180° 대칭 함정 없이 직교(+90° 차이) 각도로 정확히 회전한다.
+    directed=True이면 360° 방향(-180, 180]을 유지해 180° 접기를 하지 않는다.
+    """
+    norm = normalize_rz_360_deg if directed else normalize_rz_deg
+    return round(norm(float(yaw_deg)), 1)
+
+
+def approach_vec_to_zyz(
+    final_rz_deg: float,
+    approach_vec: tuple[float, float, float] | list[float],
+) -> tuple[float, float, float]:
+    """수직 하향 ZYZ(0, 180, final_rz_deg)를 approach_vec 방향으로 회전한 6D ZYZ(rx, ry, rz)를 반환한다."""
+    a = np.asarray(approach_vec, dtype=np.float64)
+    n = float(np.linalg.norm(a))
+    if n < 1e-6 or not np.isfinite(a).all():
+        return (0.0, 180.0, float(final_rz_deg))
+    a /= n
+    z_vert = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    dot = float(np.clip(np.dot(z_vert, a), -1.0, 1.0))
+    if dot >= 0.9994:  # ~2 deg 이내면 순수 수직 유지
+        return (0.0, 180.0, float(final_rz_deg))
+    r_vert = Rotation.from_euler("ZYZ", [0.0, 180.0, float(final_rz_deg)], degrees=True).as_matrix()
+    axis = np.cross(z_vert, a)
+    ax_n = float(np.linalg.norm(axis))
+    if ax_n < 1e-6:
+        return (0.0, 180.0, float(final_rz_deg))
+    axis /= ax_n
+    angle = float(np.arccos(dot))
+    r_tilt = Rotation.from_rotvec(axis * angle).as_matrix()
+    rx, ry, rz = (float(v) for v in Rotation.from_matrix(r_tilt @ r_vert).as_euler("ZYZ", degrees=True))
+    return (round(rx, 2), round(ry, 2), round(rz, 2))
+
+
 def is_valid_se3_matrix(matrix: np.ndarray) -> bool:
     """4x4 동차 변환 행렬(SE(3))의 직교성·행렬식·하단 행을 검증한다."""
     arr = np.asarray(matrix, dtype=np.float64)

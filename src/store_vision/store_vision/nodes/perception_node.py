@@ -12,7 +12,7 @@ import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 from store_interfaces.msg import ContainerPose, DetectedProduct, NodeHealth
@@ -40,10 +40,11 @@ from store_vision.core.coordinate_math import (
     pose_6d_to_matrix,
 )
 from store_vision.core.contamination_detector import ContaminationDetector
-from store_vision.core.depth_layer import assign_depth_layers
+from store_vision.core.depth_layer import assign_depth_layers, filter_overwhelmingly_highest
 from store_vision.core.expiration_ocr import ExpirationOcrReader, build_vlm_composite
 from store_vision.core.feature_pose import FeaturePoseEstimator, FeaturePoseResult
 from store_vision.core.vision_vlm import VlmInspector, crop_roi_bgr, resolve_vlm_status
+from store_vision.core.world_3d import World3DModel
 from store_vision.nodes.image_utils import image_msg_to_numpy
 
 
@@ -62,6 +63,8 @@ class PerceptionNode(Node):
             ('vlm_max_workers', 4), ('vlm_roi_pad_ratio', 0.05),
             ('contam_window_sec', 1.0), ('contam_min_hits', 2),
             ('layer_gap_mm', 25.0), ('heartbeat_period_sec', 2.0),
+            ('filter_overwhelming_height', True),
+            ('overwhelming_gap_mm', 40.0), ('height_similar_tolerance_mm', 25.0),
             ('fx', 615.0), ('fy', 615.0), ('cx', 320.0), ('cy', 240.0),
         ])
         param = self.get_parameter
@@ -75,6 +78,7 @@ class PerceptionNode(Node):
         self._catalog = load_catalog_index(catalog_path)
         self._containers = load_default_containers(zones_path)
         self._inbound_bounds = load_inbound_bounds(zones_path)
+        self._zone_bounds = self._load_zone_bounds(zones_path)
         self._scan_transform = pose_6d_to_matrix(load_scan_pose_6d(zones_path))
         self._scan_front_transform = pose_6d_to_matrix(load_scan_front_pose_6d(zones_path))
         self._t_gripper2camera = self._load_calibration(calibration_path)
@@ -92,6 +96,9 @@ class PerceptionNode(Node):
         self.feature_pose = FeaturePoseEstimator(ref_dir=config_dir / 'ref_images')
         self.ocr_reader = ExpirationOcrReader()
         self._layer_gap_mm = param('layer_gap_mm').value
+        self._filter_overwhelming_height = bool(param('filter_overwhelming_height').value)
+        self._overwhelming_gap_mm = float(param('overwhelming_gap_mm').value)
+        self._height_similar_tolerance_mm = float(param('height_similar_tolerance_mm').value)
         self._pose_timeout = param('robot_pose_timeout_sec').value
         self._intrinsics = tuple(param(name).value for name in ('fx', 'fy', 'cx', 'cy'))
 
@@ -137,6 +144,12 @@ class PerceptionNode(Node):
         self._health_pub = self.create_publisher(NodeHealth, '/store/node_health', 10)
         self.vlm_debug_pub = self.create_publisher(String, '/store/vlm_inspection_debug', 10)
         self._markers_pub = self.create_publisher(String, '/store/vision/grasp_3d_markers', 10)
+        world_3d_qos = QoSProfile(
+            depth=1, reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self._world_3d = World3DModel(max_views=16, voxel_size_mm=6.0)
+        self._world_3d_pub = self.create_publisher(String, '/store/world_3d_snapshot', world_3d_qos)
         self.create_subscription(
             String, '/store/node_health_raw', self.on_health_raw, 10, callback_group=self._io_group
         )
@@ -311,6 +324,8 @@ class PerceptionNode(Node):
         self, request: ScanWorkspace.Request, response: ScanWorkspace.Response
     ) -> ScanWorkspace.Response:
         response.containers = [ContainerPose(**entry) for entry in self._containers]
+        if request.zone.startswith(('multiview_begin', 'multiview_add', 'multiview_finalize', 'closeup_3d')):
+            return self._handle_multiview_scan(request, response)
         if request.zone == 'closeup' or request.zone.startswith('closeup:'):
             return self._handle_closeup_scan(request, response)
         inbound_scan = request.zone in ('inbound_trial', 'inbound')
@@ -548,6 +563,32 @@ class PerceptionNode(Node):
                         f'[BACK_GUARD] zone={request.zone} postick_front(conf={confidence:.2f}) '
                         f'-> product_back(postick) 하늘색 뒷면 교정 bbox={bbox}'
                     )
+            elif (
+                color is not None
+                and getattr(self, 'feature_pose', None) is not None
+                and hasattr(self.feature_pose, 'estimate_front_or_back')
+                and yolo_cls.lower() in ('pepero_almond', 'pepero_almond_front', 'postick', 'postick_front')
+            ):
+                h_img, w_img = color.shape[:2]
+                pad = max(12, int(0.10 * max(x2 - x1, y2 - y1)))
+                rx1, ry1 = max(0, x1 - pad), max(0, y1 - pad)
+                rx2, ry2 = min(w_img, x2 + pad), min(h_img, y2 + pad)
+                if ry2 - ry1 >= 20 and rx2 - rx1 >= 20:
+                    resolved_cls, s_res = self.feature_pose.estimate_front_or_back(color[ry1:ry2, rx1:rx2], yolo_cls)
+                    if resolved_cls == 'product_back':
+                        if 'pepero' in yolo_cls.lower():
+                            forced_pepero_back = True
+                        else:
+                            forced_postick_back = True
+                        yolo_cls = 'product_back'
+                        mode = None
+                        yaw = normalize_rz_deg(det.get('yaw_deg', 0.0))
+                        _lg = self.get_logger() if hasattr(self, 'get_logger') else None
+                        if _lg is not None and hasattr(_lg, 'info'):
+                            _lg.info(
+                                f'[BACK_GUARD_SIFT] zone={request.zone} ref={s_res.matched_ref} '
+                                f'inliers={s_res.inliers} -> product_back bbox={bbox}'
+                            )
             u, v, depth_mm = preliminary_depth[idx]
             flip_live_scan = request.zone == 'flip_zone' and color is not None
             display_color_scan = (
@@ -947,6 +988,12 @@ class PerceptionNode(Node):
             except Exception:
                 pass
         items = assign_depth_layers(items, layer_gap_mm=self._layer_gap_mm)
+        if request.zone == 'inbound_trial' and getattr(self, '_filter_overwhelming_height', True):
+            items = filter_overwhelmingly_highest(
+                items,
+                overwhelming_gap_mm=getattr(self, '_overwhelming_gap_mm', 40.0),
+                similar_tolerance_mm=getattr(self, '_height_similar_tolerance_mm', 25.0),
+            )
         products = []
         for item in items:
             product = item['product']
@@ -989,7 +1036,158 @@ class PerceptionNode(Node):
             except Exception:
                 pass
 
+        world_3d = getattr(self, '_world_3d', None)
+        if world_3d is not None:
+            try:
+                world_3d.update_single_view(
+                    depth, color, (fx, fy, cx, cy), t_base2gripper, self._t_gripper2camera,
+                    detections=detections, zone=request.zone or 'all',
+                )
+                self._publish_world_3d()
+            except Exception as exc:
+                if hasattr(self, 'get_logger'):
+                    self.get_logger().warning(f'3D 월드 스냅샷 갱신 실패: {exc}')
+
         response.products = products
+        response.success = True
+        response.error_code = 'OK'
+        return response
+
+    def _publish_world_3d(self) -> None:
+        world_3d = getattr(self, '_world_3d', None)
+        pub = getattr(self, '_world_3d_pub', None)
+        if world_3d is None or pub is None:
+            return
+        payload = world_3d.to_web_payload(max_points=10000)
+        pub.publish(String(data=json.dumps(payload, allow_nan=False, ensure_ascii=False)))
+
+    @staticmethod
+    def _load_zone_bounds(zones_path: Path) -> dict:
+        try:
+            import yaml
+            zones = (yaml.safe_load(Path(zones_path).read_text(encoding='utf-8')) or {}).get('zones') or {}
+            bounds = {}
+            if isinstance(zones.get('inbound_box'), dict):
+                bounds['inbound'] = zones['inbound_box']
+            if isinstance(zones.get('display_area'), dict):
+                bounds['display'] = zones['display_area']
+            return bounds
+        except Exception:
+            return {}
+
+    def _handle_multiview_scan(
+        self, request: ScanWorkspace.Request, response: ScanWorkspace.Response
+    ) -> ScanWorkspace.Response:
+        world_3d = getattr(self, '_world_3d', None)
+        if world_3d is None:
+            world_3d = World3DModel(max_views=16, voxel_size_mm=6.0)
+            self._world_3d = world_3d
+
+        zone_cmd = request.zone.strip()
+        sub_zone = zone_cmd.split(':', 1)[1].strip() if ':' in zone_cmd else 'all'
+        if zone_cmd.startswith('multiview_begin'):
+            world_3d.begin_multiview(zone=sub_zone or 'multiview')
+            response.success = True
+            response.error_code = 'OK'
+            return response
+
+        if zone_cmd.startswith('multiview_finalize'):
+            zone_bounds = getattr(self, '_zone_bounds', {}).get(sub_zone)
+            world_3d.finalize_multiview(zone_bounds=zone_bounds)
+            self._publish_world_3d()
+            response.success = True
+            response.error_code = 'OK'
+            return response
+
+        sub_zone = zone_cmd.split(':', 1)[1].strip() if ':' in zone_cmd else 'all'
+        with self._lock:
+            if self._pose_client is not None and hasattr(self, '_frame_ready'):
+                scan_started_ns = self.get_clock().now().nanoseconds
+
+                def _matched_mv_depth():
+                    stamp = getattr(self, '_detection_stamp_ns', 0)
+                    if stamp <= scan_started_ns:
+                        return None
+                    closest = min(
+                        ((abs(ts - stamp), ts, frame)
+                         for ts, frame in self._depth_frames if ts > scan_started_ns),
+                        key=lambda item: item[:2], default=None,
+                    )
+                    return closest if closest is not None and closest[0] <= 150_000_000 else None
+
+                mv_match = self._frame_ready.wait_for(_matched_mv_depth, timeout=3.0)
+                depth = mv_match[2].copy() if mv_match is not None else (
+                    None if self._latest_depth is None else self._latest_depth.copy()
+                )
+            else:
+                depth = None if self._latest_depth is None else self._latest_depth.copy()
+            color = None if self._latest_color is None else self._latest_color.copy()
+            detections = self._latest_detections.copy()
+            fx, fy, cx, cy = self._intrinsics
+            has_camera_info = self._has_camera_info
+
+        if depth is None or not depth.size:
+            response.error_code = 'NO_DEPTH_FRAME'
+            return response
+        if self._t_gripper2camera is None:
+            response.error_code = 'NO_CAMERA_CALIBRATION'
+            return response
+        if not has_camera_info:
+            height, width = depth.shape[:2]
+            cx, cy = width / 2.0, height / 2.0
+
+        t_base2gripper = self._base_to_gripper(sub_zone)
+        if t_base2gripper is None:
+            response.error_code = 'NO_LIVE_ROBOT_POSE'
+            return response
+
+        if color is not None and color.size > 0 and getattr(self, 'feature_pose', None) is not None:
+            r_b2c = (t_base2gripper @ self._t_gripper2camera)[:3, :3]
+            h_img, w_img = color.shape[:2]
+            enriched: list[dict] = []
+            for det in detections:
+                if not isinstance(det, dict):
+                    continue
+                det_c = dict(det)
+                bbox = det_c.get('bbox_px') or det_c.get('bbox')
+                cls_name = str(det_c.get('class_name') or det_c.get('yolo_class') or det_c.get('product_name') or '').strip()
+                if isinstance(bbox, (list, tuple)) and len(bbox) >= 4 and cls_name:
+                    bx1, by1, bx2, by2 = [int(v) for v in bbox[:4]]
+                    pad = max(12, int(0.10 * max(bx2 - bx1, by2 - by1)))
+                    px1, py1 = max(0, bx1 - pad), max(0, by1 - pad)
+                    px2, py2 = min(w_img, bx2 + pad), min(h_img, by2 + pad)
+                    if py2 - py1 >= 20 and px2 - px1 >= 20:
+                        roi = color[py1:py2, px1:px2]
+                        if hasattr(self.feature_pose, 'estimate_front_or_back'):
+                            resolved_cls, f_res = self.feature_pose.estimate_front_or_back(roi, cls_name)
+                            if resolved_cls != cls_name:
+                                det_c['class_name'] = resolved_cls
+                        else:
+                            f_res = self.feature_pose.estimate_from_crop(roi, cls_name)
+                        if f_res.matched:
+                            rad = float(np.deg2rad(f_res.rotation_deg - 90.0))
+                            v_base = r_b2c @ np.array([np.cos(rad), np.sin(rad), 0.0], dtype=np.float64)
+                            n_xy = float(np.hypot(v_base[0], v_base[1]))
+                            if n_xy > 1e-4:
+                                det_c['forward_xy'] = [round(float(v_base[0] / n_xy), 4), round(float(v_base[1] / n_xy), 4)]
+                                det_c['forward_inliers'] = int(f_res.inliers)
+                enriched.append(det_c)
+            detections = enriched
+
+        if zone_cmd.startswith('closeup_3d'):
+            world_3d.refine_target_view(
+                depth, color, (fx, fy, cx, cy), t_base2gripper, self._t_gripper2camera,
+                detections=detections,
+            )
+            self._publish_world_3d()
+            response.success = True
+            response.error_code = 'OK'
+            return response
+
+        world_3d.add_view(
+            depth, color, (fx, fy, cx, cy), t_base2gripper, self._t_gripper2camera,
+            detections=detections,
+        )
         response.success = True
         response.error_code = 'OK'
         return response

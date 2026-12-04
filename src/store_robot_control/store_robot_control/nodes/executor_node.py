@@ -8,9 +8,11 @@ from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Float64MultiArray
+from sensor_msgs.msg import JointState
 from store_interfaces.action import ExecuteRobotTask
 from store_interfaces.msg import NodeHealth
+from store_interfaces.srv import ScanWorkspace
 
 from ..core.blackbox_log import BlackboxLogger
 from ..core.grasp_planner import GraspPlanner
@@ -47,6 +49,7 @@ class ExecutorNode(Node):
 
     def _configure(self):
         config_dir = Path(self.declare_parameter("config_dir", str(find_config_dir())).value).resolve()
+        self._config_dir = config_dir
         settings = load_settings(config_dir / "control_params.yaml")
         workspace = load_settings(config_dir / "workspace_zones.yaml")
         motion = settings["motion"]
@@ -97,6 +100,9 @@ class ExecutorNode(Node):
         if not all(isfinite(value) and value > 0 for value in speeds):
             raise ValueError("속도와 가속도는 유한한 양수여야 합니다.")
         self._check_grip = self.declare_parameter("check_grip_detection", True).value
+        self._multiview_scan_enabled = bool(
+            self.declare_parameter("multiview_scan_enabled", True).value
+        )
         self._apply_depth = self.declare_parameter(
             "apply_grasp_depth_offset", bool(motion.get("apply_grasp_depth_offset", True)),
         ).value
@@ -116,10 +122,15 @@ class ExecutorNode(Node):
         self._active_goal = None
         self._stop_reason = None
         self._stop_fault = False
+        self._live_bound_error = None
         self._stop_futures = []
         self._callback_group = ReentrantCallbackGroup()
         self._stop_group = ReentrantCallbackGroup()
         self._stop_client = None
+        self._joint_state_sub = None
+        self._scan_client = self.create_client(
+            ScanWorkspace, "/store/scan_workspace", callback_group=self._stop_group,
+        )
         robot = workspace["robot"]
         if not self._dry_run:
             from dsr_msgs2.srv import MoveStop
@@ -128,6 +139,10 @@ class ExecutorNode(Node):
             self._stop_request = MoveStop.Request
             self._stop_client = self.create_client(
                 MoveStop, f"/{robot_id}/dsr_controller2/motion/move_stop",
+                callback_group=self._stop_group,
+            )
+            self._joint_state_sub = self.create_subscription(
+                JointState, f"/{robot_id}/joint_states", self._on_joint_states, 10,
                 callback_group=self._stop_group,
             )
             # Doosan API가 이 노드를 직접 스핀하므로 메인 실행기에 등록하지 않습니다.
@@ -161,6 +176,11 @@ class ExecutorNode(Node):
         )
         self._remote_sub = self.create_subscription(
             Bool, "/store/mode/remote_override", self._on_remote_override, REMOTE_OVERRIDE_QOS,
+            callback_group=self._stop_group,
+        )
+        self._pending_approach_vec = None
+        self._approach_sub = self.create_subscription(
+            Float64MultiArray, "/store/grasp_approach_vec", self._on_approach_vec, 10,
             callback_group=self._stop_group,
         )
         self._health = self.create_publisher(NodeHealth, "/store/node_health", 10)
@@ -220,14 +240,15 @@ class ExecutorNode(Node):
     def quick_stop(self):
         if self._stop_client is None:
             return
-        try:
-            future = self._stop_client.call_async(self._stop_request(stop_mode=1))
-            future.add_done_callback(self._on_quick_stop_done)
-            self._stop_futures = [pending for pending in self._stop_futures if not pending.done()]
-            self._stop_futures.append(future)
-        except Exception as exc:
-            self._stop_fault = True
-            self.get_logger().error(f"Doosan 급정지 요청 실패 ({exc})")
+        with self._state:
+            try:
+                future = self._stop_client.call_async(self._stop_request(stop_mode=1))
+                future.add_done_callback(self._on_quick_stop_done)
+                self._stop_futures = [pending for pending in self._stop_futures if not pending.done()]
+                self._stop_futures.append(future)
+            except Exception as exc:
+                self._stop_fault = True
+                self.get_logger().error(f"Doosan 급정지 요청 실패 ({exc})")
 
     def _on_quick_stop_done(self, future):
         try:
@@ -247,6 +268,16 @@ class ExecutorNode(Node):
                 if self._busy:
                     self._stop_reason = "emergency"
                 self.quick_stop()
+            elif not self._stop_pending():
+                self._stop_fault = False
+
+    def _on_approach_vec(self, message):
+        data = list(getattr(message, "data", []) or [])
+        with self._state:
+            if len(data) >= 3 and all(isfinite(float(v)) for v in data[:3]):
+                self._pending_approach_vec = (float(data[0]), float(data[1]), float(data[2]))
+            else:
+                self._pending_approach_vec = None
 
     def _stop_pending(self):
         return any(not future.done() for future in self._stop_futures)
@@ -271,6 +302,7 @@ class ExecutorNode(Node):
             if not self._busy and not self._stop_pending() and not self._stop_fault:
                 self._busy = True
                 self._active_goal = goal_handle
+                self._live_bound_error = None
                 self._stop_reason = "emergency" if self._guard.is_emergency_stopped() else None
                 if self._stop_reason is None and self._remote_override:
                     self._stop_reason = "remote"
@@ -299,24 +331,58 @@ class ExecutorNode(Node):
                 self.quick_stop()
         return CancelResponse.ACCEPT
 
+    def _on_joint_states(self, msg: JointState):
+        if self._dry_run or len(msg.position) < 6:
+            return
+        j6_deg = degrees(float(msg.position[5]))
+        if not self._guard.check_j6_limit(j6_deg):
+            with self._state:
+                if (self._active_goal is not None
+                        and self._active_goal.request.action_type != "home"
+                        and self._live_bound_error is None):
+                    self._live_bound_error = "J6_LIMIT_VIOLATION"
+                    self.get_logger().warning(f"[LIVE_GUARD] 실시간 J6 경계 진입 정지: j6={j6_deg:.2f}°")
+                    self.quick_stop()
+
+    def _check_live_robot_bounds(self):
+        if self._dry_run:
+            return
+        pose = self._robot.get_current_pose_4d()
+        joints = self._robot.get_current_joints()
+        if not self._guard.check_j6_limit(joints[5]):
+            self.quick_stop()
+            raise TaskFailure("J6_LIMIT_VIOLATION", True)
+        check = self._guard.validate_pose(pose)
+        if not check.ok:
+            if check.error_code == "OUT_OF_REACH":
+                return
+            self.quick_stop()
+            self.get_logger().warning(
+                f"[LIVE_GUARD] 실시간 로봇 경계 진입 정지 ({check.error_code}): pose={[round(v, 1) for v in pose]}"
+            )
+            raise TaskFailure(check.error_code, True)
+
     def _check_interruption(self, goal_handle):
         with self._state:
+            if self._live_bound_error is not None:
+                raise TaskFailure(self._live_bound_error, True)
             if self._stop_reason == "emergency" or self._guard.is_emergency_stopped():
                 raise TaskFailure("CANCELED", True)
             if (self._stop_reason in {"cancel", "remote"} or self._remote_override
                     or goal_handle.is_cancel_requested):
                 raise TaskFailure("CANCELED", False)
 
-    def _step(self, handle, stage, index, total, command, *args):
+    def _step(self, handle, stage, index, total, command, *args, **kwargs):
         with self._state:
             self._check_interruption(handle)
+        self._check_live_robot_bounds()
         handle.publish_feedback(ExecuteRobotTask.Feedback(stage=stage, progress=index / total))
         if self._dry_run and self._step_delay:
             sleep(self._step_delay)
         with self._state:
             self._check_interruption(handle)
         try:
-            command(*args)
+            command(*args, **kwargs)
         except TaskFailure as exc:
             if exc.code == "J6_LIMIT_VIOLATION":
                 self.get_logger().warning(f"J6 차단: stage={stage}")
@@ -351,6 +417,7 @@ class ExecutorNode(Node):
                     raise TaskFailure("GRIPPER_NOT_OPEN", True)
         with self._state:
             self._check_interruption(handle)
+        self._check_live_robot_bounds()
 
     def _log_step_failure(self, stage, index, total, exc):
         pose_text = "unknown"
@@ -370,7 +437,19 @@ class ExecutorNode(Node):
             f"rg2_width={width_text} err={exc}"
         )
 
-    def _checked_pose(self, pose):
+    def _finite_pose_4d(self, pose):
+        try:
+            vals = [float(v) for v in pose]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ReorientPlanningError("INVALID_POSE", "유한한 좌표 4개가 필요합니다.") from exc
+        if len(vals) != 4 or not all(map(isfinite, vals)):
+            raise ReorientPlanningError("INVALID_POSE", "유한한 좌표 4개가 필요합니다.")
+        return vals
+
+    def _checked_pose(self, pose, *, strict=False):
+        if not strict and not self._dry_run:
+            # 실기에서는 사전 거부 대신 형식만 검증하고, 실제 상태가 경계에 진입할 때 정지합니다.
+            return self._finite_pose_4d(pose)
         check = self._guard.validate_pose(pose)
         if not check.ok:
             raise ReorientPlanningError(check.error_code, check.message)
@@ -453,7 +532,13 @@ class ExecutorNode(Node):
             self._transit_to_6d(handle, pose_6d)
             return
         reference = self._robot.get_current_joints()
-        joints = self._approach_joint_target(pose_6d, current, reference)
+        try:
+            joints = self._approach_joint_target(pose_6d, current, reference)
+        except MotionUnreachableError as exc:
+            if self._dry_run:
+                raise
+            self.get_logger().warning(f"[OUT_OF_REACH_BYPASS] _approach IK 불가 -> 직선 접근 ({exc})")
+            joints = None
         if joints is None:
             try:
                 self._move_linear(pose)
@@ -911,7 +996,7 @@ class ExecutorNode(Node):
                 check_z = predicted[2]
                 if fraction < 1.0 and high_start_z is not None and check_z <= high_start_z + 10.0:
                     check_z = min(check_z, z_max)
-                self._checked_pose([predicted[0], predicted[1], check_z, predicted[5]])
+                self._checked_pose([predicted[0], predicted[1], check_z, predicted[5]], strict=True)
                 if check_clearance is not None:
                     check_clearance(predicted)
             elif not self._dry_run:
@@ -1322,6 +1407,9 @@ class ExecutorNode(Node):
         return min(px - ex - x_lo, x_hi - (px + ex), py - ey - y_lo, y_hi - (py + ey))
 
     def _execute_grasp_task(self, handle, action, goal, grasp):
+        with self._state:
+            req_approach_vec = self._pending_approach_vec
+            self._pending_approach_vec = None
         if action == "reorient" and grasp.reorient_mode not in {
             "edge_pivot_flip", "gentle_flip", "two_stage_flip", "in_place_yaw_180", "flip_180_in_place",
             "back_tilt_vertical_flip", "in_place_yaw_90", "long_axis_roll_90", "camera_orbit_scan",
@@ -1370,7 +1458,7 @@ class ExecutorNode(Node):
                     reorient_z = max(8.0, reorient_z)
             target[2] = max(z_floor, reorient_z)
         target = self._checked_pose(target)
-        open_args = (grasp.open_width_mm, grasp.grasp_force_n)
+        open_args = (grasp.open_width_mm, max(float(grasp.grasp_force_n), 15.0))
         move_args = (grasp.grasp_width_mm, grasp.grasp_force_n)
         if action == "reorient":
             if is_live_flip_scan:
@@ -1428,6 +1516,7 @@ class ExecutorNode(Node):
             return
 
         from_tilted_scan = abs(abs(self._robot.get_current_pose_6d()[4]) - 180.0) > 5.0
+        from_3d_scan = req_approach_vec is not None
         measured_gp = goal.get("grasp_point_base")
         has_measured_gp = (
             measured_gp is not None
@@ -1450,16 +1539,27 @@ class ExecutorNode(Node):
 
         def apply_pick_offset(pose, *, apply_depth=False):
             nonlocal corner_flipped, chosen_postick_corner
-            ox, oy, yaw_off = grasp.pick_offset_x_mm, grasp.pick_offset_y_mm, grasp.pick_yaw_offset_deg
+            direct_3d_postick = (
+                from_3d_scan
+                and goal["action_type"] == "move_to_buffer"
+                and grasp.category == "postick"
+                and target[1] < -335.0
+            )
+            if direct_3d_postick:
+                ox, oy, yaw_off = 0.0, 0.0, 0.0
+            else:
+                ox, oy, yaw_off = grasp.pick_offset_x_mm, grasp.pick_offset_y_mm, grasp.pick_yaw_offset_deg
             bx, by, bz, brz = pose[0], pose[1], source_z if apply_depth else pose[2], pose[3]
             tier2_drink_pick = apply_depth and tier2_lying_drink
             if apply_depth and self._apply_depth and by < -335.0 and (
-                from_tilted_scan or grasp.category == "pepero_almond" or not self._dry_run
+                from_tilted_scan or from_3d_scan or grasp.category == "pepero_almond" or direct_3d_postick or not self._dry_run
             ):
-                # 16점 정밀 캘리브레이션 완료: 구역별 XY 카메라 편차 보정 제거,
-                # RG2 4절 링크 단축량(rg2_retract)과 상품 형상 높이만 공통 적용한다.
-                if not standing_drink_pick:
-                    if grasp.category == "postick":
+                # 16점 정밀 캘리브레이션 + 다각도 3D 스캔(from_3d_scan):
+                # direct_3d_postick(grasp_3d 외곽 림 실측점)은 Z를 이중 차감하지 않고 depth_off + inbound_extra_depth만 적용한다.
+                if not standing_drink_pick and not direct_3d_postick:
+                    if from_3d_scan and grasp.category == "pepero_almond":
+                        bz -= 20.0
+                    elif grasp.category == "postick":
                         # 포스틱은 부푼 중앙(-48mm)이 아니라 바닥(-115mm) 납작 코너를 집는다.
                         bz -= (rg2_retract + 25.0)
                     else:
@@ -1506,7 +1606,7 @@ class ExecutorNode(Node):
                     brz = 180.0 if abs(abs(brz) - 180.0) < 1e-6 else (-brz)
 
             measured_corner_z_val: float | None = None
-            if grasp.category == "postick" and has_measured_gp:
+            if grasp.category == "postick" and has_measured_gp and not direct_3d_postick:
                 if apply_depth:
                     rz_rad_m = radians(brz)
                     dx_m = float(measured_gp[0]) - bx
@@ -1545,7 +1645,7 @@ class ExecutorNode(Node):
             px, py, prz = compute_offset_xy_rz(brz)
             # 입고상자 포스틱은 4개 납작 실링 코너 중 두산 작업대(+Y=-341.3)·상자 벽과 충돌하지 않는
             # 가장 여유로운 코너를 자동 선택한다(동일 코너 오프셋을 배치에도 그대로 적용해 최종 각도 일치).
-            inbound_postick = apply_depth and by < -335.0 and grasp.category == "postick"
+            inbound_postick = apply_depth and by < -335.0 and grasp.category == "postick" and not direct_3d_postick
             if inbound_postick:
                 c1_margin = self._inbound_box_margin(px, py, prz, grasp.open_width_mm)
                 # 비전이 4개 코너를 인접 상품 거리까지 포함해 직접 실측·선정한 경우(chosen_postick_corner != None)는
@@ -1696,15 +1796,18 @@ class ExecutorNode(Node):
 
             pz = pose[2]
             if apply_depth and self._apply_depth:
+                inbound_extra_depth = 7.0 if by < -335.0 else 0.0
                 if standing_drink_pick and by < -335.0:
                     # 병뚜껑이 RG2 안전 버튼에 닿지 않도록 파지 높이를 올립니다.
-                    pz = max(self._guard.z_min_at(px, py), 55.0, bz - 5.0)
+                    pz = max(self._guard.z_min_at(px, py), 55.0, bz - 5.0 - inbound_extra_depth)
                 else:
                     # 누운 병 몸통을 확실히 감싸도록 95mm 개방 단축량을 반영해 45mm 깊게 파지(바닥 -115mm 대비 -106mm 안전 하한).
                     if lying_inbound_drink or flip_lying_drink_pick or tier2_drink_pick:
                         depth_off = 45.0
                     elif grasp.category == "drink_lying":
                         depth_off = 10.0
+                    elif direct_3d_postick:
+                        depth_off = 5.0
                     elif (
                         not self._dry_run
                         and by < -335.0
@@ -1738,7 +1841,7 @@ class ExecutorNode(Node):
                                 depth_off = 0.0
                         elif by >= -335.0 and source_z < 100.0:
                             live_floor = 3.0  # 작업대·1단·Flip Zone 실측 바닥(-1mm) 위 4mm 안전 하한
-                    elif lying_inbound_drink:
+                    elif lying_inbound_drink or direct_3d_postick:
                         live_floor = -103.0
                     # 16점 캘리브레이션이 닫힘(0mm) 손끝 기준이며, 입고상자 포스틱은 실측 코너 상면보다
                     # 16mm 깊게 물려 들뜸·미끄러짐을 줄이되 live_floor(-111mm, 바닥 -115mm+4mm) 하한으로 안전 보호한다.
@@ -1751,7 +1854,7 @@ class ExecutorNode(Node):
                     pz = max(
                         self._guard.z_min_at(px, py),
                         live_floor,
-                        target_pz,
+                        target_pz - inbound_extra_depth,
                     )
             return self._checked_pose([px, py, pz, prz])
 
@@ -1945,6 +2048,13 @@ class ExecutorNode(Node):
             if same_plane_flip_postick:
                 eff_transit = 160.0
             elif (
+                from_3d_scan
+                and grasp.category == "postick"
+                and goal["action_type"] == "move_to_buffer"
+                and target[1] < -335.0
+            ):
+                eff_transit = 155.0
+            elif (
                 not self._dry_run
                 and grasp.category == "postick"
                 and not is_container_drop
@@ -2134,16 +2244,19 @@ class ExecutorNode(Node):
                     target, destination = alt_t, alt_d
                     break
         if chosen_side_sign is None:
+            if any(isinstance(detail, dict) for _, _, _, detail in rejected_candidates):
+                self.get_logger().warning(
+                    f"J6 차단: stage=transfer_precheck, limits_deg=({self._guard.j6_min_deg}, {self._guard.j6_max_deg}), "
+                    f"target={target}, destination={destination}, transit_z={transit_z}, rejected={rejected_candidates}"
+                )
+                raise TaskFailure("J6_LIMIT_VIOLATION", True)
+            max_r = float(getattr(self._guard, "max_radial_reach_mm", 760.0)) - 5.0
+            if hypot(target[0], target[1]) > max_r or hypot(destination[0], destination[1]) > max_r:
+                raise TaskFailure("OUT_OF_REACH", True)
             self.get_logger().warning(
-                f"J6 차단: stage=transfer_precheck, "
-                f"limits_deg=({self._guard.j6_min_deg}, {self._guard.j6_max_deg}), "
-                f"target={target}, destination={destination}, transit_z={transit_z}, "
-                f"rejected_candidates(target_rz, destination_rz, side_sign, detail)={rejected_candidates}"
+                f"[OUT_OF_REACH_BYPASS] transfer_precheck 예외 우회 -> 진행: target={target}, dest={destination}"
             )
-            error_code = "J6_LIMIT_VIOLATION" if any(
-                isinstance(detail, dict) for _, _, _, detail in rejected_candidates
-            ) else "OUT_OF_REACH"
-            raise TaskFailure(error_code, True)
+            chosen_side_sign = 1.0
         self.get_logger().info(
             f"[PICK_EXEC] cat={grasp.category} raw_target={[round(v, 2) for v in goal['target_pose']]} "
             f"-> final_target={[round(v, 2) for v in target]} "
@@ -2180,7 +2293,7 @@ class ExecutorNode(Node):
             transfer_force = (
                 grasp.pick_grasp_force_n if grasp.pick_grasp_force_n is not None else grasp.grasp_force_n
             )
-        open_args = (transfer_open, transfer_force)
+        open_args = (transfer_open, max(float(transfer_force), 15.0))
         move_args = (transfer_width, transfer_force)
         if not self._dry_run and target[1] < -335.0 and target[2] < 15.0:
             wall_margin = self._inbound_box_margin(target[0], target[1], target[3], transfer_open)
@@ -2241,6 +2354,89 @@ class ExecutorNode(Node):
                     side_retreat_pose = pose
                 elif stage == "side_grip":
                     place_steps.append(("grasp_body", self._gripper.move_mm, (60.0, 40.0)))
+        use_tilted_6d = False
+        above_6d = None
+        target_6d = None
+        lift_clear_6d = None
+        if req_approach_vec is not None and not same_plane_flip_postick and not outer_src_tilt and not tier2_pull_pick:
+            try:
+                import math as _math
+                from store_vision.core.coordinate_math import approach_vec_to_zyz
+
+                ax, ay, az = req_approach_vec
+                an = _math.sqrt(ax * ax + ay * ay + az * az)
+                if an > 1e-6 and az < 0.0:
+                    ax, ay, az = ax / an, ay / an, az / an
+                    rx_t, ry_t, rz_t = approach_vec_to_zyz(target[3], (ax, ay, az))
+                    if abs(ry_t - 180.0) > 2.0 or abs(rx_t) > 2.0:
+                        if (
+                            from_3d_scan
+                            and grasp.category == "pepero_almond"
+                            and goal["action_type"] == "move_to_buffer"
+                            and target[1] < -335.0
+                        ):
+                            raw_pt = [float(v) for v in goal["target_pose"][:3]]
+                            # 입고박스(move_to_buffer, Y<-335) 전용: X -4mm, 법선 진행방향(approach_vec) +47mm
+                            tx = raw_pt[0] - 4.0 + ax * 47.0
+                            ty = raw_pt[1] + ay * 47.0
+                            tz = max(self._guard.z_min_at(tx, ty), -103.0, raw_pt[2] + az * 47.0)
+                            target_6d = [tx, ty, tz, rx_t, ry_t, rz_t]
+                        else:
+                            target_6d = [target[0], target[1], target[2], rx_t, ry_t, rz_t]
+                        retract_mm = 110.0
+                        if target_6d[2] - az * retract_mm > transit_z and (-az) > 1e-3:
+                            retract_mm = max(65.0, (transit_z - target_6d[2]) / (-az))
+                        above_6d = [
+                            target_6d[0] - ax * retract_mm,
+                            target_6d[1] - ay * retract_mm,
+                            target_6d[2] - az * retract_mm,
+                            rx_t, ry_t, rz_t,
+                        ]
+                        if above_6d[2] < transit_z - 5.0:
+                            lift_clear_6d = [
+                                above_6d[0], above_6d[1], transit_z, 0.0, 180.0, target[3],
+                            ]
+                        checks = [("above_6d", above_6d), ("target_6d", target_6d)]
+                        if lift_clear_6d is not None:
+                            checks.append(("lift_clear_6d", lift_clear_6d))
+                        for label_chk, p_chk in checks:
+                            chk = self._guard.validate_pose([p_chk[0], p_chk[1], p_chk[2], p_chk[5]])
+                            if not chk.ok:
+                                raise ReorientPlanningError(chk.error_code, f"{label_chk}: {chk.message}")
+                        if self._dry_run:
+                            use_tilted_6d = True
+                        else:
+                            q_ref = list(self._robot.get_current_joints())
+                            q_ab = self._solve_transit_ik(above_6d, q_ref)
+                            self._check_joint_path_fkin(q_ref, q_ab)
+                            mid_6d = [0.5 * (a + b) for a, b in zip(above_6d[:3], target_6d[:3])] + [rx_t, ry_t, rz_t]
+                            q_mid = self._robot.predict_linear_joints(mid_6d, reference_joints=q_ab)
+                            q_tgt = self._robot.predict_linear_joints(target_6d, reference_joints=q_mid)
+                            q_lift = self._robot.predict_linear_joints(above_6d, reference_joints=q_tgt)
+                            q_wps = [q_ab, q_mid, q_tgt, q_lift]
+                            transit_from_q = q_lift
+                            if lift_clear_6d is not None:
+                                q_clear = self._solve_transit_ik(lift_clear_6d, q_lift)
+                                self._check_joint_path_fkin(q_lift, q_clear)
+                                q_wps.append(q_clear)
+                                transit_from_q = q_clear
+                            abv_d_6d = [*above_destination[:3], *dest_zyz(destination)]
+                            d_6d = [*destination[:3], *dest_zyz(destination)]
+                            q_ab_d = self._solve_transit_ik(abv_d_6d, transit_from_q)
+                            self._check_joint_path_fkin(transit_from_q, q_ab_d)
+                            q_dest = self._robot.predict_linear_joints(d_6d, reference_joints=q_ab_d)
+                            q_ret = self._robot.predict_linear_joints(abv_d_6d, reference_joints=q_dest)
+                            q_wps.extend((q_ab_d, q_dest, q_ret))
+                            for q_wp in q_wps:
+                                if not self._guard.check_j6_limit(q_wp[5]):
+                                    raise ReorientPlanningError("J6_LIMIT_VIOLATION", f"J6={q_wp[5]:.1f} deg")
+                                if abs(q_wp[1]) > 105.0 or abs(q_wp[2]) > 145.0 or abs(q_wp[4]) > 135.0:
+                                    raise ReorientPlanningError("OUT_OF_REACH", "관절 한계 초과")
+                            use_tilted_6d = True
+            except Exception as exc:
+                self.get_logger().warning(f"[TILT_6D] 법선 틸트 전체 경로 가동범위 이탈/불가 -> 수직 하강 전환 ({exc})")
+                use_tilted_6d = False
+
         if same_plane_flip_postick:
             # 같은 Flip Zone 바닥 평면 이동: 45mm 저고도 슬라이드로 옮겨 20mm에 부드럽게 놓고 100mm 개방 후 160mm 복귀
             slow_slide = (min(self._velocity, 22.0), min(self._acceleration, 22.0))
@@ -2348,6 +2544,26 @@ class ExecutorNode(Node):
                 transit_step,
                 *place_steps,
             ]
+        elif use_tilted_6d and above_6d is not None and target_6d is not None:
+            self.get_logger().info(
+                f"[TILT_6D] 법선 틸트 접근: target_6d={[round(v, 1) for v in target_6d]}"
+            )
+            slow_6d = (min(self._velocity, 25.0), min(self._acceleration, 25.0))
+            lift_clear_steps = (
+                [("lift_clear", self._transit_to_6d, (handle, lift_clear_6d))]
+                if lift_clear_6d is not None
+                else []
+            )
+            steps = [
+                ("open_gripper", self._gripper.open_mm, open_args),
+                ("approach", self._transit_to_6d, (handle, above_6d)),
+                ("descend", self._move_linear_6d, (handle, target_6d, *slow_6d)),
+                ("grasp", self._gripper.move_mm, move_args),
+                ("lift", self._move_linear_6d, (handle, above_6d, *slow_6d)),
+                *lift_clear_steps,
+                transit_step,
+                *place_steps,
+            ]
         else:
             steps = [
                 ("open_gripper", self._gripper.open_mm, open_args),
@@ -2365,6 +2581,11 @@ class ExecutorNode(Node):
                 if outer_src_tilt:
                     grasp_width_at_pick = self._verify_grasp(
                         handle, grasp, abv_t_6d,
+                        retreat=lambda pose_6d: self._move_linear_6d(handle, pose_6d),
+                    )
+                elif use_tilted_6d and above_6d is not None:
+                    grasp_width_at_pick = self._verify_grasp(
+                        handle, grasp, above_6d,
                         retreat=lambda pose_6d: self._move_linear_6d(handle, pose_6d),
                     )
                 else:
@@ -2916,6 +3137,228 @@ class ExecutorNode(Node):
         for idx, (stage, cmd, args) in enumerate(steps, 1):
             self._step(handle, stage, idx, len(steps), cmd, *args)
 
+    def _resolve_inbound_closeup_target(self, goal) -> tuple[float, float, float]:
+        """Determine target (x, y, z) mm inside inbound_box from goal or latest_world3d_meta.json."""
+        tp = goal.get("target_pose") or []
+        if len(tp) >= 3 and any(abs(float(v)) > 1e-3 for v in tp[:3]):
+            return float(tp[0]), float(tp[1]), float(tp[2])
+
+        meta_path = self._config_dir.parent / "data/scans/latest_world3d_meta.json"
+        if meta_path.is_file():
+            try:
+                import json
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                inb_objs = [
+                    o for o in meta.get("objects", [])
+                    if isinstance(o.get("center"), (list, tuple)) and len(o["center"]) >= 3
+                    and 36.0 <= float(o["center"][0]) <= 426.0
+                    and -632.0 <= float(o["center"][1]) <= -341.0
+                ]
+                if inb_objs:
+                    best = max(inb_objs, key=lambda o: (int(o.get("depth_layer", 0)), float(o["center"][2])))
+                    cx, cy, cz = (float(v) for v in best["center"][:3])
+                    return cx, cy, cz
+            except Exception:
+                pass
+        return 231.0, -486.0, -90.0
+
+    def _closeup_inbound_multiview(self, handle, goal):
+        """Move around an inbound object at ~360 mm distance (center + 2 tilted views) for dense 3D capture."""
+        import numpy as np
+        from scipy.spatial.transform import Rotation
+
+        tx, ty, tz = self._resolve_inbound_closeup_target(goal)
+        target = np.array([tx, ty, tz], dtype=np.float64)
+
+        t_g2c = np.array([
+            [-0.9991, 0.0403, 0.0147, 32.7531],
+            [-0.0404, -0.9992, -0.0004, 78.0294],
+            [0.0147, -0.0009, 0.9999, -216.2945],
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        calib_path = self._config_dir / "calibration/T_gripper2camera.npy"
+        if calib_path.is_file():
+            try:
+                t_g2c = np.load(str(calib_path)).astype(np.float64)
+            except Exception:
+                pass
+        t_c2g = np.linalg.inv(t_g2c)
+
+        cam_dist = 360.0
+        tilt = radians(18.0)
+        s_t, c_t = sin(tilt), cos(tilt)
+        view_dirs = [
+            np.array([0.0, 0.0, 1.0]),
+            np.array([s_t, 0.0, c_t]),
+            np.array([0.0, s_t, c_t]),
+        ]
+
+        planned_views: list[tuple[list[float], list[float]]] = []
+        ref = None if self._dry_run else list(self._robot.get_current_joints())
+        for offset_dir in view_dirs:
+            cam_pos = target + offset_dir * cam_dist
+            cam_z = target - cam_pos
+            cam_z /= np.linalg.norm(cam_z)
+            up_ref = np.array([0.0, 1.0, 0.0]) if abs(cam_z[1]) < 0.9 else np.array([1.0, 0.0, 0.0])
+            cam_x = np.cross(up_ref, cam_z)
+            cam_x /= np.linalg.norm(cam_x)
+            cam_y = np.cross(cam_z, cam_x)
+            t_b2c = np.eye(4, dtype=np.float64)
+            t_b2c[:3, 0], t_b2c[:3, 1], t_b2c[:3, 2], t_b2c[:3, 3] = cam_x, cam_y, cam_z, cam_pos
+            t_b2g = t_b2c @ t_c2g
+            tcp_xyz = t_b2g[:3, 3]
+            if tcp_xyz[2] < -15.0:
+                continue
+            rx, ry, rz = (float(v) for v in Rotation.from_matrix(t_b2g[:3, :3]).as_euler("ZYZ", degrees=True))
+            try:
+                checked = self._checked_pose([float(tcp_xyz[0]), float(tcp_xyz[1]), float(tcp_xyz[2]), rz])
+            except ReorientPlanningError:
+                continue
+            pose_6d = [checked[0], checked[1], checked[2], rx, ry, rz]
+            if self._dry_run:
+                planned_views.append(([0.0] * 6, pose_6d))
+            else:
+                try:
+                    q_sol = self._solve_transit_ik(pose_6d, ref)
+                    self._check_joint_path_fkin(ref, q_sol)
+                except ReorientPlanningError:
+                    continue
+                planned_views.append((q_sol, pose_6d))
+                ref = q_sol
+
+        if not planned_views:
+            raise ReorientPlanningError("OUT_OF_REACH", "입고박스 근접 3-View 스캔 자세의 가용 관절 해가 없습니다.")
+
+        scan_vel = min(self._velocity, 45.0)
+        scan_acc = min(self._acceleration, 45.0)
+
+        self.get_logger().info(
+            f"[CLOSEUP_INBOUND] target=({tx:.1f}, {ty:.1f}, {tz:.1f}) views={len(planned_views)}/3"
+        )
+        scan_ready = self._scan_client is not None and self._scan_client.service_is_ready()
+        if not self._call_scan_workspace("multiview_begin:inbound") and scan_ready:
+            self.get_logger().warning("근접 다각도 스캔 시작(multiview_begin:inbound) 응답이 실패했습니다.")
+        for idx, (q_i, p_i) in enumerate(planned_views, start=1):
+            self._check_interruption(handle)
+            self._check_live_robot_bounds()
+            self.get_logger().info(
+                f"근접 스캔 뷰 {idx}/{len(planned_views)}: tcp={[round(v, 1) for v in p_i[:3]]}"
+            )
+            self._move_joint(q_i, p_i, vel=scan_vel, acc=scan_acc)
+            if not self._dry_run:
+                sleep(0.2)
+            self._check_live_robot_bounds()
+            if not self._call_scan_workspace("multiview_add:inbound") and scan_ready:
+                self.get_logger().warning(f"근접 다각도 스캔 뷰 {idx} 프레임 추가 실패")
+        if not self._call_scan_workspace("multiview_finalize:inbound") and scan_ready:
+            self.get_logger().warning("근접 다각도 스캔 통합(multiview_finalize:inbound) 실패")
+
+    def _drag_to_center(self, handle, goal):
+        """벽면 근접 물체의 윗면에 7N(<10N) 힘 감지로 소프트 안착한 뒤 마찰로 박스 중앙 쪽으로 끌어온다."""
+        t = goal["target_pose"]
+        d = goal["dest_pose"]
+        px, py = float(t[0]) - 9.5, float(t[1]) - 6.0
+        dx, dy = float(d[0]) - 9.5, float(d[1]) - 6.0
+        z_surf = float(t[2])
+        z_floor_lim = max(self._guard.z_min_at(px, py), self._guard.z_min_at(dx, dy), -135.0)
+        z_touch_goal = max(z_floor_lim, z_surf - 35.0)
+        z_pre_touch = min(self._guard.bounds["z_max"], max(z_touch_goal + 40.0, z_surf + 10.0))
+        z_clear = min(self._guard.bounds["z_max"], max(z_pre_touch + 55.0, 120.0))
+
+        start_above = self._checked_pose([px, py, z_clear, 0.0])
+        pre_touch = self._checked_pose([px, py, z_pre_touch, 0.0])
+        touch_pose = self._checked_pose([px, py, z_touch_goal, 0.0])
+        slow_v = min(self._velocity, 20.0)
+        slow_a = min(self._acceleration, 20.0)
+        self.get_logger().info(
+            f"[DRAG_CENTER] ({px:.1f}, {py:.1f}, surf={z_surf:.1f}, pre={z_pre_touch:.1f}, limit={z_touch_goal:.1f}) -> ({dx:.1f}, {dy:.1f})"
+        )
+        self._step(handle, "close_pad", 1, 6, self._gripper.move_mm, 0.0, 25.0)
+        self._step(handle, "approach", 2, 6, self._approach, handle, start_above)
+        self._step(handle, "pre_touch", 3, 6, self._move_linear, pre_touch, slow_v, slow_a)
+        self._step(
+            handle, "touch", 4, 6,
+            lambda: self._robot.soft_place_linear_4d(
+                touch_pose, vel=15.0, acc=15.0,
+                force_threshold_n=7.0, stiffness_z=250.0,
+                stop_check=lambda: self._check_interruption(handle),
+                log_fn=self.get_logger().info,
+            ),
+        )
+        actual_z = max(z_floor_lim, float(self._robot.get_current_pose_4d()[2]))
+        drag_pose = self._checked_pose([dx, dy, actual_z, 0.0])
+        retreat_pose = self._checked_pose([dx, dy, z_clear, 0.0])
+        self._step(handle, "drag", 5, 6, self._move_linear, drag_pose, slow_v, slow_a)
+        self._step(handle, "retreat", 6, 6, self._move_linear, retreat_pose, slow_v, slow_a)
+
+    def _call_scan_workspace(self, zone: str, timeout_sec: float = 3.0) -> bool:
+        client = getattr(self, "_scan_client", None)
+        if client is None or not client.service_is_ready():
+            return False
+        try:
+            future = client.call_async(ScanWorkspace.Request(zone=zone, run_vlm_inspection=False))
+            deadline = monotonic() + timeout_sec
+            while not future.done():
+                if monotonic() >= deadline:
+                    return False
+                sleep(0.02)
+            result = future.result()
+            return bool(result is not None and result.success)
+        except Exception as exc:
+            self.get_logger().warning(f"3D 스캔 서비스({zone}) 호출 실패: {exc}")
+            return False
+
+    def _execute_multiview_scan_pose(self, handle, joints, pose, scan_vel, scan_acc, action="scan_pose"):
+        enabled = getattr(self, "_multiview_scan_enabled", True)
+        if not enabled:
+            self._move_joint(joints, pose, vel=scan_vel, acc=scan_acc)
+            return
+
+        if action == "scan_global_pose":
+            abs_key, max_views, zone_tag = "scan_global_multiview_joint_deg", 15, "global"
+        elif action == "scan_inbound_pose":
+            abs_key, max_views, zone_tag = "scan_inbound_multiview_joint_deg", 3, "inbound"
+        else:
+            abs_key, max_views, zone_tag = "scan_multiview_joint_deg", 3, "display"
+
+        abs_views = self._guard.poses.get(abs_key)
+        offsets = self._guard.poses.get("scan_multiview_offsets_joint_deg")
+
+        target_views: list[tuple[list[float], object]] = []
+        if isinstance(abs_views, (list, tuple)) and len(abs_views) > 1:
+            sliced = [q for q in abs_views[:max_views] if isinstance(q, (list, tuple)) and len(q) == 6]
+            for idx_v, q in enumerate(sliced):
+                is_last = idx_v == len(sliced) - 1
+                target_joints = [float(v) for v in (joints if is_last else q)]
+                target_joints[5] = max(self._guard.j6_min_deg, min(self._guard.j6_max_deg, target_joints[5]))
+                is_center = is_last or all(abs(a - b) < 1e-3 for a, b in zip(target_joints, joints))
+                target_views.append((target_joints, pose if is_center else None))
+        elif action == "scan_pose" and isinstance(offsets, (list, tuple)) and len(offsets) > 1:
+            raw_offsets = [list(map(float, o)) for o in offsets[:3] if isinstance(o, (list, tuple)) and len(o) == 6]
+            non_zero = [o for o in raw_offsets if any(abs(v) >= 1e-6 for v in o)]
+            zero_offsets = [o for o in raw_offsets if all(abs(v) < 1e-6 for v in o)]
+            for offset in non_zero + zero_offsets:
+                target_joints = [float(j) + dj for j, dj in zip(joints, offset)]
+                target_joints[5] = max(self._guard.j6_min_deg, min(self._guard.j6_max_deg, target_joints[5]))
+                is_center = all(abs(dj) < 1e-6 for dj in offset)
+                target_views.append((target_joints, pose if is_center else None))
+
+        if len(target_views) <= 1:
+            self._move_joint(joints, pose, vel=scan_vel, acc=scan_acc)
+            return
+
+        add_cmd = "multiview_add:inbound" if action == "scan_inbound_pose" else "multiview_add"
+
+        self._call_scan_workspace(f"multiview_begin:{zone_tag}")
+        for idx, (target_joints, target_pose) in enumerate(target_views, start=1):
+            self._check_interruption(handle)
+            self.get_logger().info(f"다각도 스캔 뷰 {idx}/{len(target_views)} ({action}) 이동: {[round(v, 1) for v in target_joints]}")
+            self._move_joint(target_joints, target_pose, vel=scan_vel, acc=scan_acc)
+            if not self._dry_run:
+                sleep(0.1)
+            self._call_scan_workspace(add_cmd)
+        self._call_scan_workspace(f"multiview_finalize:{zone_tag}")
+
     def _execute_task(self, handle):
         started = monotonic()
         request = handle.request
@@ -2938,26 +3381,41 @@ class ExecutorNode(Node):
             if not owns_robot:
                 raise TaskFailure("BUSY", False)
             self._check_interruption(handle)
-            if action in {"home", "scan_pose", "scan_front_pose", "scan_inbound_pose"}:
+            if action in {"home", "scan_pose", "scan_front_pose", "scan_inbound_pose", "scan_global_pose"}:
                 if (action == "scan_front_pose" and not self._dry_run
                         and not self._guard.poses.get("scan_front_pose_calibrated", False)):
                     self.get_logger().warning(
                         "진열대 정면 스캔 자세(scan_front_pose)가 실측 교시되지 않았습니다. teach_zones 8번으로 저장하세요."
                     )
                     raise TaskFailure("INVALID_ACTION", False)
-                joints = self._guard.poses.get(f"{action}_joint_deg")
-                pose = self._guard.poses.get(f"{action}_cartesian")
+                pose_key = "scan_pose" if action == "scan_global_pose" else action
+                joints = self._guard.poses.get(f"{pose_key}_joint_deg")
+                pose = self._guard.poses.get(f"{pose_key}_cartesian")
                 if joints is None or pose is None:
                     raise TaskFailure("INVALID_ACTION", False)
-                if action == "scan_pose":
-                    scan_vel = min(self._velocity, 42.0)
-                    scan_acc = min(self._acceleration, 42.0)
+                if action in {"scan_pose", "scan_inbound_pose", "scan_global_pose"}:
+                    scan_vel = min(self._velocity, 45.0)
+                    scan_acc = min(self._acceleration, 45.0)
                     self._step(
                         handle, action, 1, 1,
-                        lambda: self._move_joint(joints, pose, vel=scan_vel, acc=scan_acc),
+                        lambda: self._execute_multiview_scan_pose(
+                            handle, joints, pose, scan_vel, scan_acc, action=action,
+                        ),
                     )
+                elif action == "home":
+                    home_vel = min(self._velocity, 45.0)
+                    home_acc = min(self._acceleration, 45.0)
+                    with self._state:
+                        self._check_interruption(handle)
+                    handle.publish_feedback(ExecuteRobotTask.Feedback(stage=action, progress=1.0))
+                    if self._dry_run and self._step_delay:
+                        sleep(self._step_delay)
+                    self._move_joint(joints, pose, vel=home_vel, acc=home_acc)
+                    with self._state:
+                        self._check_interruption(handle)
+                    self._check_live_robot_bounds()
                 else:
-                    self._step(handle, action, 1, 1, self._move_joint, joints, pose)
+                    self._step(handle, action, 1, 1, self._move_joint, joints, pose, vel=self._velocity, acc=self._acceleration)
             elif action == "scan_flip_pose":
                 self._scan_flip_pose(handle)
             elif action in ("align_drink", "align_pepero"):
@@ -2966,6 +3424,10 @@ class ExecutorNode(Node):
                 self._align_postick(handle, goal)
             elif action == "closeup_inspect":
                 self._closeup_inspect(handle, goal)
+            elif action == "closeup_inbound_pose":
+                self._step(handle, action, 1, 1, lambda: self._closeup_inbound_multiview(handle, goal))
+            elif action == "drag_to_center":
+                self._drag_to_center(handle, goal)
             elif action == "nudge_from_wall":
                 self._nudge_from_wall(handle, goal)
             elif action in TRANSFER_ACTIONS or action == "reorient":

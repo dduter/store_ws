@@ -114,10 +114,10 @@ products:
     requires_remote_auth: false
     reorient_mode: "back_tilt_vertical_flip"
     vertical_edge_offset_mm: 80.0
-    open_width_mm: 108.0
-    grasp_width_mm: 84.0
-    grasp_force_n: 3.0
-    pick_grasp_force_n: 10.0
+    open_width_mm: 110.0
+    grasp_width_mm: 76.0
+    grasp_force_n: 5.0
+    pick_grasp_force_n: 5.0
     grasp_depth_offset_mm: 15.0
   # 실측: 가로 180 mm(±X) x 세로 235 mm(±Y) (실물 180° 반전 확정값: 45° 수평 두 손가락 + 50° 팔 기울기 파지 -> Z=290 들기 -> J4(-36.6°, ry=-120°) +Y 넘기기)
   postick:
@@ -193,10 +193,10 @@ products:
     brand: "기타"
     color: "하양"
     taste: "무맛"
-    # 실측 정면+두께 치수: 60 x 90 x 2.2 mm
-    size_mm: 60.0
-    width_mm: 60.0
-    height_mm: 90.0
+    # 실측 정면+두께 치수: 57 x 88 x 2.2 mm
+    size_mm: 57.0
+    width_mm: 57.0
+    height_mm: 88.0
     depth_mm: 2.2
     requires_remote_auth: true
     grasp_width_mm: 57.0

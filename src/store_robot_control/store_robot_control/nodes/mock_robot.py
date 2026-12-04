@@ -173,7 +173,7 @@ class MockRobot(Node):
             fx, fy, fz_mm = (float(fz[0]), float(fz[1]), float(fz[2])) if fz else (275.1, 0.1, 15.0)
             pose = self._checked_pose([fx + 32.75, fy - 78.03, min(self._guard.bounds["z_max"], fz_mm + 258.71), 0.0])
             return [MotionWaypoint("scan_flip_pose", pose, 0.0)]
-        if action in {"home", "scan_pose", "scan_front_pose", "scan_inbound_pose"}:
+        if action in {"home", "scan_pose", "scan_front_pose", "scan_inbound_pose", "closeup_inbound_pose"}:
             if any(self._guard.poses.get(f"{action}_{key}") is None for key in ("cartesian", "joint_deg")):
                 raise ReorientPlanningError("INVALID_ACTION", "고정 자세 설정이 없습니다.")
             pose, j6 = self._fixed_pose(action)
@@ -411,7 +411,8 @@ class MockRobot(Node):
                 action = request.action_type
                 if not error_code and action not in TRANSFER_ACTIONS | {
                     "align_drink", "align_pepero", "align_postick", "closeup_inspect", "nudge_from_wall",
-                    "reorient", "scan_pose", "scan_front_pose", "scan_inbound_pose", "scan_flip_pose", "home",
+                    "reorient", "scan_pose", "scan_front_pose", "scan_inbound_pose", "closeup_inbound_pose",
+                    "scan_flip_pose", "home",
                 }:
                     error_code = "INVALID_ACTION"
                 if not error_code:

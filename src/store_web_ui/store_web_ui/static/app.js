@@ -614,11 +614,11 @@ function render(state) {
   }
   const handCamBtn = byId("hand-cam-toggle");
   if (handCamBtn) {
-    handCamBtn.disabled = !remoteEnabled || !remoteToken || state.emergency_stop;
+    handCamBtn.disabled = Boolean(state.emergency_stop);
   }
   if (!remoteEnabled || !remoteToken || state.emergency_stop) {
     stopJog(false, false);
-    if (typeof stopHandCam === "function") stopHandCam(false);
+    if (state.emergency_stop && typeof stopHandCam === "function") stopHandCam(false);
   }
   byId("controls").disabled = !remoteEnabled || !remoteToken || state.emergency_stop;
   if (adminUnlocked && remoteEnabled && remoteToken && !state.emergency_stop && !handCamActive && !handCamStarting) {
@@ -961,8 +961,12 @@ async function submitRemoteVerify(form, inputId, enableRemote, unlockTarget = ""
       cachedAdminKey = admin_key;
       remoteEnabled = Boolean(enableRemote);
       remoteToken = enableRemote ? (response.remote_token || null) : null;
+      remoteGraceUntil = enableRemote ? Date.now() + 4000 : 0;
       if (remoteToken) sessionStorage.setItem("remoteToken", remoteToken);
       else sessionStorage.removeItem("remoteToken");
+      byId("controls").disabled = !remoteEnabled || !remoteToken || byId("estop-state").classList.contains("error");
+      const handCamBtn = byId("hand-cam-toggle");
+      if (handCamBtn) handCamBtn.disabled = byId("controls").disabled;
       if (unlockTarget) {
         adminUnlocked = true;
         manualGateLocked = false;
@@ -1366,6 +1370,12 @@ function computeHandCommand(mirroredLandmarks, width, height, prevGripperClosed)
     gripperClosed = extended === 0 ? true : extended >= 3 ? false : prevGripperClosed;
     dx = edgePanAxis(cx, edgeMargin, maxCmdPx);
     dy = -edgePanAxis(cy, edgeMargin, maxCmdPx);
+    const mag = Math.hypot(dx, dy);
+    if (mag > maxCmdPx && mag > 1e-6) {
+      const scale = maxCmdPx / mag;
+      dx *= scale;
+      dy *= scale;
+    }
   }
   return {
     command: {dx_px: dx, dy_px: dy, dz_px: dz, gripper_closed: gripperClosed, stop: false},
@@ -1568,9 +1578,6 @@ async function openWebcamWithRetry() {
 
 async function startHandCam() {
   if (handCamActive || handCamStarting) return;
-  if (byId("controls").disabled || !remoteToken) {
-    return;
-  }
   handCamStarting = true;
   const toggle = byId("hand-cam-toggle");
   if (toggle) toggle.disabled = true;
@@ -1588,11 +1595,6 @@ async function startHandCam() {
       }
       setBadge("hand-cam-status", "1/2 웹캠 연결 중", "warn");
       const stream = await openWebcamWithRetry();
-      if (byId("controls").disabled || !remoteToken) {
-        for (const track of stream.getTracks()) track.stop();
-        setBadge("hand-cam-status", "손 인식 대기", "");
-        return;
-      }
       handCamStream = stream;
       video.srcObject = stream;
       await video.play();
@@ -1610,10 +1612,6 @@ async function startHandCam() {
 
     setBadge("hand-cam-status", "2/2 손 모델 로딩 중", "warn");
     const landmarker = await ensureHandLandmarker();
-    if (byId("controls").disabled || !remoteToken) {
-      stopHandCam(false);
-      return;
-    }
     handCamActive = true;
     handLastVideoTime = -1;
     handLastSendAt = 0;
@@ -1634,7 +1632,7 @@ async function startHandCam() {
     let lastDetectAt = 0;
 
     const loop = (now) => {
-      if (!handCamActive || byId("controls").disabled || !remoteToken) {
+      if (!handCamActive || byId("estop-state").classList.contains("error")) {
         stopHandCam(false);
         return;
       }
@@ -1693,7 +1691,7 @@ async function startHandCam() {
           drawHandOverlay(ctx, width, height, mirrored, hud, command);
           if (now - handLastSendAt >= 40) {
             handLastSendAt = now;
-            const transport = sendHandRealtime(command);
+            const transport = sendHandRealtime(command) || "로컬 미리보기";
             byId("hand-telemetry").textContent =
               `${hud.mode} 모드 · dx:${command.dx_px.toFixed(0)} dy:${command.dy_px.toFixed(0)} dz:${command.dz_px.toFixed(0)} · ` +
               `그리퍼:${command.gripper_closed ? "닫힘" : "열림"} · ${handCurrentFps} FPS (${transport})`;
@@ -1725,10 +1723,8 @@ if (handCamToggleBtn) {
   handCamToggleBtn.addEventListener("click", async () => {
     if (handCamActive) {
       stopHandCam(true);
-    } else if (remoteEnabled && remoteToken) {
-      startHandCam();
     } else {
-      toast("고객 담배 요청을 승인하여 원격 모드가 켜진 뒤에만 손 스켈레톤 제어를 사용할 수 있습니다.", true);
+      startHandCam();
     }
   });
 }

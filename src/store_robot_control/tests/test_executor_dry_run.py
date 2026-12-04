@@ -268,8 +268,11 @@ def test_lower_box_pick_depth_and_desk_limit(node, zoned_workspace, tmp_path, mo
 
         monkeypatch.setattr(node._robot, "move_linear_4d", record_move)
         monkeypatch.setattr(mock, "_waypoints", record_waypoints)
-        for robot, heights in ((node, executor_heights), (mock, mock_heights)):
-            for source_z, expected_z in ((-75.0, -90.0), (-110.0, -115.0)):
+        for robot, heights, pairs in (
+            (node, executor_heights, ((-75.0, -97.0), (-110.0, -115.0))),
+            (mock, mock_heights, ((-75.0, -90.0), (-110.0, -115.0))),
+        ):
+            for source_z, expected_z in pairs:
                 heights.clear()
                 result = run_goal(robot, GoalHandle(
                     "pick_place", target=[230.9, -486.3, source_z, 0.0], category="snack_bag",
@@ -413,7 +416,7 @@ def test_pepero_uses_separate_pick_force_for_transfer_and_reorient(node, monkeyp
     assert run_goal(node, GoalHandle("reorient", category="pepero_almond_front")).success
     assert run_goal(node, GoalHandle("pick_place", category="postick_front")).success
     assert run_goal(node, GoalHandle("reorient", category="postick_front")).success
-    assert forces == [10.0, 3.0, 18.0, 18.0]
+    assert forces == [5.0, 5.0, 18.0, 18.0]
 
 
 def test_postick_symmetric_180_yaw_fallback_avoids_j6_limit(node, monkeypatch):
@@ -1025,11 +1028,11 @@ def test_back_tilt_vertical_flip_execution(node, monkeypatch, grip_detected, edg
     assert ik_calls[0][2]["max_joint_deltas"][0] == 180.0
     assert all(kw["j6_limits"] == (-150.0, 150.0) for _, _, kw in ik_calls)
     assert commands[:6] == [
-        ("open", 108.0, 3.0),
+        ("open", 110.0, 15.0),
         ("raise", [380, 0, 230, 0, 180, 0], 20.0, 30.0),
         ("joint", app, 20.0, 30.0),
         ("joint", grip, 20.0, 30.0),
-        ("grasp", 84.0, 3.0),
+        ("grasp", 76.0, 5.0),
         ("joint", app, 20.0, 30.0),
     ]
     assert handle.feedback[:4] == ["open_gripper", "approach_back", "descend_back", "grasp"]
@@ -1042,7 +1045,7 @@ def test_back_tilt_vertical_flip_execution(node, monkeypatch, grip_detected, edg
         assert commands[6:] == [
             ("joint", mid, 20.0, 30.0),
             ("joint", end, 20.0, 30.0),
-            ("open", 108.0, 3.0),
+            ("open", 110.0, 15.0),
             ("joint", mid, 20.0, 30.0),
             ("joint", retreat_j, 20.0, 30.0),
         ]
@@ -1050,7 +1053,7 @@ def test_back_tilt_vertical_flip_execution(node, monkeypatch, grip_detected, edg
         assert not result.success and result.stopped_for_safety
         assert result.error_code == "GRASP_FAIL"
         assert handle.feedback[4:] == ["grasp_fail_retreat", "grasp_fail_release"]
-        assert commands[6:] == [("open", 108.0, 3.0)]
+        assert commands[6:] == [("open", 110.0, 5.0)]
 
 
 def test_postick_front_vertical_flip_execution(node, monkeypatch):
@@ -1495,8 +1498,8 @@ def test_pick_place_after_scan_inbound_pose_unwinds_j6(node, target_rz, monkeypa
     ))
     assert pick_res.success, pick_res.error_code
     assert abs(node._robot.get_current_joints()[5]) <= 150.0
-    assert poses[0] == pytest.approx([258.85, -459.09, -104.22, -target_rz])
-    assert grips == [(84.0, 10.0)]
+    assert poses[0] == pytest.approx([258.85, -459.09, -111.22, -target_rz])
+    assert grips == [(76.0, 5.0)]
 
 
 def test_postick_inbound_selects_inner_corner_and_equivalent_dest_rz(node, monkeypatch):
@@ -1526,7 +1529,7 @@ def test_postick_inbound_selects_inner_corner_and_equivalent_dest_rz(node, monke
     assert pick_res.final_pose[3] == pytest.approx(45.0)
 
 
-@pytest.mark.parametrize(("source_z", "expected_pick_z"), [(51.31, 55.0), (64.0, 59.0)])
+@pytest.mark.parametrize(("source_z", "expected_pick_z"), [(51.31, 55.0), (64.0, 55.0)])
 def test_standing_drink_pick_inbound_to_flip_zone(node, monkeypatch, source_z, expected_pick_z):
     from store_robot_control.nodes.mock_robot import find_config_dir
 
@@ -1708,7 +1711,7 @@ def test_standing_drink_orients_side_with_checked_joint_move(
 
 @pytest.mark.parametrize("category", ["drink", "drink_lying", "drink_standing"])
 @pytest.mark.parametrize("x, y", [(655.0, 9.8), (645.0, -126.8)])
-@pytest.mark.parametrize("source_z, pick_z", [(-57.02, -102.02), (-45.0, -90.0)])
+@pytest.mark.parametrize("source_z, pick_z", [(-57.02, -103.0), (-45.0, -97.0)])
 def test_lying_drink_from_inbound_box_to_tier_2(node, monkeypatch, category, x, y, source_z, pick_z):
     from store_robot_control.nodes.mock_robot import find_config_dir
 
@@ -2429,7 +2432,7 @@ def test_pick_place_keeps_measured_postick_corner_and_yaw(simulated_live_transfe
     goal.request.grasp_point_base = [190 + ox, -455 + oy, -66.0, 2.0]
     result = run_goal(node, goal)
     assert result.success, result.error_code
-    assert stages["descend"] == pytest.approx([190 + ox, -455 + oy, -82, yaw])
+    assert stages["descend"] == pytest.approx([190 + ox, -455 + oy, -89, yaw])
     assert stages["place"][:2] == pytest.approx([320 + ox, -100 + oy])
     assert stages["place"][3] == pytest.approx(yaw)
 
@@ -2599,7 +2602,7 @@ def test_inbound_postick_deep_bite_low_flip_drop_and_wide_flip_recenter(simulate
     g_in.request.grasp_point_base = [113.6, -550.4, -33.0, 8.0]
     res_in = run_goal(node, g_in)
     assert res_in.success, res_in.error_code
-    assert stages["descend"][2] == pytest.approx(-49.0)
+    assert stages["descend"][2] == pytest.approx(-56.0)
     assert stages["place"][2] == pytest.approx(75.0)
 
     # 2) Flip Zone -Y 외곽(Y=-113.3mm) 재정렬도 same_plane_flip_postick(저고도 45mm, 안착 20mm, 복귀 160mm)로 처리한다.
@@ -2614,3 +2617,60 @@ def test_inbound_postick_deep_bite_low_flip_drop_and_wide_flip_recenter(simulate
     assert stages["transit"][2] == pytest.approx(45.0)
     assert stages["place"][2] == pytest.approx(20.0)
     assert stages["retreat"][2] == pytest.approx(160.0)
+
+
+def test_tilted_6d_pepero_normal_approach_and_vertical_fallback(node, monkeypatch):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    poses_6d = []
+    poses_4d = []
+    orig_6d = node._robot.move_linear_6d
+    orig_4d = node._robot.move_linear_4d
+    monkeypatch.setattr(node._robot, "move_linear_6d", lambda p, *a, **k: (poses_6d.append(list(p)), orig_6d(p, *a, **k))[1])
+    monkeypatch.setattr(node._robot, "move_linear_4d", lambda p, *a, **k: (poses_4d.append(list(p)), orig_4d(p, *a, **k))[1])
+
+    node._pending_approach_vec = (0.0, -0.766, -0.643)
+    res_ok = run_goal(node, GoalHandle(
+        "move_to_buffer",
+        target=[280.0, -520.0, -10.0, 0.0],
+        destination=[275.1, 0.1, -15.0, 0.0],
+        category="pepero_almond_front",
+    ))
+    assert res_ok.success, res_ok.error_code
+    assert len(poses_6d) >= 2
+    assert poses_6d[0][0] == pytest.approx(280.0 - 4.0, abs=0.2)
+    assert poses_6d[0][1] == pytest.approx(-520.0 - 0.766 * 47.0, abs=0.2)
+    assert poses_6d[0][2] == pytest.approx(-10.0 - 0.643 * 47.0, abs=0.2)
+
+    poses_6d.clear()
+    poses_4d.clear()
+    node._pending_approach_vec = (0.0, 0.866, -0.5)
+    res_fb = run_goal(node, GoalHandle(
+        "move_to_buffer",
+        target=[280.0, -610.0, -10.0, 0.0],
+        destination=[275.1, 0.1, -15.0, 0.0],
+        category="pepero_almond_front",
+    ))
+    assert res_fb.success, res_fb.error_code
+    assert all(abs(p[4] - 180.0) < 1e-3 for p in poses_6d)
+    assert any(abs(p[1] + 610.0) < 0.2 and abs(p[2] + 52.0) < 0.2 for p in poses_4d)
+
+
+def test_postick_3d_inbound_keeps_wing_height_without_35mm_plunge(node, monkeypatch):
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    node._guard = SafetyGuard(find_config_dir() / "workspace_zones.yaml")
+    poses_4d = []
+    orig_4d = node._robot.move_linear_4d
+    monkeypatch.setattr(node._robot, "move_linear_4d", lambda p, *a, **k: (poses_4d.append(list(p)), orig_4d(p, *a, **k))[1])
+
+    node._pending_approach_vec = (0.0, 0.0, -1.0)
+    res = run_goal(node, GoalHandle(
+        "move_to_buffer",
+        target=[230.0, -400.0, -95.0, 45.0],
+        destination=[275.1, 0.1, 15.0, 0.0],
+        category="postick_front",
+    ))
+    assert res.success, res.error_code
+    assert min(p[2] for p in poses_4d) == pytest.approx(-103.0)
