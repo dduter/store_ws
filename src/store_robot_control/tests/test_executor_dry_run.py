@@ -328,13 +328,13 @@ def test_postick_front_pick_place_offsets(node, tmp_path, monkeypatch):
     goal = GoalHandle("pick_place", category="postick_front")
     assert run_goal(node, goal).success
     above_target = [405.0, -65.0, 310.0, -45.0]
-    above_destination = [480.0, -292.0, 310.0, -45.0]
+    above_destination = [480.0, -302.0, 310.0, -45.0]
     assert poses == [
         above_target,
         [405.0, -65.0, 15.0, -45.0],
         above_target,
         above_destination,
-        [480.0, -292.0, 135.0, -45.0],
+        [480.0, -302.0, 135.0, -45.0],
         above_destination,
     ]
 
@@ -412,7 +412,8 @@ def test_pepero_uses_separate_pick_force_for_transfer_and_reorient(node, monkeyp
     assert run_goal(node, GoalHandle("pick_place", category="pepero_almond_front")).success
     assert run_goal(node, GoalHandle("reorient", category="pepero_almond_front")).success
     assert run_goal(node, GoalHandle("pick_place", category="postick_front")).success
-    assert forces == [10.0, 3.0, 18.0]
+    assert run_goal(node, GoalHandle("reorient", category="postick_front")).success
+    assert forces == [10.0, 3.0, 18.0, 18.0]
 
 
 def test_postick_symmetric_180_yaw_fallback_avoids_j6_limit(node, monkeypatch):
@@ -442,7 +443,7 @@ def test_postick_symmetric_180_yaw_fallback_avoids_j6_limit(node, monkeypatch):
         node._robot, "move_linear_4d", lambda p, *a, **k: (poses.append(list(p)), orig_move(p, *a, **k))[1],
     )
     result = run_goal(node, GoalHandle(
-        "pick_place", target=[350.0, 20.0, 40.0, 180.0],
+        "pick_place", target=[350.0, -60.0, 40.0, 180.0],
         destination=[420.0, 20.0, 40.0, 180.0], category="postick_front",
     ))
     assert result.success
@@ -472,7 +473,7 @@ def test_outer_high_transit_drop_uses_25deg_outward_tilt(node, zoned_workspace, 
     tilted = poses_6d[3:]
     assert [pose[2] for pose in tilted] == [310.0, 210.0, 310.0]
     assert all(pose[4] == pytest.approx(155.0) for pose in tilted)
-    assert all(pose[0] == pytest.approx(519.4) and pose[1] == pytest.approx(-421.4) for pose in tilted)
+    assert all(pose[0] == pytest.approx(519.4) and pose[1] == pytest.approx(-431.4) for pose in tilted)
 
     # [P1] 쇼핑백 외곽 좌표(X < 450, 낮은 투하)는 반경이 595mm 이상이어도 기존 수직(ry=180°)을 유지합니다.
     poses_6d.clear()
@@ -1521,7 +1522,7 @@ def test_postick_inbound_selects_inner_corner_and_equivalent_dest_rz(node, monke
     # poses[0]은 scan_inbound_pose에서 Z=260 수직 상승, poses[1]이 실제 파지 하강점(안쪽 코너 +94.06°)
     assert hypot(poses[1][0], poses[1][1]) < 610.0
     assert poses[1][3] == pytest.approx(94.06)
-    assert pick_res.final_pose[:2] == pytest.approx([183.1, -59.9])
+    assert pick_res.final_pose[:2] == pytest.approx([173.1, -59.9])
     assert pick_res.final_pose[3] == pytest.approx(45.0)
 
 
@@ -1906,13 +1907,13 @@ def test_inbound_drink_transit_uses_joint_move(node, monkeypatch):
     robot = node._robot
     start = [-65.52, 27.84, 52.03, 0.16, 100.13, 108.45]
     end = [0.69, 11.07, 97.55, -0.06, 71.38, -0.07]
-    destination = [638.0, 9.8, 180.0, 0.0, 180.0, -90.0]
+    destination = [638.0, 9.8, 205.0, 0.0, 180.0, -90.0]
     events = Mock()
 
     def linear(pose, *_args):
         if pose == destination:
             events.verify.assert_called_once_with(destination)
-        if pose[:3] == [233.1, -502.0, 180.0]:
+        if pose[:3] == [233.1, -502.0, 205.0]:
             robot._joints = start.copy()
 
     def predict(pose, *, reference_joints):
@@ -2062,9 +2063,16 @@ def test_soft_place_linear_4d_mock_api(monkeypatch, capsys, outcome):
     api.release_compliance_ctrl.return_value = 0
     api.amovel.return_value = 0
     api.move_stop.return_value = 0
+    if outcome == "contact":
+        api.get_current_posx.side_effect = [
+            ([275.1, 0.1, 220.0, 0.0, 180.0, 0.0], 0),
+            ([275.1, 0.1, 173.0, 0.0, 180.0, 0.0], 0),
+        ]
+    else:
+        del api.get_current_posx
 
     def check_motion():
-        if (outcome == "finished" or (outcome == "transient" and now >= 0.5)
+        if (outcome == "finished" or (outcome == "transient" and now >= 0.65)
                 or (outcome == "early_finished" and now >= 0.1)):
             return 0
         return 2
@@ -2080,7 +2088,7 @@ def test_soft_place_linear_4d_mock_api(monkeypatch, capsys, outcome):
     def read_force(*, ref):
         assert api.amovel.called
         fz = 30.0
-        if now >= 0.35:
+        if now >= 0.45:
             fz = next(forces, 6.0)
             sampled_after_settle.append((now, fz))
         return [0.0, 0.0, fz, 0.0, 0.0, 0.0]
@@ -2104,7 +2112,8 @@ def test_soft_place_linear_4d_mock_api(monkeypatch, capsys, outcome):
     else:
         robot.soft_place_linear_4d(pose, stop_check=stop_check, log_fn=log if outcome == "contact" else None)
 
-    assert api.mock_calls[:2] == [
+    motion_calls = [c for c in api.mock_calls if c[0] != "get_current_posx"]
+    assert motion_calls[:2] == [
         call.task_compliance_ctrl(stx=[3000, 3000, 300.0, 200, 200, 200]),
         call.amovel((275.1, 0.1, 165.0, 0.0, 180.0, 0.0), vel=10.0, acc=10.0, ref=0, mod=0),
     ]
@@ -2114,31 +2123,32 @@ def test_soft_place_linear_4d_mock_api(monkeypatch, capsys, outcome):
         assert "stop_reason=motion_done" in diagnostic
         assert "last_fz=" in diagnostic
         assert "elapsed=" in diagnostic
+        assert "motion_seen=" in diagnostic
+        assert "z=None -> None dz=None" in diagnostic
         if outcome == "transient":
             assert "baseline_fz=6.0" in diagnostic
             assert "delta_fz=0.0" in diagnostic
         else:
-            assert "baseline_fz=None" in diagnostic
-        if outcome == "finished":
-            assert now >= 0.35
-        elif outcome == "early_finished":
-            assert now < 0.35
+            assert "baseline_fz=6.0" in diagnostic
+            assert "motion_seen=False" in diagnostic
+            assert now >= 1.6
     else:
         api.move_stop.assert_called_once_with(stop_mode=1)
-        assert api.mock_calls[-2] == call.move_stop(stop_mode=1)
+        assert motion_calls[-2] == call.move_stop(stop_mode=1)
     api.release_compliance_ctrl.assert_called_once_with()
-    assert api.mock_calls[-1] == call.release_compliance_ctrl()
+    assert motion_calls[-1] == call.release_compliance_ctrl()
     if outcome == "contact":
         times, values = zip(*sampled_after_settle)
-        assert times[0] >= 0.35
+        assert times[0] >= 0.45
         assert times == pytest.approx([times[0] + i * 0.02 for i in range(8)])
         assert values == (5.0, 6.0, 7.0, 14.0, 6.0, 14.0, 14.0, 14.0)
         assert now == pytest.approx(times[-1] + 0.1)
         log.assert_called_once()
         diagnostic = log.call_args.args[0]
         assert "stop_reason=force" in diagnostic
+        assert "motion_seen=True z=220.0 -> 173.0 dz=-47.0" in diagnostic
         assert "baseline_fz=6.0 trigger_fz=14.0 delta_fz=8.0" in diagnostic
-        assert f"elapsed={times[-1]:.3f}s" in diagnostic
+        assert f"elapsed={times[-1] - 0.1:.3f}s" in diagnostic
 
 
 def test_soft_place_stop_uses_driver_service_without_api_wrapper(monkeypatch):
@@ -2274,7 +2284,7 @@ def test_live_pepero_deep_grasp_soft_flip_place_and_standing_tip(node, monkeypat
     assert res_nudge_drink.success, res_nudge_drink.error_code
     assert len(soft_calls) == 1
     assert soft_calls[0][0][:2] == pytest.approx([267.19, -590.88])  # 모서리 굴림 없이 윗면 정중앙 슬라이드
-    assert soft_calls[0][0][2] == pytest.approx(-59.05)  # -2.0mm 소프트 목표
+    assert soft_calls[0][0][2] == pytest.approx(-87.05)  # 30mm 순응 하강 목표
     assert soft_calls[0][1]["force_threshold_n"] == pytest.approx(5.5)
 
     soft_calls.clear()
@@ -2286,9 +2296,9 @@ def test_live_pepero_deep_grasp_soft_flip_place_and_standing_tip(node, monkeypat
     ))
     assert res_nudge_pepero.success, res_nudge_pepero.error_code
     assert len(soft_calls) == 1
-    assert soft_calls[0][0][2] == pytest.approx(-93.5)  # -1.5mm 최소 깊이
-    assert soft_calls[0][1]["force_threshold_n"] == pytest.approx(3.0)  # 세 상품 중 최소 압력(3.0N)
-    assert soft_calls[0][1]["stiffness_z"] == pytest.approx(150.0)
+    assert soft_calls[0][0][2] == pytest.approx(-110.0)  # -18.0mm 순응 하강 여유(3.5N 힘 센서 정지)
+    assert soft_calls[0][1]["force_threshold_n"] == pytest.approx(3.5)
+    assert soft_calls[0][1]["stiffness_z"] == pytest.approx(230.0)
 
 
 def test_live_lift_slip_aborts_before_transit(node, monkeypatch):
@@ -2330,3 +2340,277 @@ def test_live_lift_slip_aborts_before_transit(node, monkeypatch):
     assert "grasp_fail_release" in executed_stages
     assert "transit" not in executed_stages
     assert "place" not in executed_stages
+
+
+def test_flip_zone_4corner_avoidance_and_soft_slide_j6_spin(node, monkeypatch):
+    from math import hypot
+    from store_robot_control.core.grasp_planner import GraspPlanner
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    real_cfg = find_config_dir()
+    monkeypatch.setattr(node, "_guard", SafetyGuard(real_cfg / "workspace_zones.yaml"))
+    monkeypatch.setattr(node, "_grasp", GraspPlanner(real_cfg / "products_catalog.yaml"))
+    node._flip_zone = node._guard.zones.get("flip_zone")
+    node._inbound_box = node._guard.zones.get("inbound_box")
+    monkeypatch.setattr(node, "_dry_run", False)
+    monkeypatch.setattr(node, "_check_grip", False)
+    monkeypatch.setattr(node._gripper, "verify_ready", lambda: None, raising=False)
+    monkeypatch.setattr(node._robot, "solve_continuous_ik", lambda p, ref, **kw: [*ref[:5], float(p[5])])
+    monkeypatch.setattr(node._robot, "predict_linear_joints", lambda p, reference_joints: list(reference_joints))
+    monkeypatch.setattr(node._robot, "predict_linear_j6", lambda p, **kw: (0.0, 0.0))
+    monkeypatch.setattr(node, "_check_joint_path_fkin", lambda *a, **kw: None)
+
+    descend_poses = []
+    orig_step = node._step
+
+    def capture_step(handle, stage, idx, total, cmd, *args):
+        out = orig_step(handle, stage, idx, total, cmd, *args)
+        if stage == "descend":
+            descend_poses.append(list(node._robot.get_current_pose_6d()))
+        return out
+
+    monkeypatch.setattr(node, "_step", capture_step)
+
+    # 1) 3단계 실기 실패 재현: [301.39, 94.28, 59.06, 87.1] + PC=[410.3, 162.9]에서
+    #    180° 반대 코너([192.5, 25.7], r=194mm 내측 사각지대)가 아닌 도달 가능한 안전 코너(r>=225mm)를 선택해야 한다.
+    gh_pick = GoalHandle(
+        "pick_place",
+        target=[301.39, 94.28, 59.06, 87.1],
+        destination=[459.3, -202.5, 15.0, -90.0],
+        category="postick_front",
+    )
+    gh_pick.request.grasp_point_base = [410.3, 162.9, 29.2, 8.0]
+    res_pick = run_goal(node, gh_pick)
+    assert res_pick.success, res_pick.error_code
+    assert len(descend_poses) == 1
+    dx_p, dy_p = descend_poses[0][0], descend_poses[0][1]
+    assert hypot(dx_p, dy_p) >= 225.0
+    assert not (dx_p >= 340.0 and dy_p >= 90.0)
+    # 회피로 다른 코너를 선택했으므로 원래 코너의 들뜬 높이를 쓰지 않는다.
+    assert descend_poses[0][2] == pytest.approx(1.0)
+
+
+@pytest.fixture
+def simulated_live_transfer(node, monkeypatch):
+    from store_robot_control.core.grasp_planner import GraspPlanner
+    from store_robot_control.nodes.mock_robot import find_config_dir
+
+    config = find_config_dir()
+    node._guard = SafetyGuard(config / "workspace_zones.yaml")
+    node._grasp = GraspPlanner(config / "products_catalog.yaml")
+    node._flip_zone = node._guard.zones["flip_zone"]
+    node._inbound_box = node._guard.zones["inbound_box"]
+    node._dry_run = False
+    node._check_grip = False
+    assert node._robot._dry_run
+    monkeypatch.setattr(node._robot, "solve_continuous_ik", lambda pose, ref, **kwargs: list(ref))
+    monkeypatch.setattr(node._robot, "predict_linear_joints", lambda pose, reference_joints: list(reference_joints))
+    monkeypatch.setattr(node._robot, "predict_linear_j6", lambda pose, **kwargs: (0.0, 0.0))
+    monkeypatch.setattr(node, "_check_joint_path_fkin", Mock())
+    stages = {}
+    step = node._step
+
+    def record(handle, stage, index, total, command, *args):
+        result = step(handle, stage, index, total, command, *args)
+        stages[stage] = node._robot.get_current_pose_4d()
+        return result
+
+    monkeypatch.setattr(node, "_step", record)
+    return node, stages
+
+
+@pytest.mark.parametrize(("ox", "oy", "yaw"), [(45, -55, -45), (-45, 55, 135), (-45, -55, 45), (45, 55, -135)])
+def test_pick_place_keeps_measured_postick_corner_and_yaw(simulated_live_transfer, ox, oy, yaw):
+    node, stages = simulated_live_transfer
+    goal = GoalHandle(
+        "pick_place", target=[190, -455, -55, 0], destination=[320, -100, 15, 0],
+        category="postick",
+    )
+    goal.request.grasp_point_base = [190 + ox, -455 + oy, -66.0, 2.0]
+    result = run_goal(node, goal)
+    assert result.success, result.error_code
+    assert stages["descend"] == pytest.approx([190 + ox, -455 + oy, -82, yaw])
+    assert stages["place"][:2] == pytest.approx([320 + ox, -100 + oy])
+    assert stages["place"][3] == pytest.approx(yaw)
+
+
+def test_flatten_drink_soft_drop_and_live_repick_heights(simulated_live_transfer, monkeypatch):
+    node, stages = simulated_live_transfer
+    soft_place = Mock(wraps=node._robot.soft_place_linear_4d)
+    monkeypatch.setattr(node._robot, "soft_place_linear_4d", soft_place)
+    flip = [275.1, 0.1, 15.0, 0.0]
+    result = run_goal(node, GoalHandle(
+        "pick_place", target=[240, -470, -28, 0], destination=flip, category="drink_lying",
+    ))
+    assert result.success, result.error_code
+    assert soft_place.call_args.args[0] == pytest.approx([275.1, 0.1, 30.0, 0.0])
+    assert stages["release"] == pytest.approx([275.1, 0.1, 30.0, 0.0])
+
+    result = run_goal(node, GoalHandle(
+        "pick_place", target=[275.1, 0.1, 59.0, 0.0],
+        destination=[655.0, 9.8, 120.0, 90.0], category="drink_lying",
+    ))
+    assert result.success, result.error_code
+    assert stages["descend"][2] == pytest.approx(4.0)
+    assert stages["place"] == pytest.approx([655.0, 9.8, 145.0, 90.0])
+    soft_place.assert_called_once()
+
+    # 입고상자 -> 2단 직행 토마토주스도 120mm 충격 대신 145mm에서 부드럽게 안착한다.
+    result = run_goal(node, GoalHandle(
+        "pick_place", target=[220.0, -560.0, -35.0, 0.0],
+        destination=[655.0, 9.8, 120.0, 90.0], category="drink_lying",
+    ))
+    assert result.success, result.error_code
+    assert stages["place"] == pytest.approx([655.0, 9.8, 145.0, 90.0])
+
+
+def test_wall_nudge_warns_when_soft_landing_stops_high(simulated_live_transfer, monkeypatch):
+    node, _ = simulated_live_transfer
+    logger = Mock()
+    monkeypatch.setattr(node, "get_logger", lambda: logger)
+    monkeypatch.setattr(node._robot, "soft_place_linear_4d", Mock())
+    result = run_goal(node, GoalHandle(
+        "nudge_from_wall", target=[250, -590, -57, 0],
+        destination=[250, -535, -57, 0], category="drink_lying",
+    ))
+    assert result.success, result.error_code
+    diagnostic = logger.warning.call_args.args[0]
+    assert "pre_z=-27.0 cur_z=-27.0 drag_z=-55.0" in diagnostic
+
+
+@pytest.mark.parametrize(("measured_y", "expected_z"), [(55.0, 1.0), (-55.0, 1.0)])
+def test_align_postick_keeps_z_only_for_matching_corner(simulated_live_transfer, measured_y, expected_z):
+    node, stages = simulated_live_transfer
+    action = GoalHandle(
+        "align_postick", target=[435, -45, 42, 0], destination=[465, -45, 15, 0], category="postick",
+    )
+    action.request.grasp_point_base = [390, -45 + measured_y, 29.0, 2.0]
+    result = run_goal(node, action)
+    assert result.success, result.error_code
+    assert stages["descend"] == pytest.approx([390, 10, expected_z, 135])
+
+
+@pytest.mark.parametrize(("ox", "oy", "expected_x", "expected_edge"), [
+    (80.0, -115.0, 72.0, 106.0),
+    (-80.0, -115.0, 60.0, 102.0),
+    (-80.0, 115.0, 60.0, 102.0),
+    (80.0, 115.0, 60.0, 102.0),
+])
+def test_postick_reorient_uses_only_canonical_measurement(node, monkeypatch, ox, oy, expected_x, expected_edge):
+    from store_robot_control.nodes import executor_node
+
+    plan = Mock(wraps=executor_node.plan_back_tilt_vertical_flip)
+    monkeypatch.setattr(executor_node, "plan_back_tilt_vertical_flip", plan)
+    grip = Mock(wraps=node._gripper.move_mm)
+    monkeypatch.setattr(node._gripper, "move_mm", grip)
+    action = GoalHandle("reorient", category="postick")
+    action.request.grasp_point_base = [TARGET[0] + ox, TARGET[1] + oy, 22.0, 2.0]
+    result = run_goal(node, action)
+    assert result.success, result.error_code
+    assert plan.call_args.kwargs["corner_x_offset_mm"] == expected_x
+    assert plan.call_args.kwargs["edge_offset_mm"] == expected_edge
+    grip.assert_called_once_with(0.0, 18.0)
+
+
+def test_soft_place_raises_when_motion_never_started_far_from_target(monkeypatch):
+    from store_robot_control.hardware.dsr_interface import DoosanRobotInterface
+
+    iface = DoosanRobotInterface(
+        robot_id="dsr01", robot_model="m0609", tool_name="Tool_Weight", tcp_name="GripperDA_v1",
+        home_cartesian=[367.0, 0.0, 182.0, 0.0, 180.0, 0.0],
+        home_joint_deg=[0.0, 0.0, 90.0, 0.0, 90.0, 0.0],
+        dry_run=True,
+    )
+    iface._dry_run = False
+    api = Mock()
+    api.DR_BASE = 0
+    api.DR_MV_MOD_ABS = 0
+    api.DR_SSTOP = 1
+    api.task_compliance_ctrl.return_value = 0
+    api.release_compliance_ctrl.return_value = 0
+    api.amovel.return_value = 0
+    api.check_motion.return_value = 0
+    api.get_tool_force.return_value = [0.0, 0.0, 2.0, 0.0, 0.0, 0.0]
+    api.get_current_posx.return_value = ([275.0, 0.0, 160.0, 0.0, 180.0, 0.0], 0)
+    iface._api = api
+    iface._posx = lambda p: p
+    t_now = [0.0]
+
+    def fake_mono():
+        t_now[0] += 0.4
+        return t_now[0]
+
+    monkeypatch.setattr("store_robot_control.hardware.dsr_interface.monotonic", fake_mono)
+    monkeypatch.setattr("store_robot_control.hardware.dsr_interface.sleep", lambda _s: None)
+    with pytest.raises(RuntimeError, match="목표 높이"):
+        iface.soft_place_linear_4d([275.0, 0.0, 30.0, 0.0], vel=20.0, acc=20.0)
+
+
+def test_wall_nudge_skips_diagonal_drag_when_soft_landing_stays_high(simulated_live_transfer, monkeypatch):
+    node, stages = simulated_live_transfer
+    monkeypatch.setattr(node._robot, "soft_place_linear_4d", Mock())
+    move_calls = []
+    orig_move = node._move_linear
+
+    def spy_move(pose, *args, **kwargs):
+        move_calls.append(list(pose))
+        return orig_move(pose, *args, **kwargs)
+
+    monkeypatch.setattr(node, "_move_linear", spy_move)
+    result = run_goal(node, GoalHandle(
+        "nudge_from_wall", target=[250, -590, -57, 0],
+        destination=[250, -535, -57, 0], category="drink_lying",
+    ))
+    assert result.success, result.error_code
+    # pre_touch(-27mm)와 retreat(140mm)만 실행하고, 허공 대각선 drag_end(-55mm, y=-535)는 생략해야 한다.
+    assert not any(abs(p[1] - (-535.0)) < 1.0 and p[2] < 0.0 for p in move_calls)
+
+
+def test_flip_zone_postick_to_tier1_1_avoids_tier2_and_uses_low_transit(simulated_live_transfer):
+    node, stages = simulated_live_transfer
+    assert run_goal(node, GoalHandle("scan_flip_pose")).success
+    goal = GoalHandle(
+        "pick_place",
+        target=[238.71, 3.01, 47.95, 4.96],
+        destination=[459.3, -202.5, 15.0, -90.0],
+        category="postick",
+    )
+    goal.request.grasp_point_base = [329.7, -81.0, 23.5, 8.0]
+    result = run_goal(node, goal)
+    assert result.success, result.error_code
+    # 0.9mm 차이(-285.9)로 거절되어 X>=490 2단 앞벽으로 빠지지 않고 로봇 쪽 열린 X<490을 선택해야 한다.
+    assert stages["place"][0] < 490.0
+    assert -298.0 < stages["place"][1] < 65.0
+    # Flip Zone -> 1단 포스틱 이송은 기존 1단 포스틱 위를 +50mm 여유로 넘도록 255mm를 사용하고 70mm에서 안착한다.
+    assert stages["transit"][2] == pytest.approx(255.0)
+    assert stages["place"][2] == pytest.approx(70.0)
+
+
+def test_inbound_postick_deep_bite_low_flip_drop_and_wide_flip_recenter(simulated_live_transfer):
+    node, stages = simulated_live_transfer
+
+    # 1) 입고상자 포스틱: 실측 코너(-33mm)에서 -16mm 물려 -49mm로 깊게 잡고 Flip Zone 75mm에서 자연스럽게 내려놓는다.
+    g_in = GoalHandle(
+        "pick_place",
+        target=[182.4, -452.4, -10.8, 1.92],
+        destination=[250.1, -14.9, 15.0, 0.0],
+        category="postick",
+    )
+    g_in.request.grasp_point_base = [113.6, -550.4, -33.0, 8.0]
+    res_in = run_goal(node, g_in)
+    assert res_in.success, res_in.error_code
+    assert stages["descend"][2] == pytest.approx(-49.0)
+    assert stages["place"][2] == pytest.approx(75.0)
+
+    # 2) Flip Zone -Y 외곽(Y=-113.3mm) 재정렬도 same_plane_flip_postick(저고도 45mm, 안착 20mm, 복귀 160mm)로 처리한다.
+    stages.clear()
+    g_re = GoalHandle(
+        "pick_place",
+        target=[219.8, -113.3, 51.6, 87.43],
+        destination=[250.1, -14.9, 15.0, 0.0],
+        category="postick",
+    )
+    assert run_goal(node, g_re).success
+    assert stages["transit"][2] == pytest.approx(45.0)
+    assert stages["place"][2] == pytest.approx(20.0)
+    assert stages["retreat"][2] == pytest.approx(160.0)

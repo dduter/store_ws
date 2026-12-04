@@ -412,3 +412,31 @@ def test_robot_product_key_posture_and_backside_fallback(kg: KGManager) -> None:
     assert kg.get_robot_product_key("product_back", "postick") == "postick"
     assert kg.get_robot_product_key("product_back", "product_back") == "product_back"
     assert kg.get_robot_product_key("product_back", "") == "product_back"
+
+
+def test_full_rescan_drops_stale_track_cache_when_new_object_reuses_id_elsewhere(kg: KGManager) -> None:
+    containers = [
+        {"container_type": "checkout", "valid": True, "drop_pose_base": [300.0, -250.0, 80.0], "confidence": 0.98},
+        {"container_type": "disposal", "valid": True, "drop_pose_base": [300.0, 250.0, 80.0], "confidence": 0.97},
+    ]
+    kg.sync_from_scan(
+        [{
+            "track_id": "det_0", "product_name": "포스틱", "yolo_class": "postick_front",
+            "is_backside": False, "confidence": 0.95, "pose_3d_base": [200.0, -450.0, -65.0, 0.0],
+            "grasp_width_mm": 0.0, "depth_layer": 1, "expiration_raw": "", "status": "Normal", "disposal_reason": "",
+        }],
+        containers,
+        observed_zone="all",
+    )
+    # 다른 위치(>=70mm 이동)의 미상 product_back이 같은 det_0 ID를 재사용하면 postick을 상속하면 안 된다.
+    kg.sync_from_scan(
+        [{
+            "track_id": "det_0", "product_name": "", "yolo_class": "product_back",
+            "is_backside": True, "confidence": 0.91, "pose_3d_base": [340.0, -520.0, -45.0, 0.0],
+            "grasp_width_mm": 0.0, "depth_layer": 1, "expiration_raw": "", "status": "NeedsReorientation", "disposal_reason": "",
+        }],
+        containers,
+        observed_zone="all",
+    )
+    obs = kg.get_world_state_snapshot()["observed_products"]
+    assert obs[0]["robot_product_key"] == "product_back"

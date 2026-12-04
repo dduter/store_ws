@@ -1223,26 +1223,63 @@ def test_inbound_3d_top_layer_isolates_cross_stacked_pepero_on_postick():
     assert single_res[2] >= 8.0
     assert -85.5 <= single_res[0] <= -82.5
 
-    # 4) 포스틱 코너 펴짐(n_pts=4, 기존 포인트) vs 접힘/들뜸(n_pts=8, 꼭짓점 외곽 이동) 판별 검증
+    # 4) 포스틱 스캔 실측 끝단 적응형 코너 파지: 펴진 코너(최외곽 -6.7mm 물림 + 바닥 Z=-105mm) vs
+    #    구겨져 안으로 줄어들고 위로 들뜬 코너(실제 컨투어 끝점 + 들뜬 3D 높이 Z=-78mm 추종) 검증
     t_b2g = np.eye(4, dtype=np.float64)
     box_pts = np.array([[228.0, 118.0], [412.0, 118.0], [412.0, 362.0], [228.0, 362.0]], dtype=np.float64)
     p_postick = np.array([250.0, -480.0, -58.0], dtype=np.float64)
     depth_flat_corner = np.full((480, 640), 595.0, dtype=np.float32)  # Z = -105mm (평평하게 펴진 실링 코너)
     m_flat = PerceptionNode._extract_3d_grasp_point(
         'postick', box_pts, depth_flat_corner, 548.0, p_postick.copy(), 0.0,
-        t_b2g, t_base2cam, fx, fy, cx, cy,
+        t_b2g, t_base2cam, fx, fy, cx, cy, prefer_canonical_corner=True,
     )
     assert m_flat is not None and m_flat[5] == 4
-    assert 59.0 <= m_flat[3] <= 66.0 and -105.0 <= m_flat[4] <= -95.0
+    assert 69.0 <= m_flat[3] <= 71.0 and -99.0 <= m_flat[4] <= -96.0
+    assert -106.0 <= m_flat[2] <= -104.0
 
     depth_folded_corner = depth_flat_corner.copy()
-    depth_folded_corner[330:368, 380:418] = 568.0  # 우하단 코너가 접혀 Z = -78mm로 들뜸
+    depth_folded_corner[315:368, 370:418] = 568.0  # 우하단 코너가 구겨져 Z = -78mm로 들뜸
+    # 우하단 실제 비닐 컨투어가 (396, 344)로 안쪽으로 말려 줄어든 상황
+    shrunk_cnt = np.array([
+        [228, 118], [320, 118], [412, 118], [412, 240],
+        [398, 340], [396, 344], [392, 346], [320, 362],
+        [228, 362], [228, 240], [395, 343], [397, 342],
+    ], dtype=np.float64)
     m_fold = PerceptionNode._extract_3d_grasp_point(
         'postick', box_pts, depth_folded_corner, 548.0, p_postick.copy(), 0.0,
         t_b2g, t_base2cam, fx, fy, cx, cy,
+        contour_pts_img=shrunk_cnt, prefer_canonical_corner=True,
     )
     assert m_fold is not None and m_fold[5] == 8
-    assert m_fold[3] >= m_flat[3] + 5.0 and m_fold[4] <= m_flat[4] - 5.0  # 꼭짓점 바깥쪽으로 이동!
+    # 선택된 실제 끝점 (396, 344)에 10mm 물림 오프셋을 적용한다.
+    np.testing.assert_allclose(m_fold[3:5], [(396 - cx) * 548 / fx - 10, -(344 - cy) * 548 / fy + 10])
+    assert -80.0 <= m_fold[2] <= -76.0  # 들뜬 코너 3D 높이(-78mm) 직접 추종!
+
+
+def test_fuse_depth_frames_temporal_median_and_edge_preserving_hole_fill():
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    # 9프레임 중 노이즈(±6mm)와 간헐적 반사 구멍(0)이 섞여 있어도 정확한 중앙값(540mm)을 복원해야 한다.
+    rng = np.random.default_rng(42)
+    frames = []
+    for i in range(9):
+        f = np.full((30, 40), 540.0, dtype=np.float32)
+        f[:, 25:] = 600.0  # x=25에 60mm 단차 경계
+        f += rng.normal(0.0, 2.5, size=f.shape).astype(np.float32)
+        if i % 2 == 0:
+            f[10:14, 10:14] = 0.0  # 간헐적 비닐 광택 구멍
+        f[5:7, 5:7] = 0.0          # 전 프레임 지속되는 평탄부 소형 구멍 -> 보간 대상
+        f[15:18, 24:26] = 0.0      # 60mm 단차 경계 위 구멍 -> 보간 금지!
+        frames.append(f)
+
+    fused_flip = PerceptionNode._fuse_depth_frames(frames[:5], fill_holes=False)
+    assert abs(float(np.median(fused_flip[10:14, 10:14])) - 540.0) <= 2.0
+    assert float(fused_flip[5, 5]) == 0.0  # fill_holes=False에서는 지속 구멍 미보간
+
+    fused_in = PerceptionNode._fuse_depth_frames(frames, fill_holes=True)
+    assert abs(float(np.median(fused_in[10:14, 10:14])) - 540.0) <= 1.5
+    assert abs(float(fused_in[5, 5]) - 540.0) <= 3.0       # 평탄부 비닐 광택 구멍 복원!
+    assert float(fused_in[16, 24]) == 0.0                  # 60mm 단차 경계 구멍은 보존!
 
 
 def test_webcam_mirror_and_remote_handover():
@@ -1293,3 +1330,51 @@ def test_webcam_mirror_and_remote_handover():
     node._override = False
     WebcamNode.on_override(node, SimpleNamespace(data=True))
     assert node._capture is None and len(released) == 1
+
+
+def test_elevated_postick_uses_individual_corner_planes_and_neighbor_clearance():
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    fx = fy = 620.0
+    cx, cy = 320.0, 240.0
+    angle = np.deg2rad(21.0)
+    c, s = np.cos(angle), np.sin(angle)
+    rotation = np.array([[1, 0, 0], [0, -c, -s], [0, s, -c]])
+    transform = np.eye(4)
+    transform[:3, :3] = rotation
+    transform[:3, 3] = [220.0, -275.0, 490.0]
+    corners = np.array([[285, -553, -35], [155, -377, -39],
+                        [155, -553, -44], [285, -377, -31]], dtype=float)
+    cam = (corners - transform[:3, 3]) @ rotation
+    uv = cam[:, :2] / cam[:, 2:] * fx + [cx, cy]
+    depth = np.zeros((480, 640))
+    center = uv.mean(axis=0)
+    rows, cols = np.indices(depth.shape)
+    ray_z = (rows - cy) * s / fy - c
+    for tip, z in zip(uv, corners[:, 2]):
+        patch_center = tip + (center - tip) / np.linalg.norm(center - tip) * 16.0
+        mask = (abs(cols - patch_center[0]) <= 8) & (abs(rows - patch_center[1]) <= 8)
+        depth[mask] = (z - 490.0) / ray_z[mask]
+
+    offsets = np.array([[-14, 14], [14, -14], [14, 14], [-14, -14]])
+    expected_xy = corners[:, :2] + offsets
+    bounds = {"x_range": [36.1, 425.7], "y_range": [-631.4, -320.0]}
+    for index, corner in enumerate(corners):
+        # 다른 세 꼭짓점에 인접 상품이 있을 때 목표 꼭짓점의 독립 실측 Z를 선택한다.
+        neighbors = [tuple(xy) for j, xy in enumerate(expected_xy) if j != index]
+        center_base = np.array([220.0, -465.0, -29.0])
+        result = PerceptionNode._extract_3d_grasp_point(
+            'postick', uv, depth, 550.0, center_base, 0.0, np.eye(4), transform,
+            fx, fy, cx, cy, other_objects_xy=neighbors, inbound_bounds=bounds,
+        )
+        assert result is not None
+        np.testing.assert_allclose(result[:2], expected_xy[index], atol=0.2)
+        assert abs(result[2] - corner[2]) < 0.2
+
+    canonical = PerceptionNode._extract_3d_grasp_point(
+        'postick', uv, depth, 550.0, np.array([220.0, -465.0, -29.0]), 0.0,
+        np.eye(4), transform, fx, fy, cx, cy,
+        other_objects_xy=[tuple(expected_xy[0])], prefer_canonical_corner=True,
+    )
+    assert canonical is not None
+    np.testing.assert_allclose(canonical[:3], [*expected_xy[0], corners[0, 2]], atol=0.2)

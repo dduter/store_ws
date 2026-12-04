@@ -72,7 +72,7 @@ def test_bfs_inbound_3tier_places_front_items_then_splits_on_reorient() -> None:
     assert plan.safety_stop is False
     assert plan.needs_rescan is True  # 4-A: reorient 직후 즉시 분할
     assert [a.action_type for a in plan.actions] == ["pick_place", "pick_place", "reorient"]
-    assert plan.actions[0].dest_pose == [445.5, -6.2, 15.0, -90.0]   # tier_1_0
+    assert plan.actions[0].dest_pose == [445.5, -6.2, 15.0, 90.0]   # tier_1_0
     assert plan.actions[1].dest_pose == [655.0, 9.8, 120.0, 90.0]    # tier_2_0
     assert plan.actions[2].track_id == "t3"
 
@@ -204,3 +204,36 @@ def test_prioritize_inbound_subgoals_picks_upper_unblocked_central_first() -> No
     assert plan.actions[0].track_id == "t_top_center"
     assert plan.needs_rescan is True
 
+
+
+def test_bfs_flatten_lying_drink_only_when_elevated_and_flip_zone_free() -> None:
+    from dataclasses import replace
+
+    _, state = _build_domain_and_state(
+        [{
+            "track_id": "drink", "product_name": "토마토주스", "yolo_class": "drink_front",
+            "pose_3d_base": [230.0, -465.0, -57.0, 0.0], "depth_layer": 1, "status": "Normal",
+        }], [],
+    )
+    domain = ActionDomain(
+        display_tiers=load_display_tiers(ZONES_PATH),
+        zone_bounds=load_zone_bounds(ZONES_PATH), flip_zone=[275.1, 0.1, 15.0, 0.0],
+    )
+    spec = TaskSpec(intent="inbound", subgoals=[
+        Subgoal(goal_type="on_tier_slot", track_id="drink", target="tier_2_0"),
+    ])
+    planner = SymbolicPlanner()
+    drink = state.get_product("drink")
+    assert drink is not None
+    for elevated in (replace(drink, depth_layer=2), replace(drink, pose=(230, -465, -35, 0))):
+        stacked = state.replace_product(elevated)
+        plan = planner.plan(stacked, spec, domain)
+        assert [action.dest_id for action in plan.symbolic_actions] == ["flip_zone"]
+        assert plan.needs_rescan
+        assert plan.actions[0].dest_pose == [275.1, 0.1, 15.0, 0.0]
+        landed = domain.apply(stacked, plan.symbolic_actions[0])
+        assert [a.dest_id for a in planner.plan(landed, spec, domain).symbolic_actions] == ["tier_2_0"]
+
+        occupied = replace(stacked, occupied_slots=frozenset({"flip_zone"}))
+        assert [a.dest_id for a in planner.plan(occupied, spec, domain).symbolic_actions] == ["tier_2_0"]
+    assert [a.dest_id for a in planner.plan(state, spec, domain).symbolic_actions] == ["tier_2_0"]

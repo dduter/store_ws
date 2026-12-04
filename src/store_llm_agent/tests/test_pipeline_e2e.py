@@ -728,3 +728,217 @@ def test_e2e_cluttered_inbound_det0_reuse_and_flip_zone_preserves_occupied_slots
     assert tier_drops == [(459.3, -202.5), (445.5, -6.2)]
     snap = eng.build_ui_snapshot()
     assert len(snap["inventory"]) == 2
+
+
+def test_e2e_staged_backside_keeps_inbound_identity_without_overriding_front():
+    from store_llm_agent.core.pipeline_engine import load_flip_zone
+
+    kg = KGManager()
+    kg.load_initial_graph(TTL_PATH, CATALOG_PATH, zones_yaml=ZONES_PATH)
+    fsm = ModeFSM()
+    fsm.set_employee_mode(True)
+    tiers = load_display_tiers(ZONES_PATH)
+    domain = ActionDomain(display_tiers=tiers, zone_bounds=load_zone_bounds(ZONES_PATH),
+                          flip_zone=load_flip_zone(ZONES_PATH))
+    inbound = [{
+        "track_id": "incoming", "product_name": "아몬드 빼빼로", "yolo_class": "product_back",
+        "is_backside": True, "status": "NeedsReorientation", "pose_3d_base": [240, -470, -80, 0],
+    }]
+    staged = iter([
+        {
+            "track_id": "flip1", "product_name": "drink_standing", "yolo_class": "product_back",
+            "is_backside": True, "status": "NeedsReorientation", "pose_3d_base": [275, 0, 40, 0],
+        },
+        {
+            "track_id": "flip2", "product_name": "포스틱", "yolo_class": "postick_front",
+            "is_backside": False, "status": "Normal", "pose_3d_base": [275, 0, 35, 0],
+        },
+    ])
+    moves = []
+    placed = []
+
+    def scan(zone, _run_vlm):
+        if zone == "flip_zone":
+            detection = next(staged, None)
+            return True, "OK", [detection] if detection else [], _containers_ok()
+        if zone == "inbound":
+            return True, "OK", inbound, _containers_ok()
+        return True, "OK", placed, _containers_ok()
+
+    def execute(step):
+        moves.append(step)
+        if step.action_type == "pick_place" and step.dest_pose[0] > 400:
+            placed.append({
+                "track_id": "display", "product_name": "포스틱", "yolo_class": "postick_front",
+                "status": "Normal", "pose_3d_base": step.dest_pose,
+            })
+        return True, "OK"
+
+    engine = StorePipelineEngine(
+        kg_manager=kg, mode_fsm=fsm,
+        llm_parser=_make_mock_parser(OrderConditions(intent="inbound", raw_text="입고 정리해줘")),
+        task_formalizer=_make_mock_formalizer([TaskSpec(intent="inbound", subgoals=[
+            Subgoal(goal_type="front_facing", track_id="incoming"),
+        ])]),
+        action_domain=domain, symbolic_planner=SymbolicPlanner(), scan_fn=scan,
+        execute_action_fn=execute, display_tiers=tiers,
+    )
+    trace = engine.handle_command("입고 정리해줘", source="text")
+    assert trace.success, trace.logs
+    assert sum("[FLIP_CONTEXT_KEEP]" in line for line in trace.logs) == 1
+    assert [step.product_category for step in moves if step.action_type == "reorient"] == ["pepero_almond"]
+    assert [step.product_category for step in moves if step.action_type == "pick_place"] == ["pepero_almond", "postick"]
+
+
+def test_e2e_stacked_lying_drink_rescans_flip_zone_then_uses_tier2():
+    from store_llm_agent.core.pipeline_engine import load_flip_zone
+
+    kg = KGManager()
+    kg.load_initial_graph(TTL_PATH, CATALOG_PATH, zones_yaml=ZONES_PATH)
+    fsm = ModeFSM()
+    fsm.set_employee_mode(True)
+    tiers = load_display_tiers(ZONES_PATH)
+    domain = ActionDomain(display_tiers=tiers, zone_bounds=load_zone_bounds(ZONES_PATH),
+                          flip_zone=load_flip_zone(ZONES_PATH))
+    drink = {"track_id": "drink", "product_name": "drink_lying", "yolo_class": "drink_front", "status": "Normal"}
+    scans = iter([[dict(drink, depth_layer=2, pose_3d_base=[240, -470, -29, 0])], []])
+    calls = []
+
+    def scan(zone, _run_vlm):
+        calls.append(zone)
+        if zone == "inbound":
+            products = next(scans, [])
+        elif zone == "flip_zone":
+            products = [dict(drink, pose_3d_base=[275.1, 0.1, 59, 0])]
+        else:
+            products = [dict(drink, pose_3d_base=[655, 9.8, 170, 90])]
+        return True, "OK", products, _containers_ok()
+
+    engine = StorePipelineEngine(
+        kg_manager=kg, mode_fsm=fsm,
+        llm_parser=_make_mock_parser(OrderConditions(intent="inbound", raw_text="입고 정리해줘")),
+        task_formalizer=_make_mock_formalizer([
+            TaskSpec(intent="inbound", subgoals=[Subgoal(goal_type="on_tier_slot", track_id="drink", target="tier_2_0")]),
+            TaskSpec(intent="inbound", subgoals=[]),
+        ]),
+        action_domain=domain, symbolic_planner=SymbolicPlanner(), scan_fn=scan,
+        execute_action_fn=lambda step: (True, "OK"), display_tiers=tiers,
+    )
+    trace = engine.handle_command("입고 정리해줘", source="text")
+    assert trace.success, trace.message
+    assert calls[:2] == ["inbound", "flip_zone"]
+    actions = [step for step in trace.executed_actions if step.action_type in ("pick_place", "reorient")]
+    assert [step.action_type for step in actions] == ["pick_place", "pick_place"]
+    assert actions[0].dest_pose == [275.1, 0.1, 15.0, 0.0]
+    assert actions[1].target_pose == [275.1, 0.1, 59.0, 0.0]
+    assert actions[1].dest_pose == tiers["tier_2"][0]
+    assert any(step.action_type == "align_drink" for step in trace.executed_actions)
+
+
+def test_inbound_postick_never_nudges_wall_and_uninspected_back_drink_not_normal() -> None:
+    from store_llm_agent.core.pipeline_engine import PipelineTrace, load_flip_zone
+
+    kg = KGManager()
+    kg.load_initial_graph(TTL_PATH, CATALOG_PATH, zones_yaml=ZONES_PATH)
+    fsm = ModeFSM()
+    fsm.set_employee_mode(True)
+    tiers = load_display_tiers(ZONES_PATH)
+    domain = ActionDomain(
+        display_tiers=tiers,
+        buffer_slots=load_buffer_slots(ZONES_PATH),
+        zone_bounds=load_zone_bounds(ZONES_PATH),
+        flip_zone=load_flip_zone(ZONES_PATH),
+    )
+    # 1) 벽에 바짝 붙은 포스틱도 입고상자에서 nudge_from_wall을 절대 호출하면 안 된다.
+    kg.sync_from_scan(
+        [{
+            "track_id": "p_wall", "product_name": "포스틱", "yolo_class": "postick_front",
+            "is_backside": False, "status": "Normal", "depth_layer": 1,
+            "pose_3d_base": [45.0, -350.0, -68.0, 0.0],
+        }],
+        _containers_ok(),
+        observed_zone="inbound",
+    )
+    ws = domain.build_world_state(kg.get_world_state_snapshot(display_tiers=tiers))
+    engine = StorePipelineEngine(
+        kg_manager=kg, mode_fsm=fsm,
+        llm_parser=_make_mock_parser(OrderConditions(intent="inbound")),
+        task_formalizer=_make_mock_formalizer([]),
+        action_domain=domain, symbolic_planner=SymbolicPlanner(),
+        scan_fn=lambda _z, _v: (True, "OK", [], _containers_ok()),
+        execute_action_fn=lambda _s: (True, "OK"),
+        display_tiers=tiers,
+    )
+    trace = PipelineTrace(input_text="입고", source="text", mode="EMPLOYEE")
+    assert engine._maybe_nudge_wall_item(
+        trace,
+        [Subgoal(goal_type="on_tier_slot", track_id="p_wall", target="tier_1_1")],
+        ws,
+        {},
+    ) is False
+
+    # 2) ENABLE_DRINK_REORIENT=False일 때 미검수 뒷면 음료는 Normal이 아니라 Unjudgeable로 유지되어야 한다.
+    kg.sync_from_scan(
+        [{
+            "track_id": "d_back", "product_name": "drink_lying", "yolo_class": "product_back",
+            "is_backside": True, "status": "NeedsReorientation", "depth_layer": 1,
+            "pose_3d_base": [655.0, 9.8, 170.0, 90.0],
+        }],
+        _containers_ok(),
+        observed_zone="all",
+    )
+    ws_drink = domain.build_world_state(kg.get_world_state_snapshot(display_tiers=tiers))
+    drink_state = ws_drink.get_product("d_back")
+    assert drink_state is not None
+    assert drink_state.is_backside is False
+    assert drink_state.status == "Unjudgeable"
+
+
+def test_flip_zone_never_sends_reorient_when_skewed_over_30_deg() -> None:
+    from store_llm_agent.core.pipeline_engine import load_flip_zone
+
+    kg = KGManager()
+    kg.load_initial_graph(TTL_PATH, CATALOG_PATH, zones_yaml=ZONES_PATH)
+    fsm = ModeFSM()
+    fsm.set_employee_mode(True)
+    tiers = load_display_tiers(ZONES_PATH)
+    domain = ActionDomain(
+        display_tiers=tiers,
+        buffer_slots=load_buffer_slots(ZONES_PATH),
+        zone_bounds=load_zone_bounds(ZONES_PATH),
+        flip_zone=load_flip_zone(ZONES_PATH),
+    )
+    in_scans = iter([
+        [{
+            "track_id": "p_back", "product_name": "포스틱", "yolo_class": "product_back",
+            "robot_product_key": "postick", "is_backside": True, "status": "NeedsReorientation",
+            "depth_layer": 1, "pose_3d_base": [182.4, -452.4, -10.8, 1.9],
+        }],
+        [],
+    ])
+    # Flip Zone에서 계속 87.4°로 남는 최악 상황: 3회까지 재정렬만 시도하고 INVALID_POSE reorient는 호출하지 않는다.
+    flip_item = {
+        "track_id": "fz_p", "product_name": "포스틱", "yolo_class": "postick_front",
+        "is_backside": False, "status": "Normal",
+        "pose_3d_base": [219.8, -113.3, 51.6, 87.4],
+    }
+
+    def scan(zone, _run_vlm):
+        if zone == "inbound":
+            return True, "OK", next(in_scans, []), _containers_ok()
+        return True, "OK", [dict(flip_item)], _containers_ok()
+
+    engine = StorePipelineEngine(
+        kg_manager=kg, mode_fsm=fsm,
+        llm_parser=_make_mock_parser(OrderConditions(intent="inbound", raw_text="입고 정리해줘")),
+        task_formalizer=_make_mock_formalizer([
+            TaskSpec(intent="inbound", subgoals=[Subgoal(goal_type="front_facing", track_id="p_back")]),
+        ]),
+        action_domain=domain, symbolic_planner=SymbolicPlanner(),
+        scan_fn=scan, execute_action_fn=lambda _s: (True, "OK"), display_tiers=tiers,
+    )
+    trace = engine.handle_command("입고 정리해줘", source="text")
+    assert not trace.success
+    assert "±30°" in trace.message
+    assert not any(step.action_type == "reorient" for step in trace.executed_actions)
+    assert sum(step.action_type == "pick_place" for step in trace.executed_actions) == 4  # inbound + recenter 3회

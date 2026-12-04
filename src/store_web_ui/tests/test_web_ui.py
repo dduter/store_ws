@@ -618,6 +618,22 @@ def test_employee_expiry_auto_reload_and_handcam_toggle_ui(dashboard):
 
     # 담배 요청 -> 승인 -> 판매완료(/api/remote/complete_sale) 상태 전이 검증
     client.post("/api/remote_request", json={"active": True, "stage": "requested", "item": "담배", "message": "요청"})
+    assert "const remoteOk = await setRemoteModeForTab(true);" in js
+
+    # 3D 뷰어 캐시가 동일 개수의 마커 좌표 변경을 즉시 반영하는지 검증
+    import json as _json
+    from store_web_ui.core.pointcloud_builder import PointCloudBuffer
+    pc_builder = PointCloudBuffer()
+    pc_builder.update_markers(_json.dumps({"markers": [{
+        "track_id": "det_1", "pose_mm": [200.0, -450.0, -50.0, 0.0], "grasp_point_mm": [200.0, -450.0, -50.0],
+    }]}))
+    p1 = pc_builder.build_payload()
+    assert p1["markers"][0]["track_id"] == "det_1" and p1["markers"][0]["grasp_point_mm"][0] == 200.0
+    pc_builder.update_markers(_json.dumps({"markers": [{
+        "track_id": "det_2", "pose_mm": [300.0, -460.0, -40.0, 0.0], "grasp_point_mm": [300.0, -460.0, -40.0],
+    }]}))
+    p2 = pc_builder.build_payload()
+    assert p2["markers"][0]["track_id"] == "det_2" and p2["markers"][0]["grasp_point_mm"][0] == 300.0
     assert client.get("/api/state").json()["remote_request_stage"] == "requested"
     client.post("/api/remote_request", json={"active": True, "stage": "approved", "item": "담배", "message": "승인"})
     assert client.get("/api/state").json()["remote_request_stage"] == "approved"

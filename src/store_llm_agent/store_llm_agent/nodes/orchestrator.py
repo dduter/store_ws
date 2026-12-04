@@ -371,9 +371,25 @@ class OrchestratorNode(Node):
         goal.grasp_point_base = [float(v) for v in list(gp)[:4]]
 
         goal_evt = threading.Event()
+        timed_out = threading.Event()
         send_future = self._robot_client.send_goal_async(goal)
-        send_future.add_done_callback(lambda _: goal_evt.set())
+
+        def _on_goal_sent(fut):
+            goal_evt.set()
+            if timed_out.is_set():
+                try:
+                    late_handle = fut.result()
+                    if late_handle is not None and late_handle.accepted:
+                        self.get_logger().warning("[GOAL_LATE_CANCEL] 수락 타임아웃 후 늦게 수락된 로봇 Goal 즉시 취소")
+                        late_handle.cancel_goal_async()
+                except Exception:
+                    pass
+
+        send_future.add_done_callback(_on_goal_sent)
         if not goal_evt.wait(timeout=5.0):
+            timed_out.set()
+            if send_future.done():
+                _on_goal_sent(send_future)
             return False, "Action Goal 수락 타임아웃"
 
         goal_handle = send_future.result()

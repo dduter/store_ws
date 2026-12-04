@@ -736,14 +736,14 @@ def test_scenario_tier2_drink_drop_rolls_back_slot_skips_empty_align_and_retries
     assert h.items[0].pose_mm[:2] == pytest.approx(h.tiers["tier_2"][0][:2])
 
 
-def test_scenario_postick_deprioritized_on_same_layer_and_tier1_1_filled_first(
+def test_scenario_only_second_postick_deferred_and_tier1_1_filled_first(
     sim_harness: StatefulStoreHarness,
 ) -> None:
-    """1층 혼재 시 포스틱보다 주스·빼빼로를 먼저 진열하고, 포스틱은 tier_1_1 -> tier_1_0 순으로 채운다."""
+    """첫 포스틱은 개방된 위치에서 수거하고, tier_1_1이 차면 두 번째 포스틱만 미룬다."""
     h = sim_harness
     h.fsm.set_employee_mode(True)
     h.items = [
-        # 포스틱은 질소 봉지라 Z=-50mm로 가장 높지만 1층(비적층)이므로 빼빼로·주스보다 나중에 처리되어야 함
+        # 첫 포스틱은 같은 층의 벽 쪽 상품보다 먼저 수거한다.
         LiveSimItem("p_first", "포스틱", "postick_front", [265.0, -455.0, -50.0, 0.0], is_backside=False),
         LiveSimItem("p_second", "포스틱", "postick_front", [345.0, -560.0, -55.0, 0.0], is_backside=False),
         LiveSimItem("d_one", "토마토주스", "drink_front", [130.0, -455.0, -85.0, 90.0], is_backside=False),
@@ -757,9 +757,8 @@ def test_scenario_postick_deprioritized_on_same_layer_and_tier1_1_filled_first(
         if a.action_type == "pick_place" and a.dest_pose[0] > 400.0
     ]
     assert len(shelf_picks) == 4
-    # 마지막 2개가 포스틱이어야 하며, 첫 포스틱은 tier_1_1, 두 번째 포스틱은 tier_1_0에 놓여야 함
-    assert [a.product_category for a in shelf_picks[-2:]] == ["postick", "postick"]
-    assert shelf_picks[-2].dest_pose[:2] == pytest.approx(h.tiers["tier_1"][1][:2])
+    assert [i for i, a in enumerate(shelf_picks) if a.product_category == "postick"] == [0, 3]
+    assert shelf_picks[0].dest_pose[:2] == pytest.approx(h.tiers["tier_1"][1][:2])
     assert shelf_picks[-1].dest_pose[:2] == pytest.approx(h.tiers["tier_1"][0][:2])
 
 
@@ -867,10 +866,10 @@ def test_scenario_lost_flip_zone_item_reports_incomplete_not_false_success(
     assert any("[INCOMPLETE_FLIP_DROP]" in lg for lg in trace.logs)
 
 
-def test_scenario_stacked_cross_and_uncovered_nonpostick_before_postick_tier1_1(
+def test_scenario_stacked_postick_first_and_tier1_1_filled(
     sim_harness: StatefulStoreHarness,
 ) -> None:
-    """포스틱이 2층에 있어도 옆에 노출된 비포스틱(토마토주스)을 먼저 끝내고, 포스틱은 tier_1_1부터 채운다."""
+    """2층 포스틱을 먼저 수거하고 tier_1_1에 배치해 아래 상품을 노출한다."""
     h = sim_harness
     h.fsm.set_employee_mode(True)
     h.items = [
@@ -886,8 +885,7 @@ def test_scenario_stacked_cross_and_uncovered_nonpostick_before_postick_tier1_1(
         if a.action_type == "pick_place" and a.dest_pose[0] > 400.0
     ]
     assert len(shelf_picks) == 3
-    # 1순위: 노출된 토마토주스(tier_2) -> 2순위: 빼빼로를 덮고 있는 포스틱(tier_1_1, Flip Zone 앞 tier_1_0 비움!) -> 3순위: 빼빼로(tier_3)
-    assert shelf_picks[0].product_category in ("drink", "drink_lying")
-    assert shelf_picks[1].product_category == "postick"
-    assert shelf_picks[1].dest_pose[:2] == pytest.approx(h.tiers["tier_1"][1][:2])
+    assert shelf_picks[0].product_category == "postick"
+    assert shelf_picks[0].dest_pose[:2] == pytest.approx(h.tiers["tier_1"][1][:2])
+    assert shelf_picks[1].product_category == "drink_lying"
     assert shelf_picks[2].product_category == "pepero_almond"

@@ -100,6 +100,17 @@ class SymbolicPlanner:
                 )
             ]
 
+        if subgoal.goal_type == "on_tier_slot" and domain.should_flatten_inbound_drink(state, prod):
+            return [
+                SymbolicAction(
+                    action_type="pick_place",
+                    track_id=prod.track_id,
+                    dest_id="flip_zone",
+                    needs_rescan=True,
+                    reason=f"적층된 누운 음료를 Flip Zone에서 평평하게 안착 ({prod.track_id})",
+                )
+            ]
+
         if subgoal.goal_type in ("in_container", "on_tier_slot"):
             if subgoal.goal_type == "on_tier_slot" and (
                 prod.is_backside or prod.status == "NeedsReorientation"
@@ -255,17 +266,19 @@ class SymbolicPlanner:
         yr = inbound_bounds.get("y_range") or []
         has_bounds = len(xr) >= 2 and len(yr) >= 2
 
-        def sort_key(indexed: tuple[int, Subgoal]) -> tuple[int, int, int, int, int, int]:
+        tier_1_1_occupied = any(p.location == "tier_1_1" for p in state.products)
+
+        def sort_key(indexed: tuple[int, Subgoal]) -> tuple[int, int, int, int, int, int, int]:
             idx, sg = indexed
             if sg.goal_type == "unblock_layer":
-                return (0, 0, 0, 0, 0, idx)
+                return (0, 0, 0, 0, 0, 0, idx)
             prod = state.get_product(sg.track_id) if sg.track_id else None
             if prod is None:
-                return (3, 0, 0, 0, 0, idx)
+                return (3, 0, 0, 0, 0, 0, idx)
             if prod.location == "flip_zone":
-                return (1, 0, 0, 0, 0, idx)
+                return (1, 0, 0, 0, 0, 0, idx)
             if prod.location != "inbound_box":
-                return (3, 0, 0, 0, 0, idx)
+                return (3, 0, 0, 0, 0, 0, idx)
 
             is_covered = 0
             near_wall = 0
@@ -289,16 +302,16 @@ class SymbolicPlanner:
                     )
                     near_wall = int(wall_clear < 65.0)
                 z_bucket = -int(round(pz / 25.0))
-            is_postick = int(
-                domain.flip_zone_pose is not None
-                and (
-                    prod.execution_category == "postick"
-                    or prod.robot_product_key == "postick"
-                    or "postick" in prod.yolo_class.lower()
-                    or "포스틱" in prod.name
-                )
+            is_postick = (
+                prod.execution_category == "postick"
+                or prod.robot_product_key == "postick"
+                or "postick" in prod.yolo_class.lower()
+                or "포스틱" in prod.name
             )
-            return (2, is_covered, is_postick, -int(prod.depth_layer), near_wall, z_bucket, idx)
+            # 1번째 포스틱(tier_1_1 비어 있음)은 잡기 쉬운 순서대로 먼저 빼서 입고상자 중앙 공간을 비우고,
+            # tier_1_1이 이미 찬 뒤 Flip Zone 옆 tier_1_0에 들어갈 2번째 포스틱만 마지막으로 미룬다.
+            defer_second_postick = int(domain.flip_zone_pose is not None and is_postick and tier_1_1_occupied)
+            return (2, is_covered, defer_second_postick, -int(prod.depth_layer), near_wall, z_bucket, idx)
 
         inbound_count = sum(
             1 for sg in subgoals

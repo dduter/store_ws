@@ -342,6 +342,12 @@ class DoosanRobotInterface:
             force = self._six_values(api.get_tool_force(ref=api.DR_BASE), "get_tool_force")
             return force[2]
 
+        def read_z():
+            try:
+                return float(self.get_current_pose_4d()[2])
+            except Exception:
+                return None
+
         samples = []
         baseline_fz = None
         hits = 0
@@ -352,8 +358,10 @@ class DoosanRobotInterface:
             self._check_result(api.task_compliance_ctrl(
                 stx=[3000, 3000, float(stiffness_z), 200, 200, 200],
             ), "task_compliance_ctrl")
+            sleep(0.1)
             if stop_check is not None:
                 stop_check()
+            start_z = read_z()
             motion_requested = True
             self._check_result(api.amovel(
                 self._posx(pose), vel=vel, acc=acc, ref=api.DR_BASE,
@@ -370,7 +378,7 @@ class DoosanRobotInterface:
                 status = api.check_motion()
                 if status not in (0, 1, 2):
                     raise RuntimeError(f"Doosan check_motion 상태 조회 실패 (반환값 {status})")
-                if status == 0 and (elapsed >= 0.35 or motion_seen):
+                if status == 0 and (motion_seen or elapsed >= 1.5):
                     stop_reason = "motion_done"
                     break
                 motion_seen |= status != 0
@@ -404,13 +412,20 @@ class DoosanRobotInterface:
                     raise
                 failure.add_note(str(release_error))
 
+        end_z = read_z()
+        dz = end_z - start_z if start_z is not None and end_z is not None else None
         delta_fz = abs(fz - baseline_fz) if baseline_fz is not None else None
         fz_label = "trigger_fz" if stop_reason == "force" else "last_fz"
         log = print if log_fn is None else log_fn
         log(
             f"소프트 랜딩 stop_reason={stop_reason} elapsed={elapsed:.3f}s "
+            f"motion_seen={motion_seen} z={start_z} -> {end_z} dz={dz} "
             f"baseline_fz={baseline_fz} {fz_label}={fz} delta_fz={delta_fz}"
         )
+        if stop_reason == "motion_done" and not motion_seen and end_z is not None and abs(end_z - float(pose[2])) > 8.0:
+            raise RuntimeError(
+                f"Doosan 소프트 랜딩이 목표 높이({pose[2]:.1f}mm)로 하강하지 못했습니다 (현재 Z={end_z:.1f}mm)."
+            )
 
     def verify_cartesian_arrival(self, pose: list[float]):
         actual = self.get_current_pose_6d()

@@ -134,6 +134,11 @@ def infer_drink_posture(bbox_px, depth_mm, fx, fy, *, view_zone: str = 'all') ->
     return 'drink_standing'
 
 
+def load_inbound_bounds(zones_path: str | Path) -> dict:
+    zones = _load_yaml(zones_path).get('zones') or {}
+    return zones.get('inbound_box') or {}
+
+
 def load_default_containers(zones_path: str | Path) -> list[dict]:
     zones = _load_yaml(zones_path).get('zones') or {}
     containers = zones.get('containers') or {}

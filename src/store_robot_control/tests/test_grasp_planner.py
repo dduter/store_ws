@@ -108,7 +108,7 @@ def test_measured_product_overrides(planner):
     assert postick.reorient_mode == "back_tilt_vertical_flip"
     assert postick.vertical_entry_axis == "x"
     assert postick.vertical_entry_yaw_deg == -45.0
-    assert postick.vertical_edge_offset_mm == 92.0
+    assert postick.vertical_edge_offset_mm == 102.0
     assert postick.vertical_corner_x_offset_mm == 60.0
     assert postick.vertical_back_tilt_deg == 50.0
     assert postick.vertical_fwd_tilt_deg == 68.0
@@ -124,7 +124,7 @@ def test_measured_product_overrides(planner):
         postick.pick_yaw_offset_deg,
         postick.pick_transit_z_mm,
         postick.place_z_offset_mm,
-    ) == (60.0, -92.0, -45.0, 310.0, 95.0)
+    ) == (60.0, -102.0, -45.0, 310.0, 95.0)
 
     # 확정 YOLO 클래스명 별칭 호환 확인
     assert planner.plan_grasp("pepero_almond_front") == pepero

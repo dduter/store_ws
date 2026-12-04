@@ -873,6 +873,11 @@ async function approveCigaretteRequest() {
   }
   selectView("admin");
   try {
+    const remoteOk = await setRemoteModeForTab(true);
+    if (!remoteOk) {
+      toast("원격 제어 활성화에 실패하여 담배 승인을 보류했습니다.", true);
+      return;
+    }
     const res = await post("/api/remote_request", {
       active: true,
       stage: "approved",
@@ -880,8 +885,7 @@ async function approveCigaretteRequest() {
       message: "성인 인증이 승인되었습니다. 직원이 원격으로 담배를 구매 쇼핑백에 담아드리고 있습니다.",
       send_text_cmd: false,
     });
-    if (res.remote_request) renderRemoteRequest(res.remote_request, res.remote_request_stage);
-    await setRemoteModeForTab(true);
+    if (res.remote_request) renderRemoteRequest(res.remote_request, res.remote_request_stage || "approved");
   } catch (error) {
     toast(error.message || "승인 처리에 실패했습니다.", true);
   }
@@ -984,8 +988,9 @@ async function submitRemoteVerify(form, inputId, enableRemote, unlockTarget = ""
 }
 
 async function setRemoteModeForTab(enableRemote) {
-  if (remoteSyncInFlight) return;
+  if (remoteSyncInFlight) return Boolean(enableRemote ? (remoteEnabled && remoteToken) : !remoteEnabled);
   remoteSyncInFlight = true;
+  let ok = false;
   try {
     if (!enableRemote) {
       const tokenToDeactivate = remoteToken;
@@ -997,6 +1002,7 @@ async function setRemoteModeForTab(enableRemote) {
         await post("/api/remote/verify", {admin_key: cachedAdminKey, enable_remote: false});
       }
       remoteEnabled = false;
+      ok = true;
     } else if (!remoteToken || !remoteEnabled) {
       const response = await post("/api/remote/verify", {admin_key: cachedAdminKey, enable_remote: true});
       if (response.granted) {
@@ -1004,9 +1010,12 @@ async function setRemoteModeForTab(enableRemote) {
         remoteToken = response.remote_token || null;
         remoteGraceUntil = Date.now() + 3000;
         if (remoteToken) sessionStorage.setItem("remoteToken", remoteToken);
+        ok = Boolean(remoteEnabled && remoteToken);
       } else {
         toast(response.reason || "원격 모드 활성화에 실패했습니다.", true);
       }
+    } else {
+      ok = true;
     }
     byId("controls").disabled = !remoteEnabled || !remoteToken || byId("estop-state").classList.contains("error");
     setBadge(
@@ -1017,8 +1026,10 @@ async function setRemoteModeForTab(enableRemote) {
     if (enableRemote && adminUnlocked && remoteEnabled && remoteToken && !byId("controls").disabled && !handCamActive && !handCamStarting) {
       startHandCam();
     }
+    return ok;
   } catch (error) {
     toast(error.message, true);
+    return false;
   } finally {
     remoteSyncInFlight = false;
   }

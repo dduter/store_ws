@@ -73,8 +73,11 @@ def test_backside_product_still_cannot_be_displayed() -> None:
     assert state.get_product("in1").robot_product_key == "product_back"
 
 
-def test_standing_drink_yaw_correction_is_not_disposed_after_first_reorient() -> None:
+def test_standing_drink_yaw_correction_is_not_disposed_after_first_reorient(monkeypatch) -> None:
     """세워진 주스(drink_standing)는 Flip Zone 경유 후 camera_orbit_scan을 수행하고 최대 2회까지 허용한다."""
+    from store_llm_agent.core import action_domain
+
+    monkeypatch.setattr(action_domain, "ENABLE_DRINK_REORIENT", True)
     assert load_flip_zone(ZONES_PATH)[:3] == [275.1, 0.1, 15.0]
     domain = _domain(with_flip_zone=True)
     # 진열대에 있을 때는 Flip Zone 경유 전 직접 reorient 금지 (선반 간섭/궤도 상승 방지)

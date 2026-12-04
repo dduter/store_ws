@@ -15,6 +15,8 @@ DISPOSAL_STATUSES: Final[frozenset[str]] = frozenset({
 
 # 로봇 제어 회신(5df9574/8a86401): edge_pivot_flip 직접 호출 안전 상한 (Z_surface <= 200mm)
 MAX_REORIENT_Z_MM: Final[float] = 200.0
+# 토마토주스(음료) 180° 뒤집기(reorient) 실행 토글 (코드는 보존하고 실행만 비활성화)
+ENABLE_DRINK_REORIENT: Final[bool] = False
 
 DEFAULT_BUFFER_SLOTS: list[list[float]] = [
     [300.0, -280.0, 40.0, 0.0],
@@ -327,14 +329,27 @@ class ActionDomain:
             if loc.startswith("tier_") or loc.startswith("buffer_") or loc == "flip_zone":
                 occupied.add(loc)
 
+            raw_cat = str(raw.get("robot_category", "snack_bag"))
+            raw_key = str(raw.get("robot_product_key", ""))
+            raw_status = str(raw.get("status", "Unjudgeable"))
+            is_drink_raw = (
+                raw_key in ("drink", "drink_lying", "drink_standing")
+                or raw_cat in ("bottle", "drink", "drink_lying", "drink_standing")
+                or yolo_cls.lower() in ("drink", "drink_front", "drink_back", "drink_lying", "drink_standing")
+            )
             is_back = bool(raw.get("is_backside", False)) or (yolo_cls.lower() == "product_back")
+            if not ENABLE_DRINK_REORIENT and is_drink_raw:
+                is_back = False
+                if raw_status == "NeedsReorientation":
+                    # 검수되지 않은 뒷면 음료가 정상(Normal)으로 오인되어 결제되는 것을 막기 위해 Unjudgeable 유지
+                    raw_status = "Unjudgeable"
             prod_states.append(
                 ProductState(
                     track_id=tid,
                     name=str(raw.get("name", "")),
                     yolo_class=yolo_cls,
-                    robot_category=str(raw.get("robot_category", "snack_bag")),
-                    status=str(raw.get("status", "Unjudgeable")),
+                    robot_category=raw_cat,
+                    status=raw_status,
                     is_backside=is_back,
                     depth_layer=int(raw.get("depth_layer", 1)),
                     location=loc,
@@ -343,7 +358,7 @@ class ActionDomain:
                     expiration_raw=str(raw.get("expiration_raw", "")),
                     disposal_reason=str(raw.get("disposal_reason", "")),
                     reorient_count=int(counts.get(tid, 0)),
-                    robot_product_key=str(raw.get("robot_product_key", "")),
+                    robot_product_key=raw_key,
                     grasp_point_base=gp4,
                 )
             )
@@ -376,6 +391,16 @@ class ActionDomain:
     def reorient_limit(self, prod: ProductState) -> int:
         """상품별 reorient 허용 횟수. 4면체 음료(drink_standing)는 1회 후 필요 시 최대 2회까지 허용한다."""
         return self.max_reorient + 1 if self.is_standing_drink(prod) else self.max_reorient
+
+    def should_flatten_inbound_drink(self, state: WorldState, prod: ProductState) -> bool:
+        return (
+            self.flip_zone_pose is not None
+            and "flip_zone" not in state.occupied_slots
+            and prod.location == "inbound_box"
+            and prod.execution_category == "drink_lying"
+            and prod.pose_valid
+            and (prod.depth_layer >= 2 or prod.pose[2] > -38.0)
+        )
 
     def check_precondition(self, state: WorldState, action: SymbolicAction) -> tuple[bool, str]:
         """주어진 WorldState에서 SymbolicAction 실행 가능 여부(Precondition)를 검사한다."""
@@ -411,7 +436,10 @@ class ActionDomain:
                     return False, "고정 Flip Zone 좌표가 설정되지 않았습니다."
                 if "flip_zone" in state.occupied_slots:
                     return False, "Flip Zone이 이미 점유되어 있습니다."
-                if not (prod.is_backside or prod.status == "NeedsReorientation" or prod.is_standing_inbound_drink):
+                if not (
+                    prod.is_backside or prod.status == "NeedsReorientation"
+                    or prod.is_standing_inbound_drink or self.should_flatten_inbound_drink(state, prod)
+                ):
                     return False, f"상품 '{prod.track_id}'은(는) 뒷면 상태가 아니므로 Flip Zone으로 이동할 수 없습니다."
                 if self.flip_zone_pose[2] > self.max_reorient_z_mm:
                     return False, f"Flip Zone 높이도 reorient 상한({self.max_reorient_z_mm:.0f}mm)을 초과합니다."
@@ -420,6 +448,8 @@ class ActionDomain:
             if dest in self.tier_slot_poses:
                 if prod.is_standing_inbound_drink and self.flip_zone_pose is not None:
                     return False, f"상품 '{prod.track_id}'은(는) Flip Zone에서 눕힌 뒤 진열해야 합니다."
+                if self.should_flatten_inbound_drink(state, prod):
+                    return False, f"상품 '{prod.track_id}'은(는) Flip Zone에서 평평하게 안착시킨 뒤 진열해야 합니다."
                 if dest in state.occupied_slots:
                     return False, f"진열 슬롯 '{dest}'이(가) 이미 점유되어 있습니다."
                 # 선(先) 전체 진열 → 후(後) 일괄 검수: 앞면이면 오염·유통기한 불량 여부와 무관하게 진열 가능
@@ -452,6 +482,8 @@ class ActionDomain:
             return True, "OK"
 
         if action.action_type == "reorient":
+            if not ENABLE_DRINK_REORIENT and prod.is_drink:
+                return False, f"상품 '{prod.track_id}'은(는) 음료 뒤집기(reorient)가 비활성화되어 있습니다."
             if not (prod.is_backside or prod.status == "NeedsReorientation"):
                 return False, f"상품 '{prod.track_id}'은(는) 뒷면 상태가 아닙니다."
             if prod.reorient_count >= self.reorient_limit(prod):

@@ -1105,6 +1105,7 @@ class KGManager:
             if key in self._observed_memory:
                 self._observed_memory.pop(key, None)
                 self._posture_by_track.pop(key, None)
+                self._last_known_product_by_track.pop(key, None)
                 removed += 1
         return removed
 
@@ -1120,6 +1121,7 @@ class KGManager:
         if dest_id in ("checkout", "disposal"):
             self._observed_memory.pop(track_id, None)
             self._posture_by_track.pop(track_id, None)
+            self._last_known_product_by_track.pop(track_id, None)
             self._rebuild_graph_from_memory()
             return
         if dest_pose is not None and len(dest_pose) >= 3:
@@ -1165,6 +1167,7 @@ class KGManager:
             if key == placed_key or rec.get("robot_placed_slot") == slot_id:
                 self._observed_memory.pop(key, None)
                 self._posture_by_track.pop(key, None)
+                self._last_known_product_by_track.pop(key, None)
                 removed = True
         if removed:
             self._rebuild_graph_from_memory()
@@ -1219,6 +1222,15 @@ class KGManager:
             scope_zones = set()
 
         is_full = (not scope_zones) or (not self._observed_memory)
+        prev_poses_before_clear: dict[str, list[float]] = (
+            {
+                k: list(v.get("pose_3d_base") or [])
+                for k, v in self._observed_memory.items()
+                if len(v.get("pose_3d_base") or []) >= 2
+            }
+            if is_full
+            else {}
+        )
         if is_full:
             self._observed_memory.clear()
             self._posture_by_track.clear()
@@ -1238,6 +1250,15 @@ class KGManager:
             track_id = str(_get_field(prod, "track_id", f"unk_{idx}"))
             product_name = str(_get_field(prod, "product_name", yolo_class))
             pose_raw = [float(v) for v in _get_field(prod, "pose_3d_base", [0.0, 0.0, 0.0, 0.0])]
+            prev_pose = prev_poses_before_clear.get(track_id)
+            if (
+                prev_pose is not None
+                and len(pose_raw) >= 2
+                and math.hypot(pose_raw[0] - prev_pose[0], pose_raw[1] - prev_pose[1]) > 70.0
+            ):
+                # 전체 재스캔에서 다른 위치의 새 상품이 같은 track_id(det_0 등)를 재사용하면 이전 품목 캐시를 상속하지 않는다.
+                self._last_known_product_by_track.pop(track_id, None)
+                self._posture_by_track.pop(track_id, None)
             grasp_point_raw = [float(v) for v in _get_field(prod, "grasp_point_base", [0.0, 0.0, 0.0, 0.0])]
             depth_layer = int(_get_field(prod, "depth_layer", 1))
             is_backside = bool(_get_field(prod, "is_backside", False)) or (yolo_class.lower() == "product_back")
@@ -1314,6 +1335,11 @@ class KGManager:
                     self._observed_memory.pop(key, None)
                     self._posture_by_track.pop(key, None)
                     self._last_known_product_by_track.pop(key, None)
+
+        # 관측에서 사라진 검출 ID가 다음 상품에 다시 붙어도 이전 품목을 상속하지 않는다.
+        for key in self._last_known_product_by_track.keys() - self._observed_memory.keys():
+            self._last_known_product_by_track.pop(key, None)
+            self._posture_by_track.pop(key, None)
 
         self._rebuild_graph_from_memory()
 

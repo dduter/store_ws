@@ -304,7 +304,14 @@ class PointCloudBuffer:
             markers = list(self._markers) if (now - self._markers_at) <= 60.0 else []
             seq = self._depth_seq
             j_sig = (*tuple(round(v, 3) for v in joints), round(finger_rad, 3))
-            m_sig = len(markers)
+            m_sig = tuple(
+                (
+                    str(m.get("track_id", "")),
+                    tuple(round(float(v), 1) for v in (m.get("pose_mm") or ())),
+                    tuple(round(float(v), 1) for v in (m.get("grasp_point_mm") or ())),
+                )
+                for m in markers
+            )
             cache_key = (seq if depth_live else -1, j_sig, m_sig, rgb is not None)
             if self._cached_key == cache_key and self._cached_payload is not None:
                 return self._cached_payload
