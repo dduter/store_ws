@@ -1874,9 +1874,9 @@ class ExecutorNode(Node):
         )
         effective_place_offset = grasp.place_z_offset_mm
         if flip_lying_drink_place or (not self._dry_run and tier2_drink_place):
-            # 작업대 바닥(-1mm) 위 30mm, 2단 선반 바닥(110mm) 위 120mm에서 안착시키되,
+            # 작업대 바닥(-1mm) 위 15mm, 2단 선반 바닥(110mm) 위 117mm에서 안착시키되,
             # M0609 외곽 특이점(r≈657mm)에서 movel 하강 시 +X로 훅 쏠리는 현상을 막기 위해 X<=630mm에서 안전 안착 후 align_drink로 밀어넣는다.
-            place_z = 30.0 if flip_lying_drink_place else 120.0
+            place_z = 15.0 if flip_lying_drink_place else 117.0
             place_x = destination[0] if flip_lying_drink_place else min(destination[0], 630.0)
             destination = self._checked_pose([place_x, destination[1], place_z, destination[3]])
             dest_base_z = place_z
