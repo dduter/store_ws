@@ -711,6 +711,20 @@ class PerceptionNode(Node):
                             ref_depth_mm = cand_depth
                 p_cam = pixel_to_camera_3d(u, v, ref_depth_mm, fx, fy, cx, cy)
                 p_base = camera_to_base_3d(p_cam, t_base2gripper, self._t_gripper2camera)
+            ib_b = getattr(self, '_inbound_bounds', None)
+            if inbound_scan and ib_b:
+                # 입고상자 스캔은 입고상자 내부 상품만 인식하고, 옆 폐기통(+X>445)·쇼핑백(-X<20) 물품은 원천 제외한다.
+                ix_lo, ix_hi = ib_b.get('x_range', [36.1, 425.7])
+                iy_lo, iy_hi = ib_b.get('y_range', [-631.4, -341.3])
+                if not (
+                    (float(ix_lo) - 20.0) <= float(p_base[0]) <= (float(ix_hi) + 20.0)
+                    and (float(iy_lo) - 20.0) <= float(p_base[1]) <= (float(iy_hi) + 20.0)
+                ):
+                    continue
+            elif request.zone == 'display' and not flip_live_scan and ib_b:
+                # 진열대 스캔은 진열대 구역(1·2·3단) 상품만 인식하고, 입고상자·폐기통·쇼핑백(Y<=-300)은 제외한다.
+                if float(p_base[1]) <= -300.0 or float(p_base[0]) < 280.0 or float(p_base[0]) > 760.0:
+                    continue
             if flip_live_scan and float(p_base[0]) < 145.0:
                 # 로봇 베이스 본체·플랜지(X < 145mm)가 Flip Zone 상품으로 오검출되는 것을 차단한다.
                 continue
@@ -1447,12 +1461,13 @@ class PerceptionNode(Node):
                     (float(np.hypot(gx - x, gy - y)) for x, y in (other_objects_xy or ())),
                     default=float('inf'),
                 )
-                tier1_dest_ok = (not prefer_tier1_upright_corner) or (oy < 0.0)
+                tier1_dest_ok = (not prefer_tier1_upright_corner) or (oy > 0.0)
                 score = (
                     reachable and obstacle_ok and neighbor >= 95.0 and tier1_dest_ok,
-                    tier1_dest_ok,
                     reachable and obstacle_ok and neighbor >= 95.0,
-                    reachable, obstacle_ok, neighbor >= 95.0,
+                    reachable, obstacle_ok,
+                    tier1_dest_ok,
+                    neighbor >= 95.0,
                     measured, 225.0 <= radius <= 565.0,
                     round(min(neighbor, 150.0), 1),
                     round(min(margin, 80.0), 1),
@@ -1743,7 +1758,7 @@ class PerceptionNode(Node):
                 pale_seed = float(np.mean((seed_px[:, 1] < 85) & (seed_px[:, 2] > 120)))
                 blue_seed = float(np.mean((seed_px[:, 0] >= 95) & (seed_px[:, 0] <= 135) & (seed_px[:, 1] > 95)))
                 seed_is_pepero_back = pale_seed >= 0.35 and blue_seed <= 0.20
-            if short_mm >= 122.0 and z_p92 >= -60.0:
+            if short_mm >= 122.0 and z_p92 >= -54.0:
                 h_r, s_r, v_r = roi_hsv[:, :, 0], roi_hsv[:, :, 1], roi_hsv[:, :, 2]
                 is_blue = (h_r >= 95) & (h_r <= 135) & (s_r > 70)
                 is_warm = ((h_r <= 35) | (h_r >= 150)) & (s_r > 45)
@@ -1765,8 +1780,8 @@ class PerceptionNode(Node):
                 if (
                     pep_res is not None
                     and 65.0 <= pep_res[4] <= 118.0
-                    and 120.0 <= pep_res[5] <= 195.0
-                    and (pep_res[5] / max(pep_res[4], 1.0)) >= 1.32
+                    and 142.0 <= pep_res[5] <= 195.0
+                    and (pep_res[5] / max(pep_res[4], 1.0)) >= 1.45
                 ):
                     cnt_top, seed_mask, cc_pts, rect_b, short_mm, long_mm = pep_res
                     is_elongated_box_seed = True

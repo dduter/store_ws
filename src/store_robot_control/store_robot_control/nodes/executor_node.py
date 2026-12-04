@@ -962,7 +962,7 @@ class ExecutorNode(Node):
                     f"[REORIENT_PC] cat={grasp.category} measured={[round(float(v), 1) for v in measured_grasp_point[:3]]} "
                     f"-> corner_x={r_ox:.1f}, edge={-r_oy:.1f} (반전 안전 구간 보호)"
                 )
-            elif grasp.vertical_entry_axis == "y" and -100.0 <= m_oy <= -55.0:
+            elif grasp.vertical_entry_axis == "y" and -92.0 <= m_oy <= -74.0:
                 params["edge_offset_mm"] = -m_oy
                 self.get_logger().info(
                     f"[REORIENT_PC] cat={grasp.category} measured={[round(float(v), 1) for v in measured_grasp_point[:3]]} "
@@ -1035,7 +1035,7 @@ class ExecutorNode(Node):
         init_deltas = (
             (180.0, 120.0, 120.0, 200.0, 180.0, 240.0)
             if entry_axis == "x"
-            else (180.0, 120.0, 120.0, 180.0, 160.0, 220.0)
+            else (180.0, 120.0, 120.0, 120.0, 120.0, 180.0)
         )
         roll_deltas = (
             (110.0, 100.0, 105.0, 125.0, 95.0, 150.0)
@@ -1686,8 +1686,8 @@ class ExecutorNode(Node):
 
             if not self._dry_run and apply_depth and self._apply_depth and tier2_drink_pick:
                 if tier2_pull_pick:
-                    # 2단 외곽 누운 토마토주스는 뚜껑을 앞으로 당긴(tier2_pull_dx) 뒤 직육면체 몸통 중심(무게중심 부근, r<=625mm)을 파지한다.
-                    px = max(560.0, px - tier2_pull_dx + 5.0)
+                    # 2단 외곽 누운 토마토주스는 뚜껑을 앞으로 당긴(tier2_pull_dx) 뒤 둥근 목을 피해 직육면체 아랫부분(+X, +20mm)을 파지한다.
+                    px = max(575.0, min(640.0, px - tier2_pull_dx + 20.0))
                 elif hypot(px, py) > 648.0:
                     # 2단 누운 토마토주스가 외곽(r>648mm)에 놓이면 무게중심을 유지하는 한도(-X 최대 25mm) 안에서
                     # 수직 파지 안전 반경(r<=650mm) 내로 당겨 병목 쏠림·처짐을 막는다.
@@ -1773,8 +1773,11 @@ class ExecutorNode(Node):
         tier2_raw_x = float(target[0])
         tier2_pull_pick = tier2_lying_drink and tier2_raw_x > 615.0
         tier2_pull_dx = max(35.0, min(60.0, tier2_raw_x - 605.0)) if tier2_pull_pick else 0.0
+        # 세워진 토마토주스 파지·눕히기(lay_down) 실기 비활성화 토글 (코드 보존, 필요 시 True로 복원)
+        enable_standing_drink_live = False
         standing_drink_pick = (
-            is_drink
+            (self._dry_run or enable_standing_drink_live)
+            and is_drink
             and not tier2_lying_drink
             and not lying_inbound_drink
             and (
@@ -1871,9 +1874,11 @@ class ExecutorNode(Node):
         )
         effective_place_offset = grasp.place_z_offset_mm
         if flip_lying_drink_place or (not self._dry_run and tier2_drink_place):
-            # 작업대 바닥(-1mm) 위 30mm, 2단 선반 바닥(110mm) 위 145mm(접촉면 137.7mm 대비 +7.3mm 여유)에서 부드럽게 안착시킨다.
-            place_z = 30.0 if flip_lying_drink_place else 145.0
-            destination = self._checked_pose([*destination[:2], place_z, destination[3]])
+            # 작업대 바닥(-1mm) 위 30mm, 2단 선반 바닥(110mm) 위 120mm에서 안착시키되,
+            # M0609 외곽 특이점(r≈657mm)에서 movel 하강 시 +X로 훅 쏠리는 현상을 막기 위해 X<=630mm에서 안전 안착 후 align_drink로 밀어넣는다.
+            place_z = 30.0 if flip_lying_drink_place else 120.0
+            place_x = destination[0] if flip_lying_drink_place else min(destination[0], 630.0)
+            destination = self._checked_pose([place_x, destination[1], place_z, destination[3]])
             dest_base_z = place_z
             effective_place_offset = 0.0
         elif lay_down or (standing_drink_pick and effective_place_offset == 0.0):
@@ -1935,7 +1940,7 @@ class ExecutorNode(Node):
             # 2단 누운 병(상단 ~173mm) 픽업 시 옆 병과 충분한 여유(+37mm)를 확보하면서 수직 도달을 유지한다.
             transit_z = min(transit_z, max(target[2] + 94.0, dest_base_z + 45.0))
         elif (lying_inbound_drink or flip_lying_drink_pick) and dest_base_z >= 50.0:
-            transit_z = min(transit_z, dest_base_z + 60.0)
+            transit_z = min(transit_z, min(dest_base_z + 45.0, 185.0))
         elif grasp.category == "pepero_almond" and max(effective_source_z, dest_base_z) >= 120.0:
             cap_offset = 30.0 if hypot(target[0], target[1]) >= 635.0 else 45.0
             transit_z = min(transit_z, max(effective_source_z, dest_base_z) + cap_offset)
@@ -1951,9 +1956,9 @@ class ExecutorNode(Node):
                 and target[2] <= 55.0
                 and dest_base_z <= 30.0
             ):
-                # 1단 진열대(dest X>=350) 이송은 기존 1단 포스틱(높이 ~55mm)과 간섭하지 않도록 +50mm 높인 255mm로 이동하고,
-                # Flip Zone 방면(외곽 코너 r≈560~620mm)은 205mm로 유지해 M0609 IK 특이점을 회피한다.
-                eff_transit = 255.0 if dest_pose[0] >= 350.0 else 205.0
+                # 1단 진열대(dest X>=350) 이송은 기존 1단 포스틱(높이 ~55mm)과 간섭하지 않도록 255mm로 이동하되,
+                # 입고상자 원거리 외곽 코너(r>585mm)는 M0609 상공 IK 한계 회피를 위해 205mm를 유지한다.
+                eff_transit = 255.0 if (dest_pose[0] >= 350.0 and hypot(target[0], target[1]) <= 585.0) else 205.0
             elif grasp.category == "postick" and (target[1] < -335.0 or is_container_drop):
                 eff_transit = min(grasp.pick_transit_z_mm, 260.0)
             else:
@@ -2383,7 +2388,13 @@ class ExecutorNode(Node):
                     and (grasp_width_at_pick - lift_w) >= 18.0
                     and lift_w <= (move_args[0] + 12.0)
                 )
-                if not lift_gripped or slipped_width:
+                still_holding_by_width = (
+                    grasp_width_at_pick is not None
+                    and lift_w is not None
+                    and (grasp_width_at_pick - lift_w) < 12.0
+                    and lift_w > (move_args[0] + 6.0)
+                )
+                if (not lift_gripped and not still_holding_by_width) or slipped_width:
                     self.get_logger().warning(
                         f"[LIFT_SLIP_DETECTED] stage={stage} cat={grasp.category} grasp_w={grasp_width_at_pick} "
                         f"cur_w={lift_w} gripped={lift_gripped} — 이송 중 상품 이탈 감지, 빈 그리퍼 하강 차단"
@@ -2457,7 +2468,7 @@ class ExecutorNode(Node):
             # 뒤이은 push_forward 단계에서 앞뒤(X)를 한 번에 밀어 넣는다.
             # 2단 선반 바닥(110mm) + Ø63mm 병 접촉 높이(137.7mm) 충돌을 막기 위해 실기 놓기 높이는 140mm(dest_z+20)를 유지한다.
             place_x = dest_x if pepero else pick_x
-            place_z = grasp_z if (pepero or self._dry_run) else max(grasp_z + 10.0, dest_z + 20.0)
+            place_z = grasp_z if (pepero or self._dry_run) else max(grasp_z + 10.0, dest_z + 10.0)
             lift_z = (grasp_z + 20.0) if pepero else max(grasp_z + 15.0, place_z + 10.0)
             pick_above = shelf_pose(pick_x, pick_y, transit_z, pick_rz)
             pick = shelf_pose(pick_x, pick_y, grasp_z, pick_rz)
@@ -2481,8 +2492,8 @@ class ExecutorNode(Node):
             # 제자리 각도 정렬 후 병이 앞쪽(-X)에 놓여 있어도 닫힌 그리퍼(±18mm)가 병뚜껑(-104mm)을
             # 위에서 찍지 않도록 항상 뚜껑 앞 여유 위치(pick_x - 135mm 이하)에서 하강해 한 번에 뒤로 민다.
             push_start_x = (
-                max(435.0, min(dest_x - 165.0, pick_x - 135.0))
-                if observed else (dest_x - 165.0)
+                max(420.0, min(dest_x - 185.0, obs_x - 145.0, pick_x - 145.0))
+                if observed else (dest_x - 185.0)
             )
             start_xy = (push_start_x, push_y)
             end_xy = (dest_x - 85.0, push_y)
@@ -2704,9 +2715,9 @@ class ExecutorNode(Node):
             prz = (yaw_deg + c_yaw + 180.0) % 360.0 - 180.0
             return [px, py, z_mm, prz]
 
-        # 각도와 함께 슬롯 중심 XY 편차도 ±45mm 범위 내에서 부드럽게 보정한다.
-        goal_cx = obs_x + max(-45.0, min(45.0, dest_x - obs_x))
-        goal_cy = obs_y + max(-45.0, min(45.0, dest_y - obs_y))
+        # 각도와 함께 슬롯 중심 XY 편차도 ±80mm 범위 내에서 부드럽게 보정한다.
+        goal_cx = obs_x + max(-80.0, min(80.0, dest_x - obs_x))
+        goal_cy = obs_y + max(-80.0, min(80.0, dest_y - obs_y))
 
         # 2단 선반 앞벽(X>=490)·3단 기둥(Y>=65)·입고상자 테두리(Y<=-298)·로봇 본체(r<260)를 피해
         # 4개 납작 실링 코너 중 가장 안전한 로봇 쪽 코너를 선택한다.

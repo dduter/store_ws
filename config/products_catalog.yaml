@@ -144,14 +144,14 @@ products:
     vertical_corner_x_offset_mm: 60.0
     vertical_slide_in_y_mm: 0.0
     vertical_back_tilt_deg: 50.0
-    vertical_fwd_tilt_deg: 68.0
-    vertical_sweep_mm: 160.0
+    vertical_fwd_tilt_deg: 75.0
+    vertical_sweep_mm: 175.0
     vertical_tilt_sign: -1
     vertical_fwd_tilt_sign: -1
     vertical_j6_offset_deg: 0.0
     vertical_lift_delta_mm: 110.0
     vertical_mid_z_delta_mm: 275.0
-    vertical_release_z_delta_mm: 105.0
+    vertical_release_z_delta_mm: 92.0
     open_width_mm: 70.0
     grasp_width_mm: 0.0
     grasp_force_n: 18.0

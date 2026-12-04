@@ -93,8 +93,13 @@ class ProductState:
             or self.name in ("drink_standing", "drink_lying")
         )
 
+    # 세워진 토마토주스 시나리오 비활성화 토글 (코드 보존, 필요 시 True로 복원)
+    ENABLE_STANDING_DRINK = False
+
     @property
     def is_standing_inbound_drink(self) -> bool:
+        if not self.ENABLE_STANDING_DRINK:
+            return False
         return (
             self.is_drink and self.location == "inbound_box" and self.pose_valid
             and (self.pose[2] >= -10.0 or self.yolo_class == "drink_standing")
