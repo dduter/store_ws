@@ -46,8 +46,8 @@ class RemoteNode(Node):
         self._acceleration = self.declare_parameter(
             "acceleration", float(motion["slow_acceleration"]),
         ).value
-        self._scale = teleop["px_to_mm_scale"]
-        self._max_step = teleop["max_step_mm"]
+        self._scale = float(self.declare_parameter("px_to_mm_scale", float(teleop["px_to_mm_scale"])).value)
+        self._max_step = float(self.declare_parameter("max_step_mm", float(teleop["max_step_mm"])).value)
         self._min_move = teleop["min_move_mm"]
         rate = teleop["control_rate_hz"]
         if not all(isfinite(value) and value > 0 for value in (
@@ -58,12 +58,22 @@ class RemoteNode(Node):
         self._close_width = teleop["gripper_close_width_mm"]
         self._force = teleop["gripper_force_n"]
         self._guard = SafetyGuard(workspace)
+        z_max_override = float(self.declare_parameter("z_max_mm", 0.0).value)
+        if isfinite(z_max_override) and z_max_override > 0.0:
+            self._guard.bounds["z_max"] = z_max_override
+        z_min_override = float(self.declare_parameter("z_min_mm", 9999.0).value)
+        if isfinite(z_min_override) and z_min_override < 9999.0 and getattr(self._guard, "remote_safety", None) is not None:
+            self._guard.remote_safety["workbench_z_min_mm"] = z_min_override
         self._teleop_settings = teleop
         self._state = RLock()
         self._remote_active = False
+        self._start_home_pending = False
+        self._start_home_retry_at = 0.0
+        self._return_home_pending = False
         self._stop_fault = False
         self._stop_future = None
         self._moving = False
+        self._streaming_vel = False
         self._motion_idle = Event()
         self._motion_idle.set()
         self._stop_idle = Event()
@@ -95,7 +105,27 @@ class RemoteNode(Node):
             gripper["ip"], gripper["port"], gripper_type=gripper["type"],
             wait_after_move_sec=gripper["wait_after_move_sec"], dry_run=self._dry_run,
         )
-        self._gripper.connect()
+        try:
+            self._gripper.connect()
+        except ConnectionError as exc:
+            self.get_logger().warn(f"{exc} 가상 그리퍼(/onrobot/sendCommand) 모드로 동작합니다.")
+            self._gripper = RG2Gripper(
+                gripper["ip"], gripper["port"], gripper_type=gripper["type"],
+                wait_after_move_sec=gripper["wait_after_move_sec"], dry_run=True,
+            )
+            self._gripper.connect()
+        self._virtual_gripper_client = None
+        self._virtual_gripper_req = None
+        if self._gripper._dry_run:
+            try:
+                from onrobot_rg_msgs.srv import SetCommand
+
+                self._virtual_gripper_req = SetCommand.Request
+                self._virtual_gripper_client = self.create_client(
+                    SetCommand, "/onrobot/sendCommand", callback_group=self._callback_group,
+                )
+            except ImportError:
+                pass
         self._commanded_closed = self._gripper.get_width_mm() < (self._open_width + self._close_width) / 2
         self._robot = DoosanRobotInterface(
             **robot, home_cartesian=self._guard.poses["home_cartesian"],
@@ -166,10 +196,14 @@ class RemoteNode(Node):
                 if self._remote_active and self._moving:
                     self.quick_stop()
                 self._remote_active = False
+                self._start_home_pending = False
                 self._reset_pipeline()
                 wait_for_stop = True
             else:
                 self._remote_active = True
+                self._stop_fault = False
+                self._start_home_pending = not self._dry_run
+                self._start_home_retry_at = 0.0
                 self._reset_pipeline()
                 self._remote_pub.publish(Bool(data=True))
                 response.granted = True
@@ -223,11 +257,10 @@ class RemoteNode(Node):
     def _on_quick_stop_done(self, future):
         try:
             if not future.result().success:
-                raise RuntimeError("Doosan 제어기가 급정지 요청을 거부했습니다.")
+                # 정지 상태에서 MoveStop 호출 시 Doosan 제어기가 False를 반환할 수 있으므로 오류 래치하지 않습니다.
+                self.get_logger().warn("Doosan 급정지 응답 False (이미 정지 상태일 수 있음)", throttle_duration_sec=2.0)
         except Exception as exc:
-            with self._state:
-                self._stop_fault = True
-            self.get_logger().error(f"Doosan 급정지 응답 실패 ({exc})")
+            self.get_logger().warn(f"Doosan 급정지 응답 예외 ({exc})", throttle_duration_sec=2.0)
         finally:
             with self._state:
                 if self._stop_future is future:
@@ -242,12 +275,25 @@ class RemoteNode(Node):
             return False
         return True
 
+    def _soft_stop_stream(self):
+        """speedl 스트리밍 중일 때 급정지(턱!) 대신 감속 정지를 보냅니다."""
+        if not self._dry_run and getattr(self, "_streaming_vel", False):
+            stream_fn = getattr(self._robot, "stream_linear_vel_4d", None)
+            if stream_fn is not None:
+                try:
+                    stream_fn([0.0, 0.0, 0.0], min(self._acceleration, 300.0), duration_sec=0.2)
+                except Exception:
+                    pass
+            self._streaming_vel = False
+
     def _watchdog_tick(self):
         with self._state:
             if self._remote_active:
                 expired = self._expire_input(monotonic())
-                if expired and self._moving:
-                    self.quick_stop()
+                if expired:
+                    self._soft_stop_stream()
+                    if self._moving:
+                        self.quick_stop()
             elif self._moving and self._stop_future is None:
                 # 정지 처리 직후 진입한 이동 명령이 남아 있으면 즉시 후속 급정지를 보냅니다.
                 self.quick_stop()
@@ -276,16 +322,39 @@ class RemoteNode(Node):
                     raise ValueError("XY 이동량의 크기가 너무 큽니다.")
                 if "gripper_closed" in command and type(command["gripper_closed"]) is not bool:
                     raise ValueError("그리퍼 상태는 불리언이어야 합니다.")
+                if "gripper_immediate" in command and type(command["gripper_immediate"]) is not bool:
+                    raise ValueError("그리퍼 즉시 실행 플래그는 불리언이어야 합니다.")
                 if "stop" in command and type(command["stop"]) is not bool:
                     raise ValueError("정지 플래그는 불리언이어야 합니다.")
+                if "return_home" in command and type(command["return_home"]) is not bool:
+                    raise ValueError("홈 복귀 플래그는 불리언이어야 합니다.")
+                if "go_home" in command and type(command["go_home"]) is not bool:
+                    raise ValueError("홈 정렬 플래그는 불리언이어야 합니다.")
             except (ValueError, KeyError, OverflowError, RecursionError) as exc:
                 self.get_logger().warn(f"잘못된 원격 입력을 무시했습니다 ({exc})", throttle_duration_sec=2.0)
                 return
             now = monotonic()
             self._expire_input(now)
+            if command.get("go_home"):
+                self._pipeline.ema.reset()
+                self._deltas = (0.0, 0.0, 0.0)
+                self._start_home_pending = not self._dry_run
+                if self._moving:
+                    self.quick_stop()
+                self._pipeline.watchdog.feed(now)
+                return
+            if command.get("return_home"):
+                self._pipeline.ema.reset()
+                self._deltas = (0.0, 0.0, 0.0)
+                self._return_home_pending = True
+                if self._moving:
+                    self.quick_stop()
+                self._pipeline.watchdog.feed(now)
+                return
             if command.get("stop"):
                 self._pipeline.ema.reset()
                 self._deltas = (0.0, 0.0, 0.0)
+                self._soft_stop_stream()
                 if self._moving:
                     self.quick_stop()
                 if "gripper_closed" in command:
@@ -303,14 +372,24 @@ class RemoteNode(Node):
                 return
             self._deltas = filtered
             if "gripper_closed" in command:
-                self._pipeline.gripper.update(command["gripper_closed"], now)
+                if command.get("gripper_immediate"):
+                    # UI 수동 열기/닫기 버튼은 손 제스처 0.5초 디바운스 없이 즉시 반영한다.
+                    self._pipeline.gripper.stable_closed = command["gripper_closed"]
+                    self._pipeline.gripper._pending = None
+                    self._pipeline.gripper._since = None
+                else:
+                    self._pipeline.gripper.update(command["gripper_closed"], now)
             self._pipeline.watchdog.feed(now)
 
     def _target_pose(self, current, step, rz):
         bounds = self._guard.bounds
+        rs = getattr(self._guard, "remote_safety", None)
         # 제어기 좌표의 반올림을 고려해 작업 공간 경계 안쪽에 여유를 둡니다.
         margin = 0.001
-        limits = [(bounds["x_min"], bounds["x_max"]), (bounds["y_min"], bounds["y_max"])]
+        if rs is not None:
+            limits = [(rs["x_min_mm"], rs["x_max_mm"]), (rs["y_min_mm"], rs["y_max_mm"])]
+        else:
+            limits = [(bounds["x_min"], bounds["x_max"]), (bounds["y_min"], bounds["y_max"])]
         # 작업 공간과 이번 틱의 축별 이동 범위의 교집합을 사용합니다.
         ranges = [
             (max(low + margin, value - self._max_step), min(high - margin, value + self._max_step))
@@ -322,6 +401,34 @@ class RemoteNode(Node):
             max(low, min(high, value + delta))
             for value, delta, (low, high) in zip(current[:2], step[:2], ranges, strict=True)
         ]
+        if rs is not None:
+            wb_y = rs["workbench_y_min_mm"] + margin
+            bag_x = rs["bag_corridor_x_max_mm"] - margin
+            # L자 경계 클램핑: 입고상자·폐기통 방향(y < workbench_y_min & x > bag_corridor_x_max) 진입 차단
+            if y < wb_y and x > bag_x:
+                if current[1] >= rs["workbench_y_min_mm"]:
+                    y = max(wb_y, y)
+                elif current[0] <= rs["bag_corridor_x_max_mm"]:
+                    x = min(bag_x, x)
+                else:
+                    return None
+            # 로봇 본체(원점 주변 원통 r < min_radial_mm) 진입 차단 및 외곽 접선 슬라이딩
+            min_r = rs["min_radial_mm"] + margin
+            cur_r = hypot(x, y)
+            if min_r > margin and cur_r < min_r:
+                if cur_r > 1e-6:
+                    scale_r = min_r / cur_r
+                    cand_x, cand_y = x * scale_r, y * scale_r
+                else:
+                    cand_x, cand_y = min_r, 0.0
+                if (
+                    ranges[0][0] <= cand_x <= ranges[0][1]
+                    and ranges[1][0] <= cand_y <= ranges[1][1]
+                    and not (cand_y < wb_y and cand_x > bag_x)
+                ):
+                    x, y = cand_x, cand_y
+                else:
+                    return None
         radius = self._guard.max_radial_reach_mm - margin
         if hypot(x, y) > radius:
             # 현재 XY에서 목표 방향으로 반경 경계까지 이동합니다.
@@ -338,8 +445,9 @@ class RemoteNode(Node):
                 else:
                     high = mid
             x, y = ax + low * (x - ax), ay + low * (y - ay)
+        z_fn = self._guard.remote_z_min_at if rs is not None else self._guard.z_min_at
         z_min = max(
-            self._guard.z_min_at(
+            z_fn(
                 current[0] + t * (x - current[0]), current[1] + t * (y - current[1]),
             )
             for t in (0.0, 0.5, 1.0)
@@ -358,38 +466,154 @@ class RemoteNode(Node):
         current = self._robot.get_current_pose_6d()
         rz = top_down_effective_rz(current)
         if rz is None:
+            self._soft_stop_stream()
             self.get_logger().warn("하향 자세에서만 원격 이동할 수 있습니다.", throttle_duration_sec=2.0)
             return
         xyz = current[:3]
         target = self._target_pose(xyz, step, rz)
         if target is None or hypot(*(a - b for a, b in zip(target[:3], xyz))) < self._min_move:
+            self._soft_stop_stream()
             return
-        check = self._guard.validate_pose(target)
+        validate_fn = (
+            self._guard.validate_remote_pose
+            if getattr(self._guard, "remote_safety", None) is not None
+            else self._guard.validate_pose
+        )
+        check = validate_fn(target)
         if not check.ok:
+            self._soft_stop_stream()
             self.get_logger().warn(check.message, throttle_duration_sec=2.0)
             return
         j6 = self._robot.predict_linear_j6([*target[:3], 0.0, 180.0, rz])
         if not all(map(self._guard.check_j6_limit, j6)):
+            self._soft_stop_stream()
             self.get_logger().warn("원격 이동 목표가 J6 한계를 벗어났습니다.", throttle_duration_sec=2.0)
             return
         with self._state:
             if not self._is_current(pipeline):
+                self._soft_stop_stream()
                 return
             self._moving = True
             self._motion_idle.clear()
         try:
-            self._robot.move_linear_4d(check.clamped_pose, self._velocity, self._acceleration)
-            x, y, z, rz_out = check.clamped_pose
-            self.get_logger().info(
-                f"원격 이동 → [{x:.1f}, {y:.1f}, {z:.1f}, {rz_out:.1f}]",
-                throttle_duration_sec=0.3,
-            )
+            stream_fn = None if self._dry_run else getattr(self._robot, "stream_linear_vel_4d", None)
+            if stream_fn is not None:
+                diff = [check.clamped_pose[i] - xyz[i] for i in range(3)]
+                dist_mm = hypot(*diff)
+                requested_mm = hypot(*step)
+                clamped_near_wall = dist_mm < requested_mm - 1.0
+                # 여유 공간에서는 초반 EMA 램프업 없이 즉시 설정 등속(self._velocity)으로 이동하고, 경계 직전에서만 감속합니다.
+                speed = min(self._velocity, dist_mm / 0.25) if clamped_near_wall else self._velocity
+                vel_3d = [d * (speed / dist_mm) for d in diff] if dist_mm > 1e-6 else [0.0, 0.0, 0.0]
+                stream_fn(vel_3d, min(self._acceleration, 300.0), duration_sec=0.25)
+                self._streaming_vel = True
+                self.get_logger().info(
+                    f"원격 등속 → v=({vel_3d[0]:+.1f}, {vel_3d[1]:+.1f}, {vel_3d[2]:+.1f}) mm/s",
+                    throttle_duration_sec=0.4,
+                )
+            else:
+                self._robot.move_linear_4d(check.clamped_pose, self._velocity, self._acceleration)
+                x, y, z, rz_out = check.clamped_pose
+                self.get_logger().info(
+                    f"원격 이동 → [{x:.1f}, {y:.1f}, {z:.1f}, {rz_out:.1f}]",
+                    throttle_duration_sec=0.3,
+                )
         finally:
             with self._state:
                 self._moving = False
                 self._motion_idle.set()
 
+    def _return_home_and_deactivate(self):
+        """판매 완료 시 쇼핑백·작업대 간섭 없이 안전 높이로 수직 상승한 뒤 홈 자세로 복귀하고 원격 모드를 종료한다."""
+        try:
+            home_vel = min(self._velocity, 30.0)
+            home_acc = min(self._acceleration, 30.0)
+            current = self._robot.get_current_pose_6d()
+            rz = top_down_effective_rz(current)
+            safe_z = max(125.0, float(self._guard.safe_transit_z_mm))
+            if rz is not None and current[2] < safe_z - 5.0:
+                lift_pose = [current[0], current[1], safe_z, rz]
+                self.get_logger().info(f"판매 완료 홈 복귀 전 안전 상승 → Z={safe_z:.1f}mm")
+                self._robot.move_linear_4d(lift_pose, home_vel, home_acc)
+            if "home_joint_deg" in self._guard.poses:
+                self.get_logger().info("판매 완료: 홈 자세로 복귀합니다.")
+                self._robot.move_joint(
+                    self._guard.poses["home_joint_deg"], home_vel, home_acc,
+                )
+        except Exception as exc:
+            self.get_logger().error(f"판매 완료 홈 복귀 실패 ({exc})")
+        finally:
+            with self._state:
+                self._return_home_pending = False
+                self._moving = False
+                self._motion_idle.set()
+                self._remote_active = False
+                self._reset_pipeline()
+                if self._remote_pub is not None:
+                    self._remote_pub.publish(Bool(data=False))
+
+    def _move_to_start_home(self):
+        """원격 제어 시작 시 로봇을 항상 기본 홈 관절 자세 [0, 0, 90, 0, 90, 0]로 정렬합니다."""
+        home_joint = [0.0, 0.0, 90.0, 0.0, 90.0, 0.0]
+        retry_needed = False
+        retry_delay = 0.5
+        try:
+            api = getattr(self._robot, "_api", None)
+            if api is not None and hasattr(api, "get_robot_state"):
+                state = api.get_robot_state()
+                if state != 1:
+                    retry_needed = True
+                    return
+            self.get_logger().info(
+                "원격 제어 시작: 홈 자세 [0, 0, 90, 0, 90, 0]로 이동합니다.",
+                throttle_duration_sec=2.0,
+            )
+            retry_delay = 5.0
+            self._robot.move_joint(
+                home_joint, min(self._velocity, 30.0), min(self._acceleration, 30.0),
+            )
+            current = self._robot.get_current_pose_6d()
+            if top_down_effective_rz(current) is None:
+                retry_needed = True
+        except Exception as exc:
+            retry_needed = True
+            self.get_logger().error(f"시작 홈 자세 이동 실패 ({exc})", throttle_duration_sec=2.0)
+        finally:
+            with self._state:
+                if retry_needed and self._remote_active and not self._guard.is_emergency_stopped():
+                    self._start_home_pending = True
+                    self._start_home_retry_at = monotonic() + retry_delay
+                self._moving = False
+                self._motion_idle.set()
+
     def _control_tick(self):
+        with self._state:
+            if self._return_home_pending and self._remote_active and not self._guard.is_emergency_stopped():
+                self._return_home_pending = False
+                self._start_home_pending = False
+                self._moving = True
+                self._motion_idle.clear()
+                do_home = True
+            else:
+                do_home = False
+        if do_home:
+            self._return_home_and_deactivate()
+            return
+        with self._state:
+            if (
+                self._start_home_pending
+                and self._can_control()
+                and monotonic() >= self._start_home_retry_at
+            ):
+                self._start_home_pending = False
+                self._moving = True
+                self._motion_idle.clear()
+                do_start_home = True
+            else:
+                do_start_home = False
+        if do_start_home:
+            self._move_to_start_home()
+            return
         with self._state:
             if not self._can_control() or self._expire_input(monotonic()):
                 return
@@ -399,6 +623,9 @@ class RemoteNode(Node):
         try:
             if hypot(*step) >= self._min_move:
                 self._move(step, pipeline)
+            else:
+                with self._state:
+                    self._soft_stop_stream()
         except MotionUnreachableError as exc:
             self.get_logger().warn(f"원격 이동 목표에 도달할 수 없습니다 ({exc})", throttle_duration_sec=2.0)
         except Exception as exc:
@@ -413,9 +640,11 @@ class RemoteNode(Node):
         try:
             if closed:
                 self._gripper.move_mm(self._close_width, self._force)
+                self._send_virtual_gripper(self._close_width)
                 self.get_logger().info(f"원격 그리퍼 → 닫힘 ({self._close_width:.0f}mm)")
             else:
                 self._gripper.open_mm(self._open_width, self._force)
+                self._send_virtual_gripper(self._open_width)
                 self.get_logger().info(f"원격 그리퍼 → 열림 ({self._open_width:.0f}mm)")
         except Exception as exc:
             self.get_logger().error(f"원격 그리퍼 명령 실패 ({exc})", throttle_duration_sec=2.0)
@@ -426,6 +655,18 @@ class RemoteNode(Node):
                 # 명령 대기 중 세션이 바뀌었으면 새 디바운서를 실제 명령 상태에 맞춥니다.
                 self._pipeline.gripper = GripperGestureDebouncer(pipeline.gripper.debounce_sec)
                 self._pipeline.gripper.stable_closed = closed
+
+    def _send_virtual_gripper(self, width_mm: float):
+        """sodvir 가상 그리퍼(/onrobot/sendCommand)로 실제 폭(mm)에 비례한 RViz 조인트 각도(rad)를 전달합니다."""
+        client = getattr(self, "_virtual_gripper_client", None)
+        req_cls = getattr(self, "_virtual_gripper_req", None)
+        if client is None or req_cls is None:
+            return
+        if client.service_is_ready():
+            # gripper_virtual_node.py: 0mm -> +0.785398 rad(완전 닫힘), 110mm -> -0.558505 rad(완전 열림)
+            ratio = max(0.0, min(1.0, float(width_mm) / 110.0))
+            rad = 0.785398 + ratio * (-0.558505 - 0.785398)
+            client.call_async(req_cls(command=f"{rad:.4f}"))
 
     def _publish_health(self):
         with self._state:

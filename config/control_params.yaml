@@ -35,19 +35,19 @@ reorient:
   release_z_offset_mm: 25.0
   back_tilt_deg: 30.0
   vertical_mid_tilt_deg: 0.0
-  vertical_fwd_tilt_deg: 45.0
+  vertical_fwd_tilt_deg: 55.0
   vertical_edge_offset_mm: 65.0
   vertical_mid_y_offset_mm: 0.0
   vertical_sweep_y_mm: 145.0
-  vertical_lift_delta_mm: 165.0
-  vertical_mid_z_delta_mm: 145.0
-  vertical_release_z_delta_mm: 115.0
+  vertical_lift_delta_mm: 205.0
+  vertical_mid_z_delta_mm: 190.0
+  vertical_release_z_delta_mm: 120.0
 
 gripper:
   type: "rg2"
   ip: "192.168.1.1"
   port: 502
-  wait_after_move_sec: 0.6
+  wait_after_move_sec: 0.25
 
 health:
   heartbeat_period_sec: 1.0
@@ -68,7 +68,8 @@ teleop:
   px_to_mm_scale: 0.25
   max_step_mm: 15.0
   min_move_mm: 1.0
-  control_rate_hz: 10.0
-  gripper_open_width_mm: 90.0
-  gripper_close_width_mm: 20.0
-  gripper_force_n: 18.0
+  control_rate_hz: 20.0
+  # 빈 담뱃갑(가로 57mm×세로 88mm×두께 22.5mm) 눕혀진 상태 파손 방지를 위해 RG2 최소 힘(3.0N) 및 80->55mm 완만 파지 폭 사용
+  gripper_open_width_mm: 80.0
+  gripper_close_width_mm: 55.0
+  gripper_force_n: 3.0

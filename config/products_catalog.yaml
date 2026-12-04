@@ -86,7 +86,7 @@ categories:
   product_back:
     display_name: "뒷면 미상 안전 폴백"
     reorient_mode: "back_tilt_vertical_flip"
-    vertical_edge_offset_mm: 65.0
+    vertical_edge_offset_mm: 80.0
     open_width_mm: 108.0
     grasp_width_mm: 40.0
     grasp_force_n: 3.0
@@ -113,7 +113,7 @@ products:
     sweetness_rank: 3
     requires_remote_auth: false
     reorient_mode: "back_tilt_vertical_flip"
-    vertical_edge_offset_mm: 65.0
+    vertical_edge_offset_mm: 80.0
     open_width_mm: 108.0
     grasp_width_mm: 84.0
     grasp_force_n: 3.0
@@ -140,24 +140,24 @@ products:
     reorient_mode: "back_tilt_vertical_flip"
     vertical_entry_axis: "x"
     vertical_entry_yaw_deg: -45.0
-    vertical_edge_offset_mm: 114.0
-    vertical_corner_x_offset_mm: 75.0
+    vertical_edge_offset_mm: 92.0
+    vertical_corner_x_offset_mm: 60.0
     vertical_slide_in_y_mm: 0.0
     vertical_back_tilt_deg: 50.0
-    vertical_fwd_tilt_deg: 60.0
-    vertical_sweep_mm: 180.0
+    vertical_fwd_tilt_deg: 68.0
+    vertical_sweep_mm: 160.0
     vertical_tilt_sign: -1
     vertical_fwd_tilt_sign: -1
     vertical_j6_offset_deg: 0.0
     vertical_lift_delta_mm: 110.0
     vertical_mid_z_delta_mm: 275.0
-    vertical_release_z_delta_mm: 125.0
+    vertical_release_z_delta_mm: 105.0
     open_width_mm: 70.0
     grasp_width_mm: 0.0
     grasp_force_n: 18.0
     grasp_depth_offset_mm: 25.0
-    pick_offset_x_mm: 65.0
-    pick_offset_y_mm: -100.0
+    pick_offset_x_mm: 60.0
+    pick_offset_y_mm: -92.0
     pick_yaw_offset_deg: -45.0
     pick_transit_z_mm: 310.0
     place_z_offset_mm: 95.0
@@ -193,10 +193,10 @@ products:
     brand: "기타"
     color: "하양"
     taste: "무맛"
-    # 실측 정면+두께 치수: 60 x 90 x 2.2 mm
-    size_mm: 60.0
-    width_mm: 60.0
-    height_mm: 90.0
+    # 실측 정면+두께 치수: 57 x 88 x 2.2 mm
+    size_mm: 57.0
+    width_mm: 57.0
+    height_mm: 88.0
     depth_mm: 2.2
     requires_remote_auth: true
     grasp_width_mm: 57.0
