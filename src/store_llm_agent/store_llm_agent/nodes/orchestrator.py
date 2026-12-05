@@ -102,7 +102,11 @@ class OrchestratorNode(Node):
 
         self._kg = KGManager()
         self._kg.load_initial_graph(ont_path, cat_path, zones_yaml=zones_path)
-        self._fsm = ModeFSM(employee_timeout_sec=self.get_parameter("employee_timeout_sec").value)
+        self._fsm = ModeFSM(
+            required_vest_frames=1,
+            vest_conf_threshold=0.30,
+            employee_timeout_sec=self.get_parameter("employee_timeout_sec").value,
+        )
         self._parser = LLMParser()
         display_tiers = load_display_tiers(zones_path)
         self._formalizer = TaskFormalizer()

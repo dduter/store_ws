@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live Logitech webcam + vest.pt YOLOv8 detection viewer."""
+"""Live USB webcam + vest.pt YOLOv8 standalone detection viewer (no ROS/Docker required)."""
 
 from __future__ import annotations
 
@@ -8,9 +8,44 @@ import time
 from pathlib import Path
 
 import cv2
+import torch
 from ultralytics import YOLO
 
-DEFAULT_MODEL = "/home/ms-04/store_ws/config/weights/vest.pt"
+WS_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MODEL = str(WS_ROOT / "config" / "weights" / "vest.pt")
+
+
+def _resolve_camera_source(raw: str) -> int | str:
+    """Resolve explicit camera index/path or auto-pick the first non-RealSense V4L2 device."""
+    text = (raw or "").strip()
+    if text and text.lower() != "auto":
+        return int(text) if text.isdigit() else text
+
+    by_id_dir = Path("/dev/v4l/by-id")
+    if by_id_dir.is_dir():
+        for pattern in ("*046d*C270*video-index0", "*C270*video-index0", "*046d*video-index0", "*video-index0"):
+            for entry in sorted(by_id_dir.glob(pattern)):
+                if "realsense" not in entry.name.lower():
+                    return str(entry)
+
+    sys_v4l = Path("/sys/class/video4linux")
+    if sys_v4l.is_dir():
+        for dev_dir in sorted(sys_v4l.glob("video*"), key=lambda p: int(p.name[5:]) if p.name[5:].isdigit() else 999):
+            name_file = dev_dir / "name"
+            idx_file = dev_dir / "index"
+            dev_name = name_file.read_text(encoding="utf-8", errors="ignore").strip().lower() if name_file.is_file() else ""
+            sub_idx = idx_file.read_text(encoding="utf-8", errors="ignore").strip() if idx_file.is_file() else "0"
+            if sub_idx != "0" or any(skip in dev_name for skip in ("realsense", "ipu6 isys", "metadata")):
+                continue
+            return int(dev_dir.name[5:]) if dev_dir.name[5:].isdigit() else f"/dev/{dev_dir.name}"
+    return 0
+
+
+def _resolve_device(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text or text.lower() == "auto":
+        return "0" if torch.cuda.is_available() else "cpu"
+    return text
 
 
 def _boxes_should_merge(
@@ -73,10 +108,10 @@ def _merge_adjacent_boxes(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Live webcam vest detection viewer.")
-    parser.add_argument("--camera", type=int, default=2, help="VideoCapture device index (default: 2 for C270)")
+    parser.add_argument("--camera", default="auto", help="Camera index, /dev/videoX path, or 'auto' (default)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="Path to vest.pt weights")
     parser.add_argument("--conf", type=float, default=0.50, help="Confidence threshold")
-    parser.add_argument("--device", default="0", help="CUDA device id or 'cpu'")
+    parser.add_argument("--device", default="auto", help="CUDA device id, 'cpu', or 'auto' (default)")
     return parser.parse_args()
 
 
@@ -86,15 +121,19 @@ def main() -> None:
     if not model_path.exists():
         raise FileNotFoundError(f"Model weights not found: {model_path}")
 
+    device = _resolve_device(args.device)
+    camera_src = _resolve_camera_source(args.camera)
+    print(f"[view_vest_webcam] model={model_path} device={device} camera={camera_src}")
+
     model = YOLO(str(model_path))
-    cap = cv2.VideoCapture(args.camera)
+    cap = cv2.VideoCapture(camera_src)
     if not cap.isOpened():
-        raise RuntimeError(f"Failed to open camera index {args.camera}")
+        raise RuntimeError(f"Failed to open camera source: {camera_src}")
 
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
-    win_name = "Logitech C270 - Vest Detection (q/ESC to quit)"
+    win_name = "Webcam - Vest Detection (q/ESC to quit)"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
 
     prev_t = time.monotonic()
@@ -110,7 +149,7 @@ def main() -> None:
             results = model.predict(
                 source=frame,
                 conf=args.conf,
-                device=args.device,
+                device=device,
                 verbose=False,
             )
 
@@ -151,7 +190,7 @@ def main() -> None:
             cv2.rectangle(frame, (0, 0), (frame.shape[1], 36), (25, 25, 25), -1)
             cv2.putText(
                 frame,
-                f"{status_text} | FPS: {fps:.1f} | cam=/dev/video{args.camera}",
+                f"{status_text} | FPS: {fps:.1f} | dev={device}",
                 (10, 25),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.65,

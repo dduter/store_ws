@@ -2,34 +2,50 @@
 """Real-time viewer for /webcam/image_raw + /store/vision/vest_detected topics."""
 
 import json
+
 import cv2
 import rclpy
 from cv_bridge import CvBridge
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 
 
+def _parse_vest_msg(raw: str) -> tuple[bool, float, list[dict]]:
+    """Support both current (detected/confidence/boxes) and legacy (vest_detected/max_conf/detections) schemas."""
+    try:
+        res = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return False, 0.0, []
+    if not isinstance(res, dict):
+        return False, 0.0, []
+    detected = bool(res.get('detected', res.get('vest_detected', False)))
+    conf = float(res.get('confidence', res.get('max_conf', 0.0)) or 0.0)
+    boxes = res.get('boxes')
+    if not isinstance(boxes, list):
+        boxes = res.get('detections')
+    return detected, conf, boxes if isinstance(boxes, list) else []
+
+
 class VestTopicViewer(Node):
-    """Subscribes to webcam frames and Docker vest detections and renders an OpenCV window."""
+    """Subscribes to webcam frames and vest detections and renders an OpenCV window."""
 
     def __init__(self) -> None:
         super().__init__('vest_topic_viewer')
         self.bridge = CvBridge()
         self.latest_frame = None
-        self.latest_result = {'vest_detected': False, 'max_conf': 0.0, 'detections': []}
+        self.latest_result: tuple[bool, float, list[dict]] = (False, 0.0, [])
 
-        self.create_subscription(Image, '/webcam/image_raw', self._on_image, 10)
+        sensor_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(Image, '/webcam/image_raw', self._on_image, sensor_qos)
         self.create_subscription(String, '/store/vision/vest_detected', self._on_vest, 10)
 
     def _on_image(self, msg: Image) -> None:
         self.latest_frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
 
     def _on_vest(self, msg: String) -> None:
-        try:
-            self.latest_result = json.loads(msg.data)
-        except json.JSONDecodeError:
-            pass
+        self.latest_result = _parse_vest_msg(msg.data)
 
 
 def main() -> None:
@@ -45,12 +61,13 @@ def main() -> None:
                 continue
 
             frame = node.latest_frame.copy()
-            res = node.latest_result
-            detected = bool(res.get('vest_detected', False))
-            max_conf = float(res.get('max_conf', 0.0))
+            detected, max_conf, boxes = node.latest_result
 
-            for det in res.get('detections', []):
-                x1, y1, x2, y2 = det.get('bbox_px', [0, 0, 0, 0])
+            for det in boxes:
+                bbox = det.get('bbox_px', [0, 0, 0, 0])
+                if len(bbox) < 4:
+                    continue
+                x1, y1, x2, y2 = (int(v) for v in bbox[:4])
                 conf = float(det.get('conf', 0.0))
                 cls_name = str(det.get('class_name', 'vest'))
                 cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 220, 0), 2)
@@ -65,9 +82,9 @@ def main() -> None:
                 )
 
             status_text = (
-                f'VEST DETECTED (max_conf={max_conf:.2f})'
+                f'VEST DETECTED (conf={max_conf:.2f})'
                 if detected
-                else 'NO VEST (vest_detected=false)'
+                else f'NO VEST (conf={max_conf:.2f})'
             )
             status_color = (0, 220, 0) if detected else (0, 0, 255)
             cv2.putText(

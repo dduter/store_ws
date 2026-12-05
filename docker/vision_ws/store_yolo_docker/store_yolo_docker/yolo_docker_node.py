@@ -21,7 +21,7 @@ class YoloDockerNode(Node):
         self.declare_parameter('weights_path', '/config/weights/products_yolov8n.pt')
         self.declare_parameter('conf_threshold', 0.40)
         self.declare_parameter('vest_weights_path', '/config/weights/vest.pt')
-        self.declare_parameter('vest_conf_threshold', 0.70)
+        self.declare_parameter('vest_conf_threshold', 0.30)
 
         weights_path = self.get_parameter('weights_path').get_parameter_value().string_value
         self.conf_threshold = (
