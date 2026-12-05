@@ -9,6 +9,8 @@ float32 grasp_width_mm
 float32 grasp_force_n
 # Optional [gx, gy, gz, valid]: camera Depth+mask directly measured 3D grasp point in Base mm (valid>0.5)
 float64[4] grasp_point_base
+# Optional [ax, ay, az]: 3D inward surface approach unit vector in Base mm (az < 0; zeros = default vertical)
+float64[3] approach_vec
 ---
 # Result
 bool success

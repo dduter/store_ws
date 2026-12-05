@@ -122,7 +122,8 @@ class DoosanRobotInterface:
     def __init__(self, robot_id, robot_model, tool_name, tcp_name, home_cartesian,
                  home_joint_deg, dry_run=False, dsr_node=None,
                  arrival_tolerance_mm: float = 15.0,
-                 arrival_angle_tolerance_deg: float = 10.0):
+                 arrival_angle_tolerance_deg: float = 10.0,
+                 collision_sensitivity: int | None = None):
         self._arrival_tolerance_mm = float(arrival_tolerance_mm)
         if not isfinite(self._arrival_tolerance_mm) or self._arrival_tolerance_mm < 0:
             raise ValueError("도달 허용 오차는 유한한 음이 아닌 값이어야 합니다.")
@@ -134,6 +135,7 @@ class DoosanRobotInterface:
         self._joints = list(map(float, home_joint_deg))
         self._dry_run = dry_run
         self._soft_place_stop_client = None
+        self._collision_sensitivity_applied: bool | None = None
         if not dry_run:
             self._api = load_dsr_api(robot_id, robot_model, dsr_node)
 
@@ -141,6 +143,21 @@ class DoosanRobotInterface:
 
             self._posj, self._posx = posj, posx
             self._ensure_tool_and_tcp(tool_name, tcp_name)
+            if collision_sensitivity is not None:
+                self._collision_sensitivity_applied = self.set_collision_sensitivity(collision_sensitivity)
+
+    def set_collision_sensitivity(self, sensitivity: int) -> bool:
+        """두산 제어기 충돌 감지 민감도(0~100%, 낮을수록 둔감)를 런타임 설정한다."""
+        val = max(0, min(100, int(sensitivity)))
+        if self._dry_run:
+            return True
+        fn = getattr(self._api, "change_collision_sensitivity", None)
+        if fn is None:
+            return False
+        try:
+            return fn(val) == 0
+        except Exception:
+            return False
 
     def _ensure_tool_and_tcp(self, tool_name, tcp_name):
         ensure_tool_and_tcp(self._api, tool_name, tcp_name)
@@ -228,8 +245,15 @@ class DoosanRobotInterface:
                 continue
             if preserve_wrist_direction and candidate[4] * reference[4] <= 0.0:
                 continue
-            if j6_limits is not None and not (j6_limits[0] <= candidate[5] <= j6_limits[1]):
-                continue
+            if j6_limits is not None:
+                lo_j6, hi_j6 = j6_limits
+                j6_equiv = [
+                    candidate[5] + turn for turn in (-360.0, 0.0, 360.0)
+                    if lo_j6 <= candidate[5] + turn <= hi_j6
+                ]
+                if not j6_equiv:
+                    continue
+                candidate[5] = min(j6_equiv, key=lambda val: abs(val - reference[5]))
             if abs(reference[2]) > 10.0 and candidate[2] * reference[2] <= 0.0:
                 continue
             deltas = [abs(current - previous) for current, previous in zip(candidate, reference)]

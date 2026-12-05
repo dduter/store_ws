@@ -7,6 +7,17 @@ motion:
   arrival_angle_tolerance_deg: 10.0
   slow_velocity: 30.0
   slow_acceleration: 30.0
+  free_move_velocity: 85.0
+  free_move_acceleration: 85.0
+  scan_velocity: 60.0
+  scan_acceleration: 60.0
+  scan_closeup_velocity: 60.0
+  scan_closeup_acceleration: 60.0
+  scan_settle_sec: 0.15
+  # 두산 제어기 충돌 감지 민감도(0~100%, 낮을수록 둔감). 1%로 설정해 고속·접촉 동작 시 오탐 보호정지를 최소화
+  collision_sensitivity: 1
+  # 기울어진 물체 3D 법선 6D 틸트 파지(approach_vec / TILT_6D) 활성화 여부
+  enable_tilted_grasp: false
   dry_run: false
   # Vision B sends Z_surface (mm); Robot subtracts category grasp_depth_offset_mm and clamps to z_min_mm
   apply_grasp_depth_offset: true

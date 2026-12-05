@@ -639,3 +639,76 @@ def test_employee_expiry_auto_reload_and_handcam_toggle_ui(dashboard):
     assert client.get("/api/state").json()["remote_request_stage"] == "approved"
     r3 = client.post("/api/remote/complete_sale", json={}).json()
     assert r3["ok"] is True and r3["remote_request"]["active"] is False and r3["remote_request_stage"] == "completed"
+
+
+def test_customer_scanned_pointcloud_viewer_and_api_source():
+    from store_web_ui.core.pointcloud_builder import PointCloudBuffer
+
+    state = core.StateStore()
+    frames = core.FrameBuffer()
+    bridge = Mock()
+    pc = PointCloudBuffer()
+    client = ApiClient(create_app(state, bridge, frames, pointcloud_buffer=pc))
+
+    html = client.get("/").text
+    assert 'id="customer-pointcloud-canvas"' in html
+    assert 'id="customer-pointcloud-status"' in html
+    assert 'class="customer-vision-grid"' in html
+
+    # 스캔 전 auto 요청은 live depth 미수신 시 none 반환
+    before = client.get("/api/pointcloud?source=auto").json()
+    assert before["has_scan"] is False
+    assert before["point_source"] == "none"
+
+    # /store/world_3d_snapshot 스캔 누적 포인트 클라우드 반영 검증
+    pc.update_scanned_world(json.dumps({
+        "version": 1,
+        "zone": "inbound",
+        "view_count": 3,
+        "total_points": 2,
+        "points": [
+            [210.0, -470.0, -52.0, 220, 40, 30],
+            [230.0, -455.0, -10.0, 30, 180, 90],
+        ],
+        "objects": [{
+            "id": "obj_0",
+            "class_name": "drink_lying",
+            "label": "토마토주스",
+            "center": [220.0, -460.0, -32.0],
+            "dims": [63.0, 208.0, 63.0],
+            "depth_layer": 2,
+        }],
+    }))
+
+    scan_res = client.get("/api/pointcloud?source=scan").json()
+    assert scan_res["has_scan"] is True
+    assert scan_res["point_source"] == "scan"
+    assert scan_res["count"] == 2
+    assert scan_res["scan_zone"] == "inbound"
+    assert scan_res["scan_views"] == 3
+    assert len(scan_res["pts_b64"]) > 0
+    assert scan_res["markers"][0]["label"] == "토마토주스"
+
+    auto_res = client.get("/api/pointcloud?source=auto").json()
+    assert auto_res["point_source"] == "scan"
+    assert auto_res["count"] == 2
+
+    # 직원 모드 live 기본 요청은 여전히 live 상태 유지
+    live_res = client.get("/api/pointcloud").json()
+    assert live_res["point_source"] == "none"
+    assert live_res["has_scan"] is True
+
+
+def test_pointcloud_hides_detected_product_cuboids():
+    state = core.StateStore()
+    frames = core.FrameBuffer()
+    bridge = Mock()
+    client = ApiClient(create_app(state, bridge, frames))
+
+    js = client.get("/static/app.js").text
+    assert "orientedBoxCorners" not in js
+    marker_block = js.split("for (const m of pcMarkers)", 1)[1].split("// 5)", 1)[0]
+    assert "drawBoxWireframe" not in marker_block
+    assert "drawLine3D" in marker_block
+    assert "lblPt" in marker_block
+    assert "drawBoxWireframe" in js  # 입고상자·진열대 설비 와이어프레임은 유지

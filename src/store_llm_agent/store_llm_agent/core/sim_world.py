@@ -770,8 +770,8 @@ def run_benchmark(
             tr.success
             and w.products["in1"].pose_mm[2] == 15.0
             and w.products["in4"].pose_mm[2] == 15.0
-            and w.products["in2"].pose_mm[2] == 120.0
-            and w.products["in5"].pose_mm[2] == 120.0
+            and w.products["in2"].pose_mm[2] == 115.0
+            and w.products["in5"].pose_mm[2] == 115.0
             and w.products["in3"].pose_mm[2] == 168.3
             and w.products["in6"].pose_mm[2] == 168.3
             and (not w.products["in3"].is_backside)

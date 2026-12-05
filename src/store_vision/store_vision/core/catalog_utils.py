@@ -142,7 +142,7 @@ def load_inbound_bounds(zones_path: str | Path) -> dict:
 def load_default_containers(zones_path: str | Path) -> list[dict]:
     zones = _load_yaml(zones_path).get('zones') or {}
     containers = zones.get('containers') or {}
-    defaults = {'checkout': [-69.8, -477.4, -40.0], 'disposal': [520.0, -430.0, -10.0]}
+    defaults = {'checkout': [-69.8, -477.4, -40.0], 'disposal': [560.0, -430.0, -10.0]}
     result = []
     for name, default in defaults.items():
         values = containers.get(name)

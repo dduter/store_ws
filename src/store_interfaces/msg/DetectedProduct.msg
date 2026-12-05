@@ -13,3 +13,5 @@ string status
 string disposal_reason
 # [gx, gy, gz, valid]: camera Depth+mask directly measured 3D grasp point in Base mm (valid>0.5 when measured)
 float64[4] grasp_point_base
+# [ax, ay, az]: 3D inward surface approach unit vector in Base mm (az < 0; zeros = default vertical)
+float64[3] approach_vec

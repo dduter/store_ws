@@ -57,11 +57,15 @@ def generate_launch_description():
         DeclareLaunchArgument("enable_tts", default_value="true"),
         DeclareLaunchArgument("enable_voice", default_value="false"),
         DeclareLaunchArgument("inbound_flip_zone_trial", default_value="false"),
+        DeclareLaunchArgument("auto_global_scan_on_boot", default_value="true"),
         Node(
             package="store_llm_agent", executable="orchestrator", output="screen",
             parameters=[{
                 "inbound_flip_zone_trial": LaunchConfiguration("inbound_flip_zone_trial"),
                 "enable_tts": ParameterValue(LaunchConfiguration("enable_tts"), value_type=bool),
+                "auto_global_scan_on_boot": ParameterValue(
+                    LaunchConfiguration("auto_global_scan_on_boot"), value_type=bool
+                ),
                 "action_timeout_sec": 180.0,
                 "employee_timeout_sec": 120.0,
             }],

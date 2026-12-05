@@ -23,12 +23,19 @@ DEFAULT_EDGE_VOICE = "ko-KR-SunHiNeural"
 DEFAULT_SPEED = 1.05
 
 # 한국어 Edge 음성: ko-KR-SunHiNeural(여), ko-KR-InJoonNeural(남), ko-KR-HyunsuMultilingualNeural(남)
+_PAREN_CONTENT = re.compile(r"\([^()]*\)|（[^（）]*）|\[[^\[\]]*\]|\{[^{}]*\}|【[^【】]*】|〔[^〔〕]*〕")
 _SYMBOLS_TO_SPACE = re.compile(r"->|=>|[_→←↑↓➔➜⇒⇐▶◀•·*#`|\\/<>\[\]{}^=~\"“”]")
 
 
 def clean_text(text: str) -> str:
-    """TTS가 기호를 읽지 않도록 밑줄·화살표 등 특수문자를 공백으로 바꾸고 공백을 정리한다."""
-    cleaned = _SYMBOLS_TO_SPACE.sub(" ", text or "")
+    """TTS가 괄호 안 설명이나 기호를 읽지 않도록 괄호 내용과 특수문자를 제거한다."""
+    cleaned = text or ""
+    while True:
+        stripped = _PAREN_CONTENT.sub(" ", cleaned)
+        if stripped == cleaned:
+            break
+        cleaned = stripped
+    cleaned = _SYMBOLS_TO_SPACE.sub(" ", cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 

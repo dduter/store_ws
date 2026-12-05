@@ -196,7 +196,7 @@ class PointCloudBuffer:
                         },
                         "shelves": [
                             {"name": "1단 진열대", "x_range": [350.0, 505.0], "y_range": [-250.0, 90.0], "z_range": [-8.0, 0.0]},
-                            {"name": "2단 진열대", "x_range": [505.0, 705.0], "y_range": [-215.0, 90.0], "z_range": [102.0, 110.0]},
+                            {"name": "2단 진열대", "x_range": [505.0, 705.0], "y_range": [-215.0, 90.0], "z_range": [97.0, 105.0]},
                             {"name": "3단 진열대", "x_range": [450.0, 705.0], "y_range": [115.0, 255.0], "z_range": [166.0, 175.0]},
                         ],
                         "tier_slots": tiers,
@@ -225,8 +225,38 @@ class PointCloudBuffer:
         self._finger_rad = 0.25
         self._markers: list[dict] = []
         self._markers_at = 0.0
+        self._scan_pts_b64: str = ""
+        self._scan_count: int = 0
+        self._scan_zone: str = ""
+        self._scan_views: int = 0
+        self._scan_version: int = 0
+        self._scan_markers: list[dict] = []
         self._cached_key: tuple | None = None
         self._cached_payload: dict | None = None
+
+    @staticmethod
+    def _pack_points_b64(pts_base: np.ndarray, rgb_u8: np.ndarray | None = None) -> tuple[str, int]:
+        """베이스 좌표계 3D 점군과 RGB 색상을 RGB565 바이너리(base64)로 직렬화한다."""
+        count = int(pts_base.shape[0])
+        if count == 0:
+            return "", 0
+        if rgb_u8 is not None and rgb_u8.shape[0] == count:
+            r5 = (rgb_u8[:, 0].astype(np.uint16) >> 3) & 0x1F
+            g6 = (rgb_u8[:, 1].astype(np.uint16) >> 2) & 0x3F
+            b5 = (rgb_u8[:, 2].astype(np.uint16) >> 3) & 0x1F
+        else:
+            # 컬러 미수신 시 높이(Z)에 따른 시안-그린 컬러맵 폴백
+            zn = np.clip((pts_base[:, 2] + 130.0) / 380.0, 0.0, 1.0)
+            r5 = (zn * 10.0).astype(np.uint16)
+            g6 = (24.0 + zn * 36.0).astype(np.uint16)
+            b5 = (30.0 - zn * 12.0).astype(np.uint16)
+        rgb565 = (r5 << 11) | (g6 << 5) | b5
+        packed = np.empty(count, dtype=[("x", "<i2"), ("y", "<i2"), ("z", "<i2"), ("c", "<u2")])
+        packed["x"] = np.clip(np.rint(pts_base[:, 0]), -32000, 32000).astype("<i2")
+        packed["y"] = np.clip(np.rint(pts_base[:, 1]), -32000, 32000).astype("<i2")
+        packed["z"] = np.clip(np.rint(pts_base[:, 2]), -32000, 32000).astype("<i2")
+        packed["c"] = rgb565
+        return base64.b64encode(packed.tobytes()).decode("ascii"), count
 
     def update_color_ros(self, width: int, height: int, encoding: str, data, step: int = 0) -> None:
         channels = {"rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4}.get(encoding)
@@ -291,8 +321,76 @@ class PointCloudBuffer:
             self._markers = markers
             self._markers_at = monotonic()
 
-    def build_payload(self, max_points: int = 7200) -> dict:
+    def update_scanned_world(self, raw_json: str) -> None:
+        """스캔 누적 3D 월드 스냅샷(/store/world_3d_snapshot)을 파싱·캐싱한다."""
+        try:
+            payload = json.loads(raw_json)
+        except (ValueError, TypeError, RecursionError):
+            return
+        if not isinstance(payload, dict):
+            return
+        raw_pts = payload.get("points")
+        if not isinstance(raw_pts, list):
+            return
+
+        valid_pts = [
+            p for p in raw_pts
+            if isinstance(p, (list, tuple)) and len(p) >= 3 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in p[:3])
+        ]
+        if valid_pts:
+            arr = np.asarray([p[:3] for p in valid_pts], dtype=np.float32)
+            has_rgb = all(len(p) >= 6 for p in valid_pts)
+            rgb_u8 = (
+                np.clip(np.asarray([p[3:6] for p in valid_pts], dtype=np.float32), 0.0, 255.0).astype(np.uint8)
+                if has_rgb else None
+            )
+            pts_b64, count = self._pack_points_b64(arr, rgb_u8)
+        else:
+            pts_b64, count = "", 0
+
+        scan_markers = []
+        raw_objs = payload.get("objects")
+        if isinstance(raw_objs, list):
+            for obj in raw_objs[:24]:
+                if not isinstance(obj, dict):
+                    continue
+                ctr = obj.get("center")
+                dims = obj.get("dims")
+                if not (isinstance(ctr, list) and len(ctr) >= 3 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in ctr[:3])):
+                    continue
+                dims_clean = (
+                    [round(float(v), 1) for v in dims[:3]]
+                    if isinstance(dims, list) and len(dims) >= 3 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in dims[:3])
+                    else [80.0, 140.0, 40.0]
+                )
+                yaw = float(obj.get("yaw_deg", 0.0)) if isinstance(obj.get("yaw_deg"), (int, float)) else 0.0
+                z_top = float(ctr[2]) + dims_clean[2] * 0.5
+                scan_markers.append({
+                    "track_id": str(obj.get("id", "")),
+                    "label": str(obj.get("label", obj.get("class_name", "object"))),
+                    "yolo_class": str(obj.get("class_name", "")),
+                    "is_backside": bool(obj.get("is_backside", False)),
+                    "depth_layer": int(obj.get("depth_layer", 1)) if isinstance(obj.get("depth_layer"), int) else 1,
+                    "pose_mm": [round(float(ctr[0]), 1), round(float(ctr[1]), 1), round(z_top, 1), round(yaw, 1)],
+                    "dims_mm": dims_clean,
+                    "grasp_point_mm": [round(float(v), 1) for v in ctr[:3]],
+                })
+
+        zone = str(payload.get("zone", "") or "")
+        view_count = int(payload.get("view_count", 0)) if isinstance(payload.get("view_count"), (int, float)) else 0
+        with self._lock:
+            self._scan_pts_b64 = pts_b64
+            self._scan_count = count
+            self._scan_zone = zone
+            self._scan_views = view_count
+            self._scan_version += 1
+            self._scan_markers = scan_markers
+            self._cached_key = None
+            self._cached_payload = None
+
+    def build_payload(self, max_points: int = 7200, source: str = "live") -> dict:
         now = monotonic()
+        mode = source if source in ("live", "scan", "auto") else "live"
         with self._lock:
             depth = self._depth_mm
             depth_live = depth is not None and (now - self._depth_at) <= self.STALE_SEC
@@ -301,7 +399,16 @@ class PointCloudBuffer:
             joints_live = self._joints_rad is not None and (now - self._joints_at) <= self.STALE_SEC
             joints = list(self._joints_rad) if joints_live else list(self._default_joints_rad)
             finger_rad = float(self._finger_rad)
-            markers = list(self._markers) if (now - self._markers_at) <= 60.0 else []
+            live_markers = list(self._markers) if (now - self._markers_at) <= 60.0 else []
+            scan_count = self._scan_count
+            scan_b64 = self._scan_pts_b64
+            scan_zone = self._scan_zone
+            scan_views = self._scan_views
+            scan_ver = self._scan_version
+            scan_markers = list(self._scan_markers)
+
+            use_scan = (mode == "scan" and scan_count > 0) or (mode == "auto" and scan_count > 0)
+            markers = live_markers or (scan_markers if use_scan else [])
             seq = self._depth_seq
             j_sig = (*tuple(round(v, 3) for v in joints), round(finger_rad, 3))
             m_sig = tuple(
@@ -312,26 +419,55 @@ class PointCloudBuffer:
                 )
                 for m in markers
             )
-            cache_key = (seq if depth_live else -1, j_sig, m_sig, rgb is not None)
+            cache_key = (
+                mode,
+                scan_ver if use_scan else (seq if depth_live else -1),
+                j_sig,
+                m_sig,
+                rgb is not None if not use_scan else False,
+            )
             if self._cached_key == cache_key and self._cached_payload is not None:
                 return self._cached_payload
 
         t_base2tcp, links_mm, link_frames = m0609_forward_kinematics(joints)
         tcp_axes = [[round(float(v), 3) for v in t_base2tcp[:3, col]] for col in range(3)]
+
+        base_meta = {
+            "ok": True,
+            "live_joints": joints_live,
+            "seq": seq,
+            "links_mm": links_mm,
+            "link_frames": link_frames,
+            "finger_rad": round(finger_rad, 4),
+            "tcp_axes": tcp_axes,
+            "markers": markers,
+            "zones": self._zones_summary,
+            "has_scan": scan_count > 0,
+            "scan_count": scan_count,
+            "scan_zone": scan_zone,
+            "scan_views": scan_views,
+        }
+
+        if use_scan:
+            payload = {
+                **base_meta,
+                "live_depth": True,
+                "point_source": "scan",
+                "count": scan_count,
+                "pts_b64": scan_b64,
+            }
+            with self._lock:
+                self._cached_key = cache_key
+                self._cached_payload = payload
+            return payload
+
         if not depth_live or depth is None:
             payload = {
-                "ok": True,
+                **base_meta,
                 "live_depth": False,
-                "live_joints": joints_live,
-                "seq": seq,
+                "point_source": "none",
                 "count": 0,
                 "pts_b64": "",
-                "links_mm": links_mm,
-                "link_frames": link_frames,
-                "finger_rad": round(finger_rad, 4),
-                "tcp_axes": tcp_axes,
-                "markers": markers,
-                "zones": self._zones_summary,
             }
             with self._lock:
                 self._cached_key = cache_key
@@ -349,8 +485,7 @@ class PointCloudBuffer:
         d_sub = depth[::step_px, ::step_px]
         vv_i, uu_i = np.nonzero(np.isfinite(d_sub) & (d_sub >= 150.0) & (d_sub <= 1450.0))
         if vv_i.size == 0:
-            pts_b64 = ""
-            count = 0
+            pts_b64, count = "", 0
         else:
             uu = (uu_i * step_px).astype(np.float32)
             vv = (vv_i * step_px).astype(np.float32)
@@ -371,44 +506,17 @@ class PointCloudBuffer:
                 & (pts_base[:, 2] <= 460.0)
             )
             pts_base = pts_base[keep]
-            uu_k = (uu_i[keep] * step_px)
-            vv_k = (vv_i[keep] * step_px)
-            count = int(pts_base.shape[0])
-            if count == 0:
-                pts_b64 = ""
-            else:
-                if rgb is not None and rgb.shape[0] == h and rgb.shape[1] == w:
-                    c_rgb = rgb[vv_k, uu_k]
-                    r5 = (c_rgb[:, 0].astype(np.uint16) >> 3) & 0x1F
-                    g6 = (c_rgb[:, 1].astype(np.uint16) >> 2) & 0x3F
-                    b5 = (c_rgb[:, 2].astype(np.uint16) >> 3) & 0x1F
-                else:
-                    # 컬러 미수신 시 높이(Z)에 따른 시안-그린 컬러맵 폴백
-                    zn = np.clip((pts_base[:, 2] + 130.0) / 380.0, 0.0, 1.0)
-                    r5 = (zn * 10.0).astype(np.uint16)
-                    g6 = (24.0 + zn * 36.0).astype(np.uint16)
-                    b5 = (30.0 - zn * 12.0).astype(np.uint16)
-                rgb565 = (r5 << 11) | (g6 << 5) | b5
-                packed = np.empty(count, dtype=[("x", "<i2"), ("y", "<i2"), ("z", "<i2"), ("c", "<u2")])
-                packed["x"] = np.clip(np.rint(pts_base[:, 0]), -32000, 32000).astype("<i2")
-                packed["y"] = np.clip(np.rint(pts_base[:, 1]), -32000, 32000).astype("<i2")
-                packed["z"] = np.clip(np.rint(pts_base[:, 2]), -32000, 32000).astype("<i2")
-                packed["c"] = rgb565
-                pts_b64 = base64.b64encode(packed.tobytes()).decode("ascii")
+            uu_k = uu_i[keep] * step_px
+            vv_k = vv_i[keep] * step_px
+            c_rgb = rgb[vv_k, uu_k] if (rgb is not None and rgb.shape[0] == h and rgb.shape[1] == w) else None
+            pts_b64, count = self._pack_points_b64(pts_base, c_rgb)
 
         payload = {
-            "ok": True,
+            **base_meta,
             "live_depth": True,
-            "live_joints": joints_live,
-            "seq": seq,
+            "point_source": "live",
             "count": count,
             "pts_b64": pts_b64,
-            "links_mm": links_mm,
-            "link_frames": link_frames,
-            "finger_rad": round(finger_rad, 4),
-            "tcp_axes": tcp_axes,
-            "markers": markers,
-            "zones": self._zones_summary,
         }
         with self._lock:
             self._cached_key = cache_key

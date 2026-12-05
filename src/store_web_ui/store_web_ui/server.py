@@ -100,8 +100,9 @@ def create_app(
         return snapshot()
 
     @app.get("/api/pointcloud")
-    async def pointcloud():
-        return await asyncio.to_thread(pc_buf.build_payload)
+    async def pointcloud(source: str = "live"):
+        mode = source if source in ("live", "scan", "auto") else "live"
+        return await asyncio.to_thread(pc_buf.build_payload, source=mode)
 
     @app.websocket("/ws/state")
     async def state_socket(socket: WebSocket):

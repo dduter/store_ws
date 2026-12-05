@@ -1,11 +1,13 @@
 from pathlib import Path
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+from launch_ros.substitutions import FindPackageShare
 
 
 def _find_docker_compose() -> str:
@@ -24,7 +26,15 @@ def generate_launch_description():
     real_realsense_cond = IfCondition(
         PythonExpression([
             "'", LaunchConfiguration('enable_realsense'), "' == 'true' and '",
-            LaunchConfiguration('enable_realsense_mock'), "' != 'true'",
+            LaunchConfiguration('enable_realsense_mock'), "' != 'true' and '",
+            LaunchConfiguration('use_webcam_as_camera'), "' != 'true'",
+        ])
+    )
+    webcam_as_camera_cond = IfCondition(
+        PythonExpression([
+            "'", LaunchConfiguration('enable_realsense'), "' == 'true' and '",
+            LaunchConfiguration('enable_realsense_mock'), "' != 'true' and '",
+            LaunchConfiguration('use_webcam_as_camera'), "' == 'true'",
         ])
     )
     webcam_node_cond = IfCondition(
@@ -61,15 +71,23 @@ def generate_launch_description():
             package='store_vision', executable='webcam_node', output='screen',
             condition=webcam_node_cond,
         ),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(PathJoinSubstitution([
+                FindPackageShare('realsense2_camera'), 'launch', 'rs_launch.py',
+            ])),
+            condition=real_realsense_cond,
+            launch_arguments={
+                'align_depth.enable': 'true',
+                'camera_namespace': '/',
+            }.items(),
+        ),
         Node(
             package='store_vision', executable='realsense_node', output='screen',
             parameters=[{
                 'mock_mode': False,
-                'webcam_mode': ParameterValue(
-                    LaunchConfiguration('use_webcam_as_camera'), value_type=bool,
-                ),
+                'webcam_mode': True,
             }],
-            condition=real_realsense_cond,
+            condition=webcam_as_camera_cond,
         ),
         Node(
             package='store_vision', executable='realsense_node', output='screen',

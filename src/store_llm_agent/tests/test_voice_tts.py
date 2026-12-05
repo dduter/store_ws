@@ -13,8 +13,9 @@ def test_clean_text_removes_symbols_underscores_and_arrows() -> None:
     cleaned = clean_text(raw)
     for symbol in ("_", "→", "->", "⇒", "=", "*"):
         assert symbol not in cleaned
-    assert cleaned == "pepero almond 결제통 이동 완료 (재고 3) 주의"
-    assert clean_text("  ")== ""
+    assert cleaned == "pepero almond 결제통 이동 완료 주의"
+    assert clean_text("토마토주스 이동 완료 (tier_2_0, 12초) [참고] （괄호 (중첩) 포함）") == "토마토주스 이동 완료"
+    assert clean_text("  ") == ""
 
 
 def test_speech_tts_synthesize_to_file(tmp_path: Path) -> None:

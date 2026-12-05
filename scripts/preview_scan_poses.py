@@ -89,8 +89,8 @@ def load_zones_and_views(zones_path: Path, zone_mode: str = "inbound") -> tuple[
     data = yaml.safe_load(zones_path.read_text(encoding="utf-8"))
     poses = data["poses"]
     safety = data.get("safety", {})
-    j6_min = max(-175.0, float(safety.get("j6_min_deg", -170.0)))
-    j6_max = min(175.0, float(safety.get("j6_max_deg", 170.0)))
+    j6_min = max(-355.0, float(safety.get("j6_min_deg", -355.0)))
+    j6_max = min(355.0, float(safety.get("j6_max_deg", 355.0)))
 
     if zone_mode == "global":
         raw_views = poses.get("scan_global_multiview_joint_deg") or [poses["scan_pose_joint_deg"]]

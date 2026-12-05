@@ -352,9 +352,21 @@ table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13p
 td, th { padding: 9px 10px; border-bottom: 1px solid var(--line); }
 th { color: var(--muted); background: var(--well); }
 
-.kiosk-shell .customer-camera { margin-top: 14px; background: #fff; color: #0f172a; border-color: #dbe4ef; }
-.kiosk-shell .customer-camera h2 { color: #0f172a; }
-.customer-camera figure { margin: 0; max-width: 720px; }
+.customer-vision-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 14px;
+  align-items: stretch;
+}
+.customer-vision-grid > section { margin: 0; display: flex; flex-direction: column; justify-content: space-between; }
+.kiosk-shell .customer-camera,
+.kiosk-shell .pointcloud-panel { background: #fff; color: #0f172a; border-color: #dbe4ef; }
+.kiosk-shell .customer-camera h2,
+.kiosk-shell .pointcloud-panel h2 { color: #0f172a; }
+.kiosk-shell .pc-btn { background: #f8fafc; color: #1e293b; border-color: #cbd5e1; }
+.kiosk-shell .pc-btn.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+.customer-camera figure { margin: 0; width: 100%; }
 .store-vision-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -371,11 +383,13 @@ th { color: var(--muted); background: var(--well); }
 .pc-toolbar { display: inline-flex; gap: 6px; flex-wrap: wrap; }
 .pc-btn { min-height: 30px; padding: 4px 10px; font-size: 12px; border-radius: 7px; }
 .pc-figure { position: relative; background: #282830; border-color: #384152; }
-#pointcloud-canvas {
+#pointcloud-canvas,
+#customer-pointcloud-canvas {
   display: block; width: 100%; aspect-ratio: 16 / 9; background: #282830;
   cursor: grab; touch-action: none; user-select: none;
 }
-#pointcloud-canvas:active { cursor: grabbing; }
+#pointcloud-canvas:active,
+#customer-pointcloud-canvas:active { cursor: grabbing; }
 .pc-hint {
   position: absolute; left: 10px; bottom: 8px; right: 10px;
   font-size: 11px; color: rgba(226, 232, 240, 0.72); pointer-events: none;
@@ -608,7 +622,7 @@ button.voice-btn-transcribing {
 }
 
 @media (max-width: 960px) {
-  .store-vision-grid, .remote-controls-grid, .unified-top-row { grid-template-columns: 1fr; }
+  .customer-vision-grid, .store-vision-grid, .remote-controls-grid, .unified-top-row { grid-template-columns: 1fr; }
 }
 @media (max-width: 860px) {
   .workspace, .gate-grid, .gate-split, .log-grid, .kiosk-body { grid-template-columns: 1fr; }

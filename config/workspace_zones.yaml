@@ -40,15 +40,15 @@ safety:
     bag_drop_z_min_mm: -45.0
   safe_transit_z_mm: 125.0
   approach_offset_z_mm: 80.0
-  j6_min_deg: -170.0
-  j6_max_deg: 170.0
+  j6_min_deg: -355.0
+  j6_max_deg: 355.0
   workspace_bounds_mm:
-    x_min: -200.0
-    x_max: 720.0
-    y_min: -660.0
-    y_max: 420.0
-    z_max: 400.0
-  max_radial_reach_mm: 760.0
+    x_min: -220.0
+    x_max: 745.0
+    y_min: -680.0
+    y_max: 440.0
+    z_max: 430.0
+  max_radial_reach_mm: 790.0
 poses:
   scan_front_pose_calibrated: false
   scan_front_pose_joint_deg:
@@ -180,19 +180,19 @@ zones:
     - - 445.5
       - -6.2
       - 15.0
-      - 90.0
+      - -90.0
     - - 459.3
       - -202.5
       - 15.0
-      - 90.0
+      - -90.0
     tier_2:
     - - 655.0
       - 9.8
-      - 120.0
+      - 115.0
       - 90.0
     - - 645.0
       - -126.8
-      - 120.0
+      - 115.0
       - 90.0
     tier_3:
     - - 498.1

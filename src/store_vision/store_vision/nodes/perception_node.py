@@ -3,6 +3,7 @@ import os
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
 from threading import Condition, Event, Lock
 
@@ -43,6 +44,14 @@ from store_vision.core.contamination_detector import ContaminationDetector
 from store_vision.core.depth_layer import assign_depth_layers, filter_overwhelmingly_highest
 from store_vision.core.expiration_ocr import ExpirationOcrReader, build_vlm_composite
 from store_vision.core.feature_pose import FeaturePoseEstimator, FeaturePoseResult
+from store_vision.core.grasp_3d import (
+    _estimate_surface_normal,
+    _fit_box_front_plane,
+    _pca_3d,
+    compute_clamped_approach,
+    estimate_bottle_cap_direction,
+    extract_main_cluster,
+)
 from store_vision.core.vision_vlm import VlmInspector, crop_roi_bgr, resolve_vlm_status
 from store_vision.core.world_3d import World3DModel
 from store_vision.nodes.image_utils import image_msg_to_numpy
@@ -101,6 +110,18 @@ class PerceptionNode(Node):
         self._height_similar_tolerance_mm = float(param('height_similar_tolerance_mm').value)
         self._pose_timeout = param('robot_pose_timeout_sec').value
         self._intrinsics = tuple(param(name).value for name in ('fx', 'fy', 'cx', 'cy'))
+        tilted_default = False
+        ctrl_path = config_dir / 'control_params.yaml'
+        if ctrl_path.is_file():
+            try:
+                import yaml
+                ctrl_cfg = yaml.safe_load(ctrl_path.read_text(encoding='utf-8')) or {}
+                tilted_default = bool((ctrl_cfg.get('motion') or {}).get('enable_tilted_grasp', False))
+            except Exception:
+                tilted_default = False
+        self._enable_tilted_grasp = bool(
+            self.declare_parameter('enable_tilted_grasp', tilted_default).value
+        )
 
         self._lock = Lock()
         self._frame_ready = Condition(self._lock)
@@ -112,6 +133,8 @@ class PerceptionNode(Node):
         self._color_frames: deque[tuple[float, np.ndarray]] = deque(maxlen=60)
         self._color_seq = 0
         self._has_camera_info = False
+        self._last_global_scan_products: list[DetectedProduct] | None = None
+        self._global_zone_observations: dict[str, list[DetectedProduct]] = {}
         self._io_group = ReentrantCallbackGroup()
         # 스캔을 직렬화해 자세 서비스 응답에 필요한 실행기 스레드를 확보한다.
         self._scan_group = MutuallyExclusiveCallbackGroup()
@@ -320,14 +343,52 @@ class PerceptionNode(Node):
             state, message = 'OK', '작업공간 스캔을 받을 수 있습니다.'
         self._publish_health(self.get_name(), True, state, message)
 
+    @staticmethod
+    def _measure_object_dimensions_mm(
+        bbox,
+        ref_depth_mm: float,
+        fx: float,
+        fy: float,
+        refine_meta: dict,
+        det: dict,
+    ) -> tuple[float, float]:
+        """3D/회전 OBB 치수를 우선 사용해 객체의 단축·장축(mm)을 계산한다."""
+        dims_3d = refine_meta.get('top_3d_dims_mm')
+        if isinstance(dims_3d, (list, tuple)) and len(dims_3d) == 2:
+            return float(min(dims_3d)), float(max(dims_3d))
+        x1, y1, x2, y2 = bbox
+        rot_wh = det.get('rotated_wh_px') or refine_meta.get('rotated_wh_px')
+        bbox_long_px = float(max(x2 - x1, y2 - y1))
+        rot_wh_valid = (
+            isinstance(rot_wh, (list, tuple))
+            and len(rot_wh) == 2
+            and fx > 0
+            and fy > 0
+            and float(max(rot_wh)) >= 0.70 * bbox_long_px
+        )
+        if rot_wh_valid:
+            return (
+                float(min(rot_wh)) * ref_depth_mm / float(fx),
+                float(max(rot_wh)) * ref_depth_mm / float(fy),
+            )
+        return estimate_bbox_dimensions_mm(bbox, ref_depth_mm, fx, fy)
+
     def handle_scan(
         self, request: ScanWorkspace.Request, response: ScanWorkspace.Response
     ) -> ScanWorkspace.Response:
         response.containers = [ContainerPose(**entry) for entry in self._containers]
+        if request.zone == 'global_cached':
+            cached = getattr(self, '_last_global_scan_products', None)
+            if cached is not None:
+                response.products = [deepcopy(p) for p in cached]
+                response.success = True
+                response.error_code = 'OK'
+                return response
+            request = ScanWorkspace.Request(zone='display', run_vlm_inspection=request.run_vlm_inspection)
         if request.zone.startswith(('multiview_begin', 'multiview_add', 'multiview_finalize', 'closeup_3d')):
-            return self._handle_multiview_scan(request, response)
+            return PerceptionNode._handle_multiview_scan(self, request, response)
         if request.zone == 'closeup' or request.zone.startswith('closeup:'):
-            return self._handle_closeup_scan(request, response)
+            return PerceptionNode._handle_closeup_scan(self, request, response)
         inbound_scan = request.zone in ('inbound_trial', 'inbound')
         # 실기 스캔(inbound/flip_zone/display/inspect/all)은 로봇 도착 이후 촬영된 최신 YOLO+깊이 쌍만 사용한다.
         live_inspect = request.zone in ('inspect', 'all') and self._pose_client is not None
@@ -410,12 +471,60 @@ class PerceptionNode(Node):
         if t_base2gripper is None:
             response.error_code = 'NO_LIVE_ROBOT_POSE'
             return response
+        products = PerceptionNode._extract_products_from_frame(
+            self,
+            request.zone,
+            depth,
+            color,
+            (fx, fy, cx, cy),
+            has_camera_info,
+            t_base2gripper,
+            detections,
+            run_vlm_inspection=bool(request.run_vlm_inspection),
+            write_debug=True,
+        )
+        PerceptionNode._publish_markers_for_products(self, request.zone, products)
+
+        world_3d = getattr(self, '_world_3d', None)
+        if world_3d is not None:
+            try:
+                world_3d.update_single_view(
+                    depth, color, (fx, fy, cx, cy), t_base2gripper, self._t_gripper2camera,
+                    detections=detections, zone=request.zone or 'all',
+                )
+                self._publish_world_3d()
+            except Exception as exc:
+                if hasattr(self, 'get_logger'):
+                    self.get_logger().warning(f'3D 월드 스냅샷 갱신 실패: {exc}')
+
+        response.products = products
+        response.success = True
+        response.error_code = 'OK'
+        return response
+
+    def _extract_products_from_frame(
+        self,
+        zone_name: str,
+        depth: np.ndarray,
+        color: np.ndarray | None,
+        intrinsics: tuple[float, float, float, float],
+        has_camera_info: bool,
+        t_base2gripper: np.ndarray,
+        detections: list[dict],
+        *,
+        run_vlm_inspection: bool = False,
+        write_debug: bool = True,
+    ) -> list[DetectedProduct]:
+        height, width = depth.shape[:2]
+        fx, fy, cx, cy = intrinsics
+        inbound_scan = zone_name in ('inbound_trial', 'inbound')
+        detections = list(detections)
         items = []
-        flip_live_zone = request.zone == 'flip_zone' and color is not None and color.size > 0
-        display_live_zone = request.zone in ('display', 'inspect', 'all') and color is not None and color.size > 0
+        flip_live_zone = zone_name == 'flip_zone' and color is not None and color.size > 0
+        display_live_zone = zone_name in ('display', 'inspect', 'all') and color is not None and color.size > 0
         debug_img = (
             color.copy()
-            if ((inbound_scan or flip_live_zone or display_live_zone) and color is not None and color.size)
+            if (write_debug and (inbound_scan or flip_live_zone or display_live_zone) and color is not None and color.size)
             else None
         )
         t_cam2base = None
@@ -460,11 +569,11 @@ class PerceptionNode(Node):
                 if isinstance(d, dict) and isinstance(d.get('bbox_px'), list) and len(d['bbox_px']) == 4
             ]
             fallback_dets = self._detect_unmatched_inbound_back_boxes(
-                color, existing_boxes, zone=request.zone,
+                color, existing_boxes, zone=zone_name,
             )
             if fallback_dets:
                 detections = [*detections, *fallback_dets]
-        if request.zone in ('display', 'inspect', 'all') and color is not None and color.shape[0] >= 480 and color.shape[1] >= 1000:
+        if zone_name in ('display', 'inspect', 'all') and color is not None and color.shape[0] >= 480 and color.shape[1] >= 1000:
             existing_boxes = [
                 [int(v) for v in d['bbox_px']]
                 for d in detections
@@ -519,7 +628,7 @@ class PerceptionNode(Node):
                     mode = 'postick'
                 elif yolo_cls.lower() in ('pepero_almond', 'pepero_almond_front'):
                     mode = 'pepero'
-            elif request.zone in ('display', 'inspect', 'all') and yolo_cls.lower() in ('postick', 'postick_front'):
+            elif zone_name in ('display', 'inspect', 'all') and yolo_cls.lower() in ('postick', 'postick_front'):
                 # 진열대 1단 포스틱도 입고·Flip Zone과 동일한 정면 특징점(SIFT)+90° 축 복원 파이프라인을 적용한다.
                 mode = 'postick'
             normalize_yaw = normalize_rz_360_deg if mode is not None else normalize_rz_deg
@@ -545,7 +654,7 @@ class PerceptionNode(Node):
                 _lg = self.get_logger() if hasattr(self, 'get_logger') else None
                 if _lg is not None and hasattr(_lg, 'info'):
                     _lg.info(
-                        f'[BACK_GUARD] zone={request.zone} pepero_almond_front(conf={confidence:.2f}) '
+                        f'[BACK_GUARD] zone={zone_name} pepero_almond_front(conf={confidence:.2f}) '
                         f'-> product_back(pepero_almond) 색상 교정 bbox={bbox}'
                     )
             elif (
@@ -560,7 +669,7 @@ class PerceptionNode(Node):
                 _lg = self.get_logger() if hasattr(self, 'get_logger') else None
                 if _lg is not None and hasattr(_lg, 'info'):
                     _lg.info(
-                        f'[BACK_GUARD] zone={request.zone} postick_front(conf={confidence:.2f}) '
+                        f'[BACK_GUARD] zone={zone_name} postick_front(conf={confidence:.2f}) '
                         f'-> product_back(postick) 하늘색 뒷면 교정 bbox={bbox}'
                     )
             elif (
@@ -586,13 +695,13 @@ class PerceptionNode(Node):
                         _lg = self.get_logger() if hasattr(self, 'get_logger') else None
                         if _lg is not None and hasattr(_lg, 'info'):
                             _lg.info(
-                                f'[BACK_GUARD_SIFT] zone={request.zone} ref={s_res.matched_ref} '
+                                f'[BACK_GUARD_SIFT] zone={zone_name} ref={s_res.matched_ref} '
                                 f'inliers={s_res.inliers} -> product_back bbox={bbox}'
                             )
             u, v, depth_mm = preliminary_depth[idx]
-            flip_live_scan = request.zone == 'flip_zone' and color is not None
+            flip_live_scan = zone_name == 'flip_zone' and color is not None
             display_color_scan = (
-                request.zone in ('display', 'inspect', 'all')
+                zone_name in ('display', 'inspect', 'all')
                 and color is not None
                 and yolo_cls.lower() in (
                     'pepero_almond', 'pepero_almond_front', 'pepero',
@@ -602,7 +711,7 @@ class PerceptionNode(Node):
                 )
             )
             display_align_scan = flip_live_scan or display_color_scan or (
-                request.zone == 'display'
+                zone_name == 'display'
                 and yolo_cls.lower() in (
                     'drink', 'drink_lying', 'drink_front', 'drink_back',
                     'pepero_almond', 'pepero_almond_front', 'pepero', 'product_back',
@@ -613,7 +722,7 @@ class PerceptionNode(Node):
             feat_res: FeaturePoseResult | None = None
             is_back_det = bool(det.get('is_backside', False)) or yolo_cls.lower() == 'product_back'
             stacked_top_info: dict | None = None
-            if inbound_scan and fx > 0 and fy > 0:
+            if inbound_scan and fx > 0 and fy > 0 and not (mode == 'bottle' and not is_back_det):
                 stacked_top_info = PerceptionNode._extract_inbound_top_layer_3d(
                     depth,
                     bbox,
@@ -698,6 +807,9 @@ class PerceptionNode(Node):
                 # 입고·진열대(1/2/3단)·Flip Zone은 LAB 컬러 실루엣으로 중심·회전각·3D 파지점을 정밀 추출한다.
                 use_color = color if (inbound_scan or display_color_scan or flip_live_scan) else None
                 refine_kwargs: dict = {'color': use_color, 'mode': mode, 'fx': fx, 'out_meta': refine_meta}
+                if inbound_scan and mode == 'bottle':
+                    # 입고박스 토마토주스는 뚜껑 방향으로 ~2cm 더 이동해 병 정중앙(0mm 오프셋)을 파지한다.
+                    refine_kwargs['bottle_shift_mm'] = 0.0
                 if (
                     not is_back_det
                     and mode in ('pepero', 'postick', 'bottle')
@@ -752,6 +864,20 @@ class PerceptionNode(Node):
                             ref_depth_mm = cand_depth
                 p_cam = pixel_to_camera_3d(u, v, ref_depth_mm, fx, fy, cx, cy)
                 p_base = camera_to_base_3d(p_cam, t_base2gripper, self._t_gripper2camera)
+            ib_b = getattr(self, '_inbound_bounds', None)
+            if inbound_scan and ib_b:
+                # 입고상자 스캔은 입고상자 내부 상품만 인식하고, 옆 폐기통(+X>445)·쇼핑백(-X<20) 물품은 원천 제외한다.
+                ix_lo, ix_hi = ib_b.get('x_range', [36.1, 425.7])
+                iy_lo, iy_hi = ib_b.get('y_range', [-631.4, -341.3])
+                if not (
+                    (float(ix_lo) - 20.0) <= float(p_base[0]) <= (float(ix_hi) + 20.0)
+                    and (float(iy_lo) - 20.0) <= float(p_base[1]) <= (float(iy_hi) + 20.0)
+                ):
+                    continue
+            elif zone_name == 'display' and not flip_live_scan and ib_b:
+                # 진열대 스캔은 진열대 구역(1·2·3단) 상품만 인식하고, 입고상자·폐기통·쇼핑백(Y<=-300)은 제외한다.
+                if float(p_base[1]) <= -300.0 or float(p_base[0]) < 280.0 or float(p_base[0]) > 760.0:
+                    continue
             if flip_live_scan and float(p_base[0]) < 145.0:
                 # 로봇 베이스 본체·플랜지(X < 145mm)가 Flip Zone 상품으로 오검출되는 것을 차단한다.
                 continue
@@ -781,26 +907,77 @@ class PerceptionNode(Node):
                 base_rz = camera_yaw_to_base_rz(
                     yaw, t_base2gripper, self._t_gripper2camera, directed=(mode is not None),
                 )
-                if (
-                    inbound_scan
-                    and fx > 0 and fy > 0
-                    and mode != 'postick'
-                    and not forced_postick_back
-                    and float(p_base[2]) <= -10.0
-                ):
-                    tilt_z = PerceptionNode._estimate_single_layer_tilt_z_3d(
-                        depth,
-                        bbox,
-                        p_base,
-                        base_rz,
-                        t_base2gripper @ self._t_gripper2camera,
-                        fx,
-                        fy,
-                        cx,
-                        cy,
-                    )
-                    if tilt_z is not None:
-                        p_base = np.array([float(p_base[0]), float(p_base[1]), float(tilt_z[0])], dtype=np.float64)
+            tilt_meta: dict = {}
+            tilted_grasp_enabled = bool(getattr(self, '_enable_tilted_grasp', False))
+            if stacked_top_info is None and tilted_grasp_enabled and (
+                inbound_scan
+                and fx > 0 and fy > 0
+                and mode == 'bottle'
+            ):
+                bottle_body = PerceptionNode._refine_inbound_bottle_body_3d(
+                    depth,
+                    bbox,
+                    p_base,
+                    base_rz,
+                    t_base2gripper @ self._t_gripper2camera,
+                    fx,
+                    fy,
+                    cx,
+                    cy,
+                    color=color,
+                    feat_res=feat_res,
+                )
+                if bottle_body is not None:
+                    p_base = bottle_body['p_base']
+                    u = bottle_body['u']
+                    v = bottle_body['v']
+                    ref_depth_mm = bottle_body['depth_mm']
+                    depth_mm = ref_depth_mm
+                    if bottle_body.get('normal') is not None:
+                        tilt_meta['normal'] = bottle_body['normal']
+                        tilt_meta['tilt_deg'] = bottle_body.get('tilt_deg', 0.0)
+            elif stacked_top_info is None and (
+                inbound_scan
+                and fx > 0 and fy > 0
+                and mode != 'postick'
+                and not forced_postick_back
+                and float(p_base[2]) <= 40.0
+            ):
+                tilt_z = PerceptionNode._estimate_single_layer_tilt_z_3d(
+                    depth,
+                    bbox,
+                    p_base,
+                    base_rz,
+                    t_base2gripper @ self._t_gripper2camera,
+                    fx,
+                    fy,
+                    cx,
+                    cy,
+                    out_meta=tilt_meta if tilted_grasp_enabled else None,
+                )
+                if tilt_z is not None:
+                    p_base = np.array([float(p_base[0]), float(p_base[1]), float(tilt_z[0])], dtype=np.float64)
+            approach_vec = [0.0, 0.0, 0.0]
+            if tilted_grasp_enabled and inbound_scan and fx > 0 and fy > 0:
+                is_postick_item = (
+                    mode == 'postick'
+                    or forced_postick_back
+                    or 'postick' in yolo_cls.lower()
+                )
+                approach_vec = PerceptionNode._estimate_inbound_approach_vec_3d(
+                    depth,
+                    bbox,
+                    t_base2gripper @ self._t_gripper2camera,
+                    fx,
+                    fy,
+                    cx,
+                    cy,
+                    p_base,
+                    mode=mode,
+                    is_postick=is_postick_item,
+                    stacked_top_info=stacked_top_info,
+                    tilt_meta=tilt_meta,
+                )
             logger = self.get_logger() if hasattr(self, 'get_logger') else None
             if (inbound_scan or flip_live_scan) and logger is not None and hasattr(logger, 'info'):
                 tag = 'FLIP_DET' if flip_live_scan else 'INBOUND_DET'
@@ -810,11 +987,16 @@ class PerceptionNode(Node):
                     if (feat_res is not None and feat_res.matched)
                     else ''
                 )
+                app_note = (
+                    f' app=({approach_vec[0]:+.3f},{approach_vec[1]:+.3f},{approach_vec[2]:+.3f})'
+                    if any(abs(v) > 1e-3 for v in approach_vec)
+                    else ''
+                )
                 logger.info(
                     f'[{tag}] cls={yolo_cls} conf={confidence:.2f} bbox={bbox} '
                     f'uv=({u0:.1f},{v0:.1f})->({u:.1f},{v:.1f}) depth={depth_mm:.1f}mm '
                     f'ref_depth={ref_depth_mm:.1f}mm yaw={yaw:.1f} -> '
-                    f'base={[round(x, 1) for x in p_base.tolist()]} rz={base_rz}{feat_note}'
+                    f'base={[round(x, 1) for x in p_base.tolist()]} rz={base_rz}{feat_note}{app_note}'
                 )
             if debug_img is not None:
                 cv2.rectangle(debug_img, (x1, y1), (x2, y2), (255, 180, 0), 2)
@@ -863,34 +1045,20 @@ class PerceptionNode(Node):
                 yolo_cls = 'product_back'
             elif unknown_backside:
                 try:
-                    dims_3d = refine_meta.get('top_3d_dims_mm')
-                    rot_wh = det.get('rotated_wh_px') or refine_meta.get('rotated_wh_px')
-                    bbox_long_px = float(max(x2 - x1, y2 - y1))
-                    rot_wh_valid = (
-                        isinstance(rot_wh, (list, tuple))
-                        and len(rot_wh) == 2
-                        and fx > 0
-                        and fy > 0
-                        and float(max(rot_wh)) >= 0.70 * bbox_long_px
+                    short_mm, long_mm = PerceptionNode._measure_object_dimensions_mm(
+                        bbox, ref_depth_mm, fx, fy, refine_meta, det,
                     )
-                    if isinstance(dims_3d, (list, tuple)) and len(dims_3d) == 2:
-                        short_mm, long_mm = float(min(dims_3d)), float(max(dims_3d))
-                    elif rot_wh_valid:
-                        short_mm = float(min(rot_wh)) * ref_depth_mm / float(fx)
-                        long_mm = float(max(rot_wh)) * ref_depth_mm / float(fy)
-                    else:
-                        short_mm, long_mm = estimate_bbox_dimensions_mm(bbox, ref_depth_mm, fx, fy)
                 except (ValueError, OverflowError):
                     product_name = 'product_back'
                 else:
                     product_name = infer_product_from_dimensions(
-                        short_mm, long_mm, view_zone=request.zone,
+                        short_mm, long_mm, view_zone=zone_name,
                         bbox_aspect_h_over_w=(y2 - y1) / (x2 - x1),
                     ) or 'product_back'
                     if flip_live_scan and product_name == 'drink_standing' and float(p_base[2]) < 75.0:
                         b_short, b_long = estimate_bbox_dimensions_mm(bbox, ref_depth_mm, fx, fy)
                         alt_name = infer_product_from_dimensions(
-                            b_short, b_long, view_zone=request.zone,
+                            b_short, b_long, view_zone=zone_name,
                             bbox_aspect_h_over_w=(y2 - y1) / (x2 - x1),
                         )
                         if alt_name and alt_name != 'drink_standing':
@@ -899,12 +1067,31 @@ class PerceptionNode(Node):
                 yolo_cls = 'product_back'
                 if (inbound_scan or flip_live_scan) and logger is not None and hasattr(logger, 'info'):
                     logger.info(
-                        f'[BACK_INFER] zone={request.zone} inferred={product_name} '
+                        f'[BACK_INFER] zone={zone_name} inferred={product_name} '
                         f'dims_3d={refine_meta.get("top_3d_dims_mm")} '
                         f'rot_wh={refine_meta.get("rotated_wh_px") or det.get("rotated_wh_px")}'
                     )
             elif yolo_cls.lower() in ('drink_front', 'drink'):
-                product_name = infer_drink_posture(bbox, depth_mm, fx, fy, view_zone=request.zone)
+                product_name = infer_drink_posture(bbox, depth_mm, fx, fy, view_zone=zone_name)
+                if product_name == 'drink_standing' and zone_name not in ('shelf_front', 'front'):
+                    try:
+                        short_mm, long_mm = PerceptionNode._measure_object_dimensions_mm(
+                            bbox, ref_depth_mm, fx, fy, refine_meta, det,
+                        )
+                    except (ValueError, OverflowError):
+                        short_mm, long_mm = 0.0, 0.0
+                    is_lying_dims = (
+                        infer_product_from_dimensions(short_mm, long_mm, view_zone=zone_name) == 'drink_lying'
+                        or (42.0 <= short_mm <= 74.0 and long_mm >= 110.0 and long_mm / max(short_mm, 1.0) >= 1.8)
+                    )
+                    # 입고상자(바닥 -115mm)에 서 있는 500ml 병(높이 208mm)은 상단이 +35mm 이상,
+                    # Flip Zone(바닥 -1mm)에 서 있는 병은 +75mm 이상이므로 그보다 낮으면 누운 자세다.
+                    is_low_lying_bottle = (
+                        (inbound_scan and float(p_base[2]) < 35.0)
+                        or (flip_live_scan and float(p_base[2]) < 75.0)
+                    )
+                    if is_lying_dims or is_low_lying_bottle:
+                        product_name = 'drink_lying'
                 info = lookup_catalog(self._catalog, product_name) or info
                 yolo_cls = 'drink_front'
             else:
@@ -941,7 +1128,7 @@ class PerceptionNode(Node):
                         if logger is not None and hasattr(logger, 'info'):
                             fold_tag = ' folded=True(꼭짓점외곽이동)' if n_pts == 8 else ''
                             logger.info(
-                                f'[GRASP_PC] zone={request.zone} kind={pc_kind} '
+                                f'[GRASP_PC] zone={zone_name} kind={pc_kind} '
                                 f'center={[round(v, 1) for v in p_base.tolist()]} '
                                 f'measured={[round(gx, 1), round(gy, 1), round(gz, 1)]} '
                                 f'local_off=({local_ox:+.1f},{local_oy:+.1f}) pts={n_pts}{fold_tag}'
@@ -966,6 +1153,7 @@ class PerceptionNode(Node):
                 grasp_width_mm=float(info.get('grasp_width_mm', 60.0)),
                 status='NeedsReorientation' if backside else 'Normal',
                 grasp_point_base=grasp_point_base,
+                approach_vec=approach_vec,
             )
             items.append(dict(
                 depth_mm=depth_mm,
@@ -988,7 +1176,7 @@ class PerceptionNode(Node):
             except Exception:
                 pass
         items = assign_depth_layers(items, layer_gap_mm=self._layer_gap_mm)
-        if request.zone == 'inbound_trial' and getattr(self, '_filter_overwhelming_height', True):
+        if zone_name == 'inbound_trial' and getattr(self, '_filter_overwhelming_height', True):
             items = filter_overwhelmingly_highest(
                 items,
                 overwhelming_gap_mm=getattr(self, '_overwhelming_gap_mm', 40.0),
@@ -1001,14 +1189,16 @@ class PerceptionNode(Node):
             products.append(product)
 
         front_indices = [idx for idx, product in enumerate(products) if not product.is_backside]
-        if request.run_vlm_inspection and self._vlm_enabled and front_indices:
+        if run_vlm_inspection and getattr(self, '_vlm_enabled', False) and front_indices:
             if color is not None:
                 self._inspect_products(products, color, front_indices)
             else:
                 self.get_logger().warning('2차 검수가 요청되었으나 컬러 프레임이 없어 Unjudgeable로 표시합니다.')
                 for prod_idx in front_indices:
                     products[prod_idx].status = 'Unjudgeable'
+        return products
 
+    def _publish_markers_for_products(self, zone: str, products: list[DetectedProduct]) -> None:
         if hasattr(self, '_markers_pub') and self._markers_pub is not None:
             try:
                 marker_list = []
@@ -1032,26 +1222,83 @@ class PerceptionNode(Node):
                         'dims_mm': dims_3d_m,
                         'grasp_point_mm': gp_m,
                     })
-                self._markers_pub.publish(String(data=json.dumps({'zone': request.zone, 'markers': marker_list})))
+                self._markers_pub.publish(String(data=json.dumps({'zone': zone, 'markers': marker_list})))
             except Exception:
                 pass
 
-        world_3d = getattr(self, '_world_3d', None)
-        if world_3d is not None:
-            try:
-                world_3d.update_single_view(
-                    depth, color, (fx, fy, cx, cy), t_base2gripper, self._t_gripper2camera,
-                    detections=detections, zone=request.zone or 'all',
-                )
-                self._publish_world_3d()
-            except Exception as exc:
-                if hasattr(self, 'get_logger'):
-                    self.get_logger().warning(f'3D 월드 스냅샷 갱신 실패: {exc}')
+    def _classify_global_view_zone(
+        self,
+        depth: np.ndarray,
+        intrinsics: tuple[float, float, float, float],
+        t_base2gripper: np.ndarray,
+        view_idx: int,
+    ) -> str | None:
+        h, w = depth.shape[:2]
+        fx, fy, cx, cy = intrinsics
+        if fx > 0 and fy > 0 and h >= 20 and w >= 20:
+            patch = depth[max(0, h // 2 - 30):min(h, h // 2 + 30), max(0, w // 2 - 30):min(w, w // 2 + 30)]
+            valid = patch[np.isfinite(patch) & (patch > 150.0)]
+            if valid.size:
+                p_cam = pixel_to_camera_3d(w / 2.0, h / 2.0, float(np.median(valid)), fx, fy, cx, cy)
+                p_base = camera_to_base_3d(p_cam, t_base2gripper, self._t_gripper2camera)
+                tx, ty = float(p_base[0]), float(p_base[1])
+                ib_b = getattr(self, '_inbound_bounds', None) or {}
+                ix_lo, ix_hi = ib_b.get('x_range', [36.1, 425.7])
+                iy_lo, iy_hi = ib_b.get('y_range', [-631.4, -341.3])
+                if (float(ix_lo) - 50.0) <= tx <= (float(ix_hi) + 50.0) and (float(iy_lo) - 50.0) <= ty <= (float(iy_hi) + 50.0):
+                    return 'inbound'
+                if ty <= -320.0 and (tx <= 40.0 or tx >= 440.0):
+                    return None
+                if 140.0 <= tx <= 355.0 and -180.0 <= ty <= 270.0:
+                    return 'flip_zone'
+                if 280.0 <= tx <= 760.0 and ty > -300.0:
+                    return 'display'
+                return None
+        if 4 <= view_idx <= 6:
+            return 'inbound'
+        if 10 <= view_idx <= 12:
+            return 'flip_zone'
+        if 13 <= view_idx <= 15:
+            return 'display'
+        return None
 
-        response.products = products
-        response.success = True
-        response.error_code = 'OK'
-        return response
+    @staticmethod
+    def _merge_global_zone_products(zone_obs: dict[str, list[DetectedProduct]]) -> list[DetectedProduct]:
+        merged: list[DetectedProduct] = []
+        for zone_key in ('inbound', 'flip_zone', 'display'):
+            zone_kept: list[DetectedProduct] = []
+            for cand in zone_obs.get(zone_key, []):
+                pose = list(cand.pose_3d_base)
+                if len(pose) < 3:
+                    continue
+                px, py, pz = float(pose[0]), float(pose[1]), float(pose[2])
+                if zone_key == 'display' and (px < 340.0 or py <= -300.0):
+                    continue
+                if zone_key == 'flip_zone' and (px < 145.0 or px > 345.0 or py < -170.0 or py > 270.0):
+                    continue
+                match_idx = None
+                for i, kept in enumerate(zone_kept):
+                    kx, ky, kz = [float(v) for v in kept.pose_3d_base[:3]]
+                    if float(np.hypot(px - kx, py - ky)) <= 65.0 and abs(pz - kz) <= 35.0:
+                        match_idx = i
+                        break
+                if match_idx is None:
+                    zone_kept.append(deepcopy(cand))
+                    continue
+                prev = zone_kept[match_idx]
+                prev_back = bool(prev.is_backside) or str(prev.yolo_class).lower() == 'product_back'
+                cand_back = bool(cand.is_backside) or str(cand.yolo_class).lower() == 'product_back'
+                # 정면 식별 우선, 동률이면 후속 정면뷰(예: scan_pose 15번 뷰)로 갱신해 왜곡을 줄인다.
+                if (prev_back and not cand_back) or (prev_back == cand_back and float(cand.confidence) >= float(prev.confidence) - 0.15):
+                    chosen = deepcopy(cand)
+                    chosen.depth_layer = max(int(prev.depth_layer), int(cand.depth_layer))
+                    zone_kept[match_idx] = chosen
+                else:
+                    prev.depth_layer = max(int(prev.depth_layer), int(cand.depth_layer))
+            merged.extend(zone_kept)
+        for idx, prod in enumerate(merged):
+            prod.track_id = f'global_{idx}'
+        return merged
 
     def _publish_world_3d(self) -> None:
         world_3d = getattr(self, '_world_3d', None)
@@ -1087,14 +1334,24 @@ class PerceptionNode(Node):
         sub_zone = zone_cmd.split(':', 1)[1].strip() if ':' in zone_cmd else 'all'
         if zone_cmd.startswith('multiview_begin'):
             world_3d.begin_multiview(zone=sub_zone or 'multiview')
+            if (sub_zone or '') == 'global':
+                self._global_zone_observations = {'inbound': [], 'flip_zone': [], 'display': []}
             response.success = True
             response.error_code = 'OK'
             return response
 
         if zone_cmd.startswith('multiview_finalize'):
+            finished_zone = getattr(world_3d, '_pending_zone', '')
             zone_bounds = getattr(self, '_zone_bounds', {}).get(sub_zone)
             world_3d.finalize_multiview(zone_bounds=zone_bounds)
             self._publish_world_3d()
+            if finished_zone == 'global':
+                obs = getattr(self, '_global_zone_observations', {})
+                merged = PerceptionNode._merge_global_zone_products(obs if isinstance(obs, dict) else {})
+                self._last_global_scan_products = [deepcopy(p) for p in merged]
+                self._global_zone_observations = {}
+                response.products = merged
+                PerceptionNode._publish_markers_for_products(self, 'all', merged)
             response.success = True
             response.error_code = 'OK'
             return response
@@ -1141,6 +1398,7 @@ class PerceptionNode(Node):
             response.error_code = 'NO_LIVE_ROBOT_POSE'
             return response
 
+        raw_detections = list(detections)
         if color is not None and color.size > 0 and getattr(self, 'feature_pose', None) is not None:
             r_b2c = (t_base2gripper @ self._t_gripper2camera)[:3, :3]
             h_img, w_img = color.shape[:2]
@@ -1188,6 +1446,31 @@ class PerceptionNode(Node):
             depth, color, (fx, fy, cx, cy), t_base2gripper, self._t_gripper2camera,
             detections=detections,
         )
+        if getattr(world_3d, '_pending_zone', '') == 'global':
+            view_idx = len(getattr(world_3d, '_pending_cameras', []))
+            v_zone = PerceptionNode._classify_global_view_zone(
+                self, depth, (fx, fy, cx, cy), t_base2gripper, view_idx,
+            )
+            if v_zone in ('inbound', 'flip_zone', 'display'):
+                try:
+                    v_prods = PerceptionNode._extract_products_from_frame(
+                        self,
+                        v_zone,
+                        depth,
+                        color,
+                        (fx, fy, cx, cy),
+                        has_camera_info,
+                        t_base2gripper,
+                        raw_detections,
+                        run_vlm_inspection=False,
+                        write_debug=False,
+                    )
+                    obs = getattr(self, '_global_zone_observations', None)
+                    if isinstance(obs, dict):
+                        obs.setdefault(v_zone, []).extend(v_prods)
+                except Exception as exc:
+                    if hasattr(self, 'get_logger'):
+                        self.get_logger().warning(f'전체 스캔 뷰({v_zone}) 검출 누적 실패: {exc}')
         response.success = True
         response.error_code = 'OK'
         return response
@@ -1645,12 +1928,13 @@ class PerceptionNode(Node):
                     (float(np.hypot(gx - x, gy - y)) for x, y in (other_objects_xy or ())),
                     default=float('inf'),
                 )
-                tier1_dest_ok = (not prefer_tier1_upright_corner) or (oy < 0.0)
+                tier1_dest_ok = (not prefer_tier1_upright_corner) or (oy > 0.0)
                 score = (
                     reachable and obstacle_ok and neighbor >= 95.0 and tier1_dest_ok,
-                    tier1_dest_ok,
                     reachable and obstacle_ok and neighbor >= 95.0,
-                    reachable, obstacle_ok, neighbor >= 95.0,
+                    reachable, obstacle_ok,
+                    tier1_dest_ok,
+                    neighbor >= 95.0,
                     measured, 225.0 <= radius <= 565.0,
                     round(min(neighbor, 150.0), 1),
                     round(min(margin, 80.0), 1),
@@ -1690,6 +1974,8 @@ class PerceptionNode(Node):
         fy: float,
         cx: float,
         cy: float,
+        *,
+        out_meta: dict | None = None,
     ) -> tuple[float, float, float] | None:
         """단층 입고 상품(빼빼로·누운 주스·뒷면 상자)이 벽·타 상품에 기대어 기울어진 경우 3D 평면·대칭 파지 구간 평균 Z를 계산한다."""
         h_img, w_img = depth.shape[:2]
@@ -1722,7 +2008,7 @@ class PerceptionNode(Node):
         in_corr = (
             (pts_base[:, 0] >= 15.0) & (pts_base[:, 0] <= 445.0)
             & (pts_base[:, 1] >= -650.0) & (pts_base[:, 1] <= -330.0)
-            & (pts_base[:, 2] >= -104.0) & (pts_base[:, 2] <= -5.0)
+            & (pts_base[:, 2] >= -104.0) & (pts_base[:, 2] <= 55.0)
             & (np.abs(pts_base[:, 2] - cz0) <= 32.0)
             & (np.abs(s_coord) <= 40.0) & (np.abs(l_coord) <= 24.0)
         )
@@ -1763,8 +2049,12 @@ class PerceptionNode(Node):
             if normal[2] < 0.0:
                 normal = -normal
         plane_mad = float(np.median(np.abs((corr_pts - p0) @ normal)))
-        if normal[2] >= 0.85 and plane_mad <= 4.5:
+        if normal[2] >= 0.55 and plane_mad <= 5.5:
             tilt_deg = float(np.rad2deg(np.arccos(np.clip(normal[2], -1.0, 1.0))))
+            if out_meta is not None:
+                out_meta['normal'] = [float(normal[0]), float(normal[1]), float(normal[2])]
+                out_meta['tilt_deg'] = round(tilt_deg, 1)
+        if normal[2] >= 0.85 and plane_mad <= 4.5:
             z_plane_c = float(
                 p0[2] - (normal[0] * (cxb - p0[0]) + normal[1] * (cyb - p0[1])) / normal[2]
             )
@@ -1778,6 +2068,259 @@ class PerceptionNode(Node):
         if abs(czb - cz0) > 18.0:
             return None
         return float(czb), round(tilt_deg, 1), round(roll_dz, 1)
+
+    @staticmethod
+    def _estimate_inbound_approach_vec_3d(
+        depth: np.ndarray,
+        bbox: list[int],
+        t_base2cam: np.ndarray,
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        p_base: np.ndarray,
+        *,
+        mode: str | None = None,
+        is_postick: bool = False,
+        stacked_top_info: dict | None = None,
+        tilt_meta: dict | None = None,
+        max_tilt_deg: float = 50.0,
+        min_tilt_deg: float = 4.0,
+    ) -> list[float]:
+        """입고상자 내 기울어진 상품 표면의 3D 법선 벡터(approach_vec, 베이스 좌표계 az<0)를 계산한다."""
+        normal: np.ndarray | None = None
+        if isinstance(stacked_top_info, dict) and stacked_top_info.get('plane_normal') is not None:
+            cand = np.asarray(stacked_top_info['plane_normal'], dtype=np.float64)
+            if cand.shape == (3,) and np.isfinite(cand).all():
+                normal = cand
+        elif isinstance(tilt_meta, dict) and tilt_meta.get('normal') is not None:
+            cand = np.asarray(tilt_meta['normal'], dtype=np.float64)
+            if cand.shape == (3,) and np.isfinite(cand).all():
+                normal = cand
+
+        if normal is None and depth is not None and depth.size > 0 and t_base2cam.shape == (4, 4) and fx > 0 and fy > 0:
+            h_img, w_img = depth.shape[:2]
+            x1 = max(0, int(bbox[0]))
+            y1 = max(0, int(bbox[1]))
+            x2 = min(w_img, int(bbox[2]))
+            y2 = min(h_img, int(bbox[3]))
+            if (x2 - x1) >= 20 and (y2 - y1) >= 20:
+                roi_d = depth[y1:y2, x1:x2].astype(np.float64)
+                valid = np.isfinite(roi_d) & (roi_d > 150.0) & (roi_d < 1200.0)
+                if int(np.count_nonzero(valid)) >= 50:
+                    vv, uu = np.nonzero(valid)
+                    z_c = roi_d[vv, uu]
+                    x_c = ((uu.astype(np.float64) + float(x1)) - float(cx)) * z_c / float(fx)
+                    y_c = ((vv.astype(np.float64) + float(y1)) - float(cy)) * z_c / float(fy)
+                    pts_base = np.column_stack((x_c, y_c, z_c)) @ t_base2cam[:3, :3].T + t_base2cam[:3, 3]
+                    in_box = (
+                        (pts_base[:, 0] >= 15.0) & (pts_base[:, 0] <= 445.0)
+                        & (pts_base[:, 1] >= -650.0) & (pts_base[:, 1] <= -330.0)
+                        & (pts_base[:, 2] >= -104.0) & (pts_base[:, 2] <= 150.0)
+                    )
+                    pts_in = pts_base[in_box]
+                    if len(pts_in) >= 40:
+                        cluster = extract_main_cluster(pts_in, eps_mm=24.0)
+                        if mode == 'bottle' and len(cluster) >= 35:
+                            body_pts, _ = PerceptionNode._extract_bottle_body_points_3d(cluster)
+                            p_c, cand_n, _, front_pts = _fit_box_front_plane(body_pts)
+                            if cand_n[2] >= 0.45 and len(front_pts) >= 20:
+                                normal = cand_n
+                            else:
+                                cand_n = _estimate_surface_normal(body_pts)
+                                if cand_n[2] >= 0.45:
+                                    normal = cand_n
+                        elif is_postick and len(cluster) >= 45:
+                            p_c, cand_n, _, front_pts = _fit_box_front_plane(cluster)
+                            if cand_n[2] >= 0.55 and len(front_pts) >= 30:
+                                tilt_raw = float(np.rad2deg(np.arccos(np.clip(cand_n[2], -1.0, 1.0))))
+                                mad = float(np.median(np.abs((front_pts - p_c) @ cand_n)))
+                                if tilt_raw >= 8.0 and mad <= 6.5:
+                                    normal = cand_n
+                        elif len(cluster) >= 45:
+                            p_c, cand_n, _, front_pts = _fit_box_front_plane(cluster)
+                            if cand_n[2] >= 0.20 and len(front_pts) >= 25:
+                                mad = float(np.median(np.abs((front_pts - p_c) @ cand_n)))
+                                if mad <= 8.0:
+                                    normal = cand_n
+
+        if normal is None or not np.isfinite(normal).all():
+            return [0.0, 0.0, 0.0]
+        app_vec, _, eff_tilt = compute_clamped_approach(normal, max_tilt_deg=max_tilt_deg)
+        eff_min_tilt = max(min_tilt_deg, 8.0) if is_postick else min_tilt_deg
+        if eff_tilt <= eff_min_tilt or app_vec[2] >= -0.1:
+            return [0.0, 0.0, 0.0]
+        return [round(float(app_vec[0]), 4), round(float(app_vec[1]), 4), round(float(app_vec[2]), 4)]
+
+    @staticmethod
+    def _extract_bottle_body_points_3d(
+        cluster: np.ndarray,
+        cap_dir_xy_hint: tuple[float, float] | None = None,
+    ) -> tuple[np.ndarray, tuple[float, float] | None]:
+        """토마토주스(208mm) 전체 3D 점군에서 둥글고 볼록한 상단 어깨·병목(~55mm)을 제외한 평평한 사각 몸통 점군만 추출한다."""
+        if len(cluster) < 24:
+            return cluster, cap_dir_xy_hint
+        center, _, eigvecs = _pca_3d(cluster)
+        axis_3d = eigvecs[:, 2].astype(np.float64)
+        n_ax = float(np.linalg.norm(axis_3d))
+        if n_ax < 1e-6:
+            return cluster, cap_dir_xy_hint
+        axis_3d /= n_ax
+        s_vals = (cluster - center) @ axis_3d
+        s_min, s_max = float(np.percentile(s_vals, 2.0)), float(np.percentile(s_vals, 98.0))
+        span_mm = s_max - s_min
+
+        cap_dir = cap_dir_xy_hint
+        if cap_dir is None and span_mm >= 60.0:
+            # 경사 높이에 왜곡되지 않도록 3D 장축(axis_3d)에 직교하는 양 끝단 횡폭(eigvecs[:, 1])과
+            # 평면 곡률 잔차로 좁고 둥근 어깨·뚜껑 쪽을 판별한다.
+            u_lat = eigvecs[:, 1].astype(np.float64)
+            lat_vals = (cluster - center) @ u_lat
+            pos_m = s_vals >= (s_max - 0.35 * span_mm)
+            neg_m = s_vals <= (s_min + 0.35 * span_mm)
+            if int(np.count_nonzero(pos_m)) >= 8 and int(np.count_nonzero(neg_m)) >= 8:
+                w_pos = float(np.percentile(lat_vals[pos_m], 95.0) - np.percentile(lat_vals[pos_m], 5.0))
+                w_neg = float(np.percentile(lat_vals[neg_m], 95.0) - np.percentile(lat_vals[neg_m], 5.0))
+                if abs(w_pos - w_neg) >= 5.0:
+                    sign = 1.0 if w_pos < w_neg else -1.0
+                else:
+                    p_c, n_dom, _, _ = _fit_box_front_plane(cluster)
+                    res_abs = np.abs((cluster - p_c) @ n_dom)
+                    mad_pos = float(np.median(res_abs[pos_m]))
+                    mad_neg = float(np.median(res_abs[neg_m]))
+                    sign = 1.0 if mad_pos >= mad_neg else -1.0
+                ax_sign = axis_3d * sign
+                ln_xy = float(np.hypot(ax_sign[0], ax_sign[1]))
+                if ln_xy > 1e-4:
+                    cap_dir = (round(float(ax_sign[0] / ln_xy), 4), round(float(ax_sign[1] / ln_xy), 4))
+            if cap_dir is None:
+                major_xy = axis_3d[:2]
+                m_norm = float(np.hypot(major_xy[0], major_xy[1]))
+                if m_norm > 1e-4:
+                    cap_dir = estimate_bottle_cap_direction(cluster, center[:2], major_xy / m_norm)
+
+        if cap_dir is not None:
+            cap_dot = float(axis_3d[0] * cap_dir[0] + axis_3d[1] * cap_dir[1])
+            if cap_dot < 0.0:
+                axis_3d = -axis_3d
+                s_vals = -s_vals
+                s_min, s_max = -s_max, -s_min
+        if cap_dir is not None and span_mm > 135.0:
+            # 전체 길이(208mm) 중 상단 어깨·뚜껑 ~55mm를 제외해 평평한 사각 몸통 정면만 남긴다.
+            trim_mm = min(65.0, max(40.0, span_mm - 120.0))
+            body = cluster[s_vals <= (s_max - trim_mm)]
+            if len(body) >= 24:
+                return body, cap_dir
+        return cluster, cap_dir
+
+    @staticmethod
+    def _refine_inbound_bottle_body_3d(
+        depth: np.ndarray,
+        bbox: list[int],
+        p_base: np.ndarray,
+        base_rz_deg: float,
+        t_base2cam: np.ndarray,
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        *,
+        color: np.ndarray | None = None,
+        feat_res: FeaturePoseResult | None = None,
+    ) -> dict | None:
+        """기대어져 기울거나 상단만 잘린 토마토주스의 평평한 사각 몸통 정면 중심과 법선 벡터를 직접 복원한다."""
+        if depth is None or depth.size == 0 or t_base2cam.shape != (4, 4) or fx <= 0 or fy <= 0:
+            return None
+        h_img, w_img = depth.shape[:2]
+        x1, y1 = max(0, int(bbox[0])), max(0, int(bbox[1]))
+        x2, y2 = min(w_img, int(bbox[2])), min(h_img, int(bbox[3]))
+        if (x2 - x1) < 20 or (y2 - y1) < 20:
+            return None
+        roi_d = depth[y1:y2, x1:x2].astype(np.float64)
+        valid = np.isfinite(roi_d) & (roi_d > 150.0) & (roi_d < 1200.0)
+        if int(np.count_nonzero(valid)) < 45:
+            return None
+        vv, uu = np.nonzero(valid)
+        z_c = roi_d[vv, uu]
+        x_c = ((uu.astype(np.float64) + float(x1)) - float(cx)) * z_c / float(fx)
+        y_c = ((vv.astype(np.float64) + float(y1)) - float(cy)) * z_c / float(fy)
+        pts_base = np.column_stack((x_c, y_c, z_c)) @ t_base2cam[:3, :3].T + t_base2cam[:3, 3]
+        in_box = (
+            (pts_base[:, 0] >= 15.0) & (pts_base[:, 0] <= 445.0)
+            & (pts_base[:, 1] >= -650.0) & (pts_base[:, 1] <= -330.0)
+            & (pts_base[:, 2] >= -104.0) & (pts_base[:, 2] <= 90.0)
+        )
+        pts_in = pts_base[in_box]
+        if len(pts_in) < 40:
+            return None
+        # 병 몸통(Ø63mm) 폭 여유(±45mm) 복도로 옆 물품(포스틱 등) 날개를 배제하고 전 길이를 유지한다.
+        rad_b = np.deg2rad(float(base_rz_deg))
+        u_short = np.array([np.cos(rad_b), np.sin(rad_b)], dtype=np.float64)
+        rel_s = np.abs((pts_in[:, :2] - p_base[:2]) @ u_short)
+        corridor = pts_in[rel_s <= 45.0]
+        seed_pts = corridor if len(corridor) >= 35 else pts_in
+        cluster = extract_main_cluster(seed_pts, eps_mm=24.0)
+        if len(cluster) < 30:
+            return None
+
+        cap_hint: tuple[float, float] | None = None
+        if feat_res is not None and feat_res.matched:
+            rad_cap = np.deg2rad(float(feat_res.rotation_deg) - 90.0)
+            v_cap = t_base2cam[:3, :3] @ np.array([np.cos(rad_cap), np.sin(rad_cap), 0.0], dtype=np.float64)
+            ln = float(np.hypot(v_cap[0], v_cap[1]))
+            if ln > 1e-4:
+                cap_hint = (float(v_cap[0] / ln), float(v_cap[1] / ln))
+        if color is not None and color.ndim == 3 and color.shape[:2] == depth.shape[:2] and cap_hint is None:
+            # 적갈색 어깨/흰 뚜껑 색상으로 뚜껑 방향 판별
+            _, _, ev_c = _pca_3d(cluster)
+            ax_xy = ev_c[:2, 2]
+            ax_n = float(np.hypot(ax_xy[0], ax_xy[1]))
+            if ax_n > 1e-4:
+                u_l = ax_xy / ax_n
+                c_xy = np.mean(cluster[:, :2], axis=0)
+                # bbox 내부 픽셀의 적색·백색 분포 투영으로 뚜껑 쪽(+/-) 보정
+                roi_bgr = color[y1:y2, x1:x2]
+                b_ch, g_ch, r_ch = roi_bgr[vv, uu].T.astype(np.int16)
+                is_cap_px = ((r_ch > g_ch + 20) & (r_ch > b_ch + 22) & (r_ch > 38) & (g_ch < 85)) | (
+                    (np.minimum(np.minimum(b_ch, g_ch), r_ch) > 175)
+                    & ((np.maximum(np.maximum(b_ch, g_ch), r_ch) - np.minimum(np.minimum(b_ch, g_ch), r_ch)) < 45)
+                )
+                cap_mask = in_box & is_cap_px
+                if int(np.count_nonzero(cap_mask)) >= 12:
+                    cap_proj = float(np.median((pts_base[cap_mask, :2] - c_xy) @ u_l))
+                    if abs(cap_proj) >= 15.0:
+                        sign = 1.0 if cap_proj >= 0.0 else -1.0
+                        cap_hint = (float(u_l[0] * sign), float(u_l[1] * sign))
+
+        body_pts, cap_dir = PerceptionNode._extract_bottle_body_points_3d(cluster, cap_dir_xy_hint=cap_hint)
+        body_center, body_normal, _, front_pts = _fit_box_front_plane(body_pts)
+        if body_normal[2] < 0.0:
+            body_normal = -body_normal
+        if body_normal[2] < 0.45 or len(front_pts) < 18:
+            return None
+        tilt_deg = float(np.rad2deg(np.arccos(np.clip(body_normal[2], -1.0, 1.0))))
+        drift_toward_cap = (
+            float((p_base[0] - body_center[0]) * cap_dir[0] + (p_base[1] - body_center[1]) * cap_dir[1])
+            if cap_dir is not None else 0.0
+        )
+        # 기대어 기울었거나(4° 초과) 기존 점이 볼록한 상단/뚜껑 쪽(+12mm 이상)으로 치우친 경우 몸통 정면 중심으로 교정
+        if tilt_deg <= 4.0 and drift_toward_cap <= 12.0 and float(p_base[2] - body_center[2]) <= 12.0:
+            return None
+        try:
+            t_cam2base = np.linalg.inv(t_base2cam)
+        except np.linalg.LinAlgError:
+            return None
+        p_cam = t_cam2base @ np.array([body_center[0], body_center[1], body_center[2], 1.0], dtype=np.float64)
+        if not np.isfinite(p_cam).all() or p_cam[2] <= 100.0:
+            return None
+        return {
+            'p_base': body_center.astype(np.float64),
+            'u': float(fx * p_cam[0] / p_cam[2] + cx),
+            'v': float(fy * p_cam[1] / p_cam[2] + cy),
+            'depth_mm': float(p_cam[2]),
+            'normal': [float(body_normal[0]), float(body_normal[1]), float(body_normal[2])],
+            'tilt_deg': round(tilt_deg, 1),
+        }
 
     @staticmethod
     def _extract_inbound_top_layer_3d(
@@ -1941,7 +2484,7 @@ class PerceptionNode(Node):
                 pale_seed = float(np.mean((seed_px[:, 1] < 85) & (seed_px[:, 2] > 120)))
                 blue_seed = float(np.mean((seed_px[:, 0] >= 95) & (seed_px[:, 0] <= 135) & (seed_px[:, 1] > 95)))
                 seed_is_pepero_back = pale_seed >= 0.35 and blue_seed <= 0.20
-            if short_mm >= 122.0 and z_p92 >= -60.0:
+            if short_mm >= 122.0 and z_p92 >= -54.0:
                 h_r, s_r, v_r = roi_hsv[:, :, 0], roi_hsv[:, :, 1], roi_hsv[:, :, 2]
                 is_blue = (h_r >= 95) & (h_r <= 135) & (s_r > 70)
                 is_warm = ((h_r <= 35) | (h_r >= 150)) & (s_r > 45)
@@ -1963,8 +2506,8 @@ class PerceptionNode(Node):
                 if (
                     pep_res is not None
                     and 65.0 <= pep_res[4] <= 118.0
-                    and 120.0 <= pep_res[5] <= 195.0
-                    and (pep_res[5] / max(pep_res[4], 1.0)) >= 1.32
+                    and 142.0 <= pep_res[5] <= 195.0
+                    and (pep_res[5] / max(pep_res[4], 1.0)) >= 1.45
                 ):
                     cnt_top, seed_mask, cc_pts, rect_b, short_mm, long_mm = pep_res
                     is_elongated_box_seed = True
@@ -2017,7 +2560,7 @@ class PerceptionNode(Node):
                 if normal[2] < 0.0:
                     normal = -normal
             plane_mad = float(np.median(np.abs((cc_pts - p0) @ normal)))
-            if normal[2] >= 0.85 and plane_mad <= 4.5:
+            if normal[2] >= 0.55 and plane_mad <= 4.5:
                 plane_normal = normal
                 plane_p0 = p0
                 tilt_deg = float(np.rad2deg(np.arccos(np.clip(normal[2], -1.0, 1.0))))
@@ -2092,7 +2635,7 @@ class PerceptionNode(Node):
                     normal = vh[-1]
                     if normal[2] < 0.0:
                         normal = -normal
-                    if normal[2] >= 0.85:
+                    if normal[2] >= 0.55:
                         plane_normal = normal
                         plane_p0 = p0
                         tilt_deg = float(np.rad2deg(np.arccos(np.clip(normal[2], -1.0, 1.0))))
@@ -2221,6 +2764,7 @@ class PerceptionNode(Node):
             'dims_mm': [short_mm, long_mm],
             'tilt_deg': round(tilt_deg, 1),
             'roll_dz_mm': round(roll_dz, 1),
+            'plane_normal': plane_normal.tolist() if plane_normal is not None else None,
             'rotated_wh_px': [float(min(rwi, rhi)), float(max(rwi, rhi))],
             'box_pts_img': box_pts_img,
             'contour_pts_img': cnt_img.reshape(-1, 2).astype(np.float64),
@@ -2294,6 +2838,7 @@ class PerceptionNode(Node):
         debug_canvas: np.ndarray | None = None,
         out_meta: dict | None = None,
         preferred_major_angle_deg: float | None = None,
+        bottle_shift_mm: float = 28.0,
     ) -> tuple[float, float, float]:
         """상자 바닥 배경과의 색차(LAB) 또는 기울기 보정 깊이로 상품 외곽 볼록껍질(convexHull)의 중심과 파지 각도를 계산한다.
 
@@ -2447,15 +2992,33 @@ class PerceptionNode(Node):
         if bottle_fx is not None:
             rad = np.deg2rad(major_angle)
             dx, dy = np.cos(rad), np.sin(rad)
-            if feat_sign != 0:
-                if feat_sign < 0:
-                    dx, dy = -dx, -dy
-                    major_angle += 180.0
-                shift_px = 28.0 * bottle_fx / depth_mm
-                u_ref += shift_px * dx
-                v_ref += shift_px * dy
+            long_mm = max(rw, rh) * depth_mm / bottle_fx if (depth_mm > 0 and bottle_fx > 0) else 0.0
+
+            def _apply_bottle_shift(orient_sign: float) -> tuple[float, float, float]:
+                nonlocal dx, dy, major_angle
+                u_out, v_out = u_ref, v_ref
+                if orient_sign:
+                    if orient_sign < 0:
+                        dx, dy = -dx, -dy
+                        major_angle += 180.0
+                    target_shift = float(bottle_shift_mm)
+                    shift_mm = target_shift
+                    if mode == 'bottle' and depth_mm > 0 and bottle_fx > 0 and long_mm > 0:
+                        # 뚜껑·목(curved dark shoulder) 깊이 누락으로 실루엣이 라벨 하단만 감쌀 때,
+                        # 이미 (u0, v0)에서 바닥 쪽으로 치우친 양과 세그먼트 물리 길이(208mm 기준)를 반영해
+                        # 바닥 치우침이 이중 가산되어 병 밑단 오목한 끝부분으로 밀리는 현상을 막는다.
+                        already_mm = ((u_out - u0) * dx + (v_out - v0) * dy) * depth_mm / bottle_fx
+                        by_len_mm = max(0.0, min(target_shift, 0.5 * long_mm - (104.0 - target_shift)))
+                        by_center_mm = max(min(-12.0, target_shift - 70.0), min(target_shift, target_shift - already_mm))
+                        shift_mm = min(by_len_mm, by_center_mm)
+                    shift_px = shift_mm * bottle_fx / depth_mm
+                    u_out += shift_px * dx
+                    v_out += shift_px * dy
                 rz = round(normalize_rz_360_deg(major_angle + 90.0), 2)
-                return u_ref, v_ref, 180.0 if rz == -180.0 else rz
+                return u_out, v_out, 180.0 if rz == -180.0 else rz
+
+            if feat_sign != 0:
+                return _apply_bottle_shift(feat_sign)
             silhouette = np.zeros_like(fg)
             cv2.drawContours(silhouette, [largest], -1, 255, cv2.FILLED)
             ys, xs = np.nonzero(silhouette)
@@ -2499,15 +3062,7 @@ class PerceptionNode(Node):
                         pos_width = np.percentile(pos_perp, 90) - np.percentile(pos_perp, 10)
                         neg_width = np.percentile(neg_perp, 90) - np.percentile(neg_perp, 10)
                         balance = pos_width - neg_width
-            if balance:
-                if balance < 0:
-                    dx, dy = -dx, -dy
-                    major_angle += 180.0
-                shift_px = 28.0 * bottle_fx / depth_mm
-                u_ref += shift_px * dx
-                v_ref += shift_px * dy
-            rz = round(normalize_rz_360_deg(major_angle + 90.0), 2)
-            return u_ref, v_ref, 180.0 if rz == -180.0 else rz
+            return _apply_bottle_shift(balance)
         if mode in ('postick', 'pepero'):
             if feat_sign != 0:
                 rad = np.deg2rad(major_angle)

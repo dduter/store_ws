@@ -918,8 +918,8 @@ def test_flip_zone_never_sends_reorient_when_skewed_over_30_deg() -> None:
     ])
     # Flip Zone에서 계속 87.4°로 남는 최악 상황: 3회까지 재정렬만 시도하고 INVALID_POSE reorient는 호출하지 않는다.
     flip_item = {
-        "track_id": "fz_p", "product_name": "포스틱", "yolo_class": "postick_front",
-        "is_backside": False, "status": "Normal",
+        "track_id": "fz_p", "product_name": "포스틱", "yolo_class": "product_back",
+        "is_backside": True, "status": "NeedsReorientation",
         "pose_3d_base": [219.8, -113.3, 51.6, 87.4],
     }
 
@@ -942,3 +942,190 @@ def test_flip_zone_never_sends_reorient_when_skewed_over_30_deg() -> None:
     assert "±30°" in trace.message
     assert not any(step.action_type == "reorient" for step in trace.executed_actions)
     assert sum(step.action_type == "pick_place" for step in trace.executed_actions) == 4  # inbound + recenter 3회
+
+
+def test_orchestrator_boot_global_scan_runs_once_when_ready():
+    import threading
+    from types import SimpleNamespace
+    from store_llm_agent.core.mode_fsm import ModeFSM
+    from store_llm_agent.nodes.orchestrator import OrchestratorNode
+
+    executed = []
+    timer_cancelled = []
+    node = SimpleNamespace(
+        _auto_global_scan_on_boot=True,
+        _auto_global_scan_delay_sec=0.0,
+        _boot_scan_started=False,
+        _boot_scan_done=False,
+        _world_snapshot_seen=False,
+        _boot_scan_timer=SimpleNamespace(cancel=lambda: timer_cancelled.append(True)),
+        _emergency_stopped=False,
+        _fsm=ModeFSM(),
+        _cmd_lock=threading.Lock(),
+        _scan_client=SimpleNamespace(service_is_ready=lambda: False),
+        _robot_client=SimpleNamespace(server_is_ready=lambda: False),
+        _call_execute_robot_task=lambda step: (executed.append(step.action_type), (True, "OK"))[1],
+        _publish_ui_snapshot=lambda: None,
+        get_logger=lambda: SimpleNamespace(info=lambda _m: None, warning=lambda _m: None),
+    )
+
+    # 1) 서비스/액션 미준비 상태에서는 실행하지 않음
+    OrchestratorNode._check_boot_global_scan(node)
+    assert not node._boot_scan_started and not executed
+
+    # 2) 준비 완료 시 1회 전체 스캔(home -> scan_global_pose -> home) 실행
+    node._scan_client = SimpleNamespace(service_is_ready=lambda: True)
+    node._robot_client = SimpleNamespace(server_is_ready=lambda: True)
+    node._boot_scan_started = True
+    OrchestratorNode._run_boot_global_scan(node)
+    assert executed == ["home", "scan_global_pose", "home"]
+    assert node._boot_scan_done is True
+
+    # 3) 이미 완료되었거나 스냅샷 수신 후에는 재실행하지 않음
+    node._boot_scan_started = False
+    OrchestratorNode._check_boot_global_scan(node)
+    assert executed == ["home", "scan_global_pose", "home"]
+    assert timer_cancelled == [True]
+
+
+def test_flip_zone_follows_scan_front_without_forced_reorient() -> None:
+    from store_llm_agent.core.pipeline_engine import load_flip_zone
+
+    kg = KGManager()
+    kg.load_initial_graph(TTL_PATH, CATALOG_PATH, zones_yaml=ZONES_PATH)
+    fsm = ModeFSM()
+    fsm.set_employee_mode(True)
+    tiers = load_display_tiers(ZONES_PATH)
+    domain = ActionDomain(
+        display_tiers=tiers,
+        buffer_slots=load_buffer_slots(ZONES_PATH),
+        zone_bounds=load_zone_bounds(ZONES_PATH),
+        flip_zone=load_flip_zone(ZONES_PATH),
+    )
+    in_scans = iter([
+        [{
+            "track_id": "p_in", "product_name": "아몬드 빼빼로", "yolo_class": "product_back",
+            "robot_product_key": "pepero_almond", "is_backside": True, "status": "NeedsReorientation",
+            "depth_layer": 1, "pose_3d_base": [295.8, -480.4, 12.3, 64.0],
+        }],
+        [],
+    ])
+    flip_item = {
+        "track_id": "fz_front", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front",
+        "is_backside": False, "status": "Normal",
+        "pose_3d_base": [275.0, 0.5, 25.0, -2.0],
+    }
+
+    def scan(zone, _run_vlm):
+        if zone == "inbound":
+            return True, "OK", next(in_scans, []), _containers_ok()
+        if zone == "flip_zone":
+            return True, "OK", [dict(flip_item)], _containers_ok()
+        return True, "OK", [dict(flip_item, pose_3d_base=list(tiers["tier_3"][0]))], _containers_ok()
+
+    engine = StorePipelineEngine(
+        kg_manager=kg, mode_fsm=fsm,
+        llm_parser=_make_mock_parser(OrderConditions(intent="inbound", raw_text="입고 정리해줘")),
+        task_formalizer=_make_mock_formalizer([
+            TaskSpec(intent="inbound", subgoals=[Subgoal(goal_type="on_tier_slot", track_id="p_in", target="tier_3_0")]),
+            TaskSpec(intent="inbound", subgoals=[]),
+        ]),
+        action_domain=domain, symbolic_planner=SymbolicPlanner(),
+        scan_fn=scan, execute_action_fn=lambda _s: (True, "OK"), display_tiers=tiers,
+    )
+    trace = engine.handle_command("입고 정리해줘", source="text")
+    assert trace.success, trace.message
+    assert not any(step.action_type == "reorient" for step in trace.executed_actions)
+    places = [step for step in trace.executed_actions if step.action_type == "pick_place"]
+    assert len(places) == 2
+    assert places[1].dest_pose == list(tiers["tier_3"][0])
+
+
+def test_global_scan_updates_ontology_so_inbound_avoids_occupied_shelf_slots() -> None:
+    from types import SimpleNamespace
+    from store_llm_agent.core.pipeline_engine import load_flip_zone
+    from store_llm_agent.nodes.orchestrator import OrchestratorNode
+
+    kg = KGManager()
+    kg.load_initial_graph(TTL_PATH, CATALOG_PATH, zones_yaml=ZONES_PATH)
+    fsm = ModeFSM()
+    fsm.set_employee_mode(True)
+    tiers = load_display_tiers(ZONES_PATH)
+    domain = ActionDomain(
+        display_tiers=tiers,
+        buffer_slots=load_buffer_slots(ZONES_PATH),
+        zone_bounds=load_zone_bounds(ZONES_PATH),
+        flip_zone=load_flip_zone(ZONES_PATH),
+    )
+
+    # 부팅 전체 스캔(scan_global_pose -> global_cached) 시 tier_3_0에 기존 아몬드 빼빼로가 이미 놓여 있었음을 온톨로지에 반영한다.
+    global_products = [
+        {
+            "track_id": "global_0", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front",
+            "is_backside": False, "status": "Normal", "depth_layer": 1,
+            "pose_3d_base": list(tiers["tier_3"][0]),
+        },
+    ]
+    inbound_scans = iter([
+        [{
+            "track_id": "in_new", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front",
+            "is_backside": False, "status": "Normal", "depth_layer": 1,
+            "pose_3d_base": [295.0, -480.0, 12.0, 0.0],
+        }],
+        [],
+    ])
+
+    def scan_fn(zone, _run_vlm):
+        if zone == "global_cached":
+            return True, "OK", global_products, _containers_ok()
+        if zone == "inbound":
+            return True, "OK", next(inbound_scans, []), _containers_ok()
+        return True, "OK", global_products, _containers_ok()
+
+    engine = StorePipelineEngine(
+        kg_manager=kg, mode_fsm=fsm,
+        llm_parser=_make_mock_parser(OrderConditions(intent="inbound", raw_text="입고 정리해줘")),
+        task_formalizer=_make_mock_formalizer([]),
+        action_domain=domain, symbolic_planner=SymbolicPlanner(),
+        scan_fn=scan_fn, execute_action_fn=lambda _s: (True, "OK"), display_tiers=tiers,
+    )
+    orch = SimpleNamespace(
+        _engine=engine,
+        _call_scan_workspace=scan_fn,
+        _publish_ui_snapshot=lambda: None,
+        get_logger=lambda: SimpleNamespace(info=lambda _m: None, warning=lambda _m: None),
+    )
+
+    assert not kg.has_observed_display()
+    assert OrchestratorNode._sync_ontology_from_global_scan(orch) is True
+    assert kg.has_observed_display()
+
+    # 이어진 입고 정리에서는 기존 tier_3_0 점유를 보존하고 빈 슬롯 tier_3_1로 배치한다.
+    snap_before = kg.get_world_state_snapshot(display_tiers=tiers)
+    ws_before = domain.build_world_state(snap_before)
+    assert "tier_3_0" in ws_before.occupied_slots
+
+    kg.sync_from_scan([{
+        "track_id": "in_new", "product_name": "아몬드 빼빼로", "yolo_class": "pepero_almond_front",
+        "is_backside": False, "status": "Normal", "depth_layer": 1,
+        "pose_3d_base": [295.0, -480.0, 12.0, 0.0],
+        "approach_vec": [0.0, -0.643, -0.766],
+    }], _containers_ok(), observed_zone="inbound")
+    ws_after_inbound = domain.build_world_state(kg.get_world_state_snapshot(display_tiers=tiers))
+    assert "tier_3_0" in ws_after_inbound.occupied_slots
+    in_prod = ws_after_inbound.get_product("in_new")
+    assert in_prod is not None
+    assert in_prod.approach_vec == (0.0, -0.643, -0.766)
+    chosen_slot = engine._resolve_flip_target_slot(
+        in_prod, snap_before["catalog"], OrderConditions(intent="inbound", raw_text="입고 정리해줘"),
+        None, ws_after_inbound,
+    )
+    assert chosen_slot == "tier_3_1"
+    plan = SymbolicPlanner().plan(
+        ws_after_inbound,
+        TaskSpec(intent="inbound", subgoals=[Subgoal(goal_type="on_tier_slot", track_id="in_new", target=chosen_slot)]),
+        domain,
+    )
+    pick_steps = [a for a in plan.actions if a.action_type == "pick_place"]
+    assert [a.dest_pose for a in pick_steps] == [list(tiers["tier_3"][1])]
+    assert pick_steps[0].approach_vec == [0.0, -0.643, -0.766]

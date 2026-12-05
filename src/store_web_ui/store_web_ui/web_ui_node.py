@@ -84,6 +84,7 @@ class WebUiNode(Node):
             (String, "/store/yolo_detections", self._on_yolo_detections, 10),
             (String, "/store/vlm_inspection_debug", self._on_vlm_debug, 10),
             (String, "/store/vision/grasp_3d_markers", lambda msg: self._pointcloud.update_markers(msg.data), 10),
+            (String, "/store/world_3d_snapshot", lambda msg: self._pointcloud.update_scanned_world(msg.data), override_qos),
             (NodeHealth, "/store/node_health", self._on_health, 10),
             (String, "/store/mode/state", lambda msg: self._state.set_mode(msg.data), 10),
             (Bool, "/store/mode/remote_override",

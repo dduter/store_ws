@@ -458,7 +458,10 @@ function speakBrowserFallback(text, force = false) {
   const orchOnline = Boolean(orch && orch.alive && !orch.stale);
   // orchestrator가 실행 중이면 서버 스피커(SpeechTTS)로 음성이 나가므로 중복 재생하지 않는다(테스트 버튼 클릭 시에만 강제 재생).
   if (orchOnline && !force) return;
-  const clean = stripInternalCodes(text);
+  const clean = stripInternalCodes(text)
+    .replace(/\s*\([^()]*\)|\s*（[^（）]*）|\s*\[[^\[\]]*\]|\s*\{[^{}]*\}|\s*【[^【】]*】|\s*〔[^〔〕]*〕/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!clean) return;
   try {
     window.speechSynthesis.cancel();
@@ -1760,76 +1763,96 @@ window.addEventListener("pagehide", () => {
   }
 });
 
-/* --- RViz-style Interactive 3D Point Cloud + Robot + Grasp Marker Viewer (Employee Mode) --- */
+/* --- RViz-style Interactive 3D Point Cloud + Robot + Grasp Marker Viewer (Customer & Employee Modes) --- */
 (() => {
-  const canvas = byId("pointcloud-canvas");
-  if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-
   // 상단 시점: yaw=270°(1.5π)로 격자 가로·세로 축이 정면에서 0° 오차 없이 수평·수직 정렬되도록 설정
   const PRESETS = {
     default: {yaw: 3.82, pitch: 0.48, dist: 1680, target: [310, -170, 45]},
     inbound: {yaw: 4.35, pitch: 0.82, dist: 1020, target: [235, -485, -75]},
     top:     {yaw: Math.PI * 1.5, pitch: 1.45, dist: 1760, target: [330, -145, 0]},
   };
-  const cam = {
-    yaw: PRESETS.default.yaw,
-    pitch: PRESETS.default.pitch,
-    dist: PRESETS.default.dist,
-    target: [...PRESETS.default.target],
-  };
 
-  let pcPoints = null;
-  let pcCount = 0;
-  let pcColors = [];
-  let pcLinks = [];
-  let pcLinkFrames = null;
-  let pcFingerRad = 0.25;
-  let pcTcpAxes = null;
-  let pcMarkers = [];
-  let pcZones = null;
-  let pcLiveDepth = false;
-  let pcDrag = null;
-  let pcDirty = true;
-  let pcFetchBusy = false;
   let robotMeshes = null;
+  const activeViewers = [];
 
   fetch("/static/robot_meshes.json", {cache: "force-cache"})
     .then((r) => (r.ok ? r.json() : null))
     .then((data) => {
       if (data && data.link_0) {
         robotMeshes = data;
-        scheduleRender();
+        for (const v of activeViewers) v.scheduleRender();
       }
     })
     .catch(() => {});
 
-  function applyPreset(name) {
-    const p = PRESETS[name] || PRESETS.default;
-    cam.yaw = p.yaw;
-    cam.pitch = p.pitch;
-    cam.dist = p.dist;
-    cam.target = [...p.target];
-    scheduleRender();
-  }
+  function createPointCloudViewer(config) {
+    const canvas = byId(config.canvasId);
+    if (!canvas) return null;
+    const ctx = canvas.getContext("2d");
 
-  byId("pc-view-default")?.addEventListener("click", () => applyPreset("default"));
-  byId("pc-view-inbound")?.addEventListener("click", () => applyPreset("inbound"));
-  byId("pc-view-top")?.addEventListener("click", () => applyPreset("top"));
-  byId("pc-toggle-restricted")?.addEventListener("click", (ev) => {
-    pcShowRestrictedManual = !pcShowRestrictedManual;
-    ev.currentTarget.setAttribute("aria-pressed", String(pcShowRestrictedManual));
-    scheduleRender();
-  });
+    const cam = {
+      yaw: PRESETS.default.yaw,
+      pitch: PRESETS.default.pitch,
+      dist: PRESETS.default.dist,
+      target: [...PRESETS.default.target],
+    };
 
-  function isViewerVisible() {
-    const adminView = byId("view-admin");
-    const workspace = byId("admin-workspace");
-    const storePane = byId("admin-mode-store");
-    return Boolean(adminView && !adminView.hidden && workspace && !workspace.hidden && storePane && !storePane.hidden);
-  }
+    let pcPoints = null;
+    let pcCount = 0;
+    let pcColors = [];
+    let pcLinks = [];
+    let pcLinkFrames = null;
+    let pcFingerRad = 0.25;
+    let pcTcpAxes = null;
+    let pcMarkers = [];
+    let pcZones = null;
+    let pcLiveDepth = false;
+    let pcPointSource = "none";
+    let pcHasScan = false;
+    let pcScanViews = 0;
+    let pcScanZone = "";
+    let sourceMode = config.defaultSource || "live";
+    let pcDrag = null;
+    let pcDirty = true;
+    let pcFetchBusy = false;
 
-  function decodePointCloud(b64, count) {
+    function applyPreset(name) {
+      const p = PRESETS[name] || PRESETS.default;
+      cam.yaw = p.yaw;
+      cam.pitch = p.pitch;
+      cam.dist = p.dist;
+      cam.target = [...p.target];
+      scheduleRender();
+    }
+
+    byId(config.presetDefaultId)?.addEventListener("click", () => applyPreset("default"));
+    byId(config.presetInboundId)?.addEventListener("click", () => applyPreset("inbound"));
+    byId(config.presetTopId)?.addEventListener("click", () => applyPreset("top"));
+
+    const srcBtn = config.sourceToggleId ? byId(config.sourceToggleId) : null;
+    const syncSourceBtn = () => {
+      if (!srcBtn) return;
+      const scanPreferred = sourceMode === "scan" || sourceMode === "auto";
+      srcBtn.classList.toggle("primary", scanPreferred);
+      srcBtn.setAttribute("aria-pressed", String(scanPreferred));
+      srcBtn.textContent = sourceMode === "live" ? "실시간 Depth" : "스캔 3D 우선";
+    };
+    syncSourceBtn();
+    srcBtn?.addEventListener("click", () => {
+      sourceMode = sourceMode === "live" ? "auto" : "live";
+      syncSourceBtn();
+      pollPointCloud();
+    });
+
+    if (config.restrictedToggleId) {
+      byId(config.restrictedToggleId)?.addEventListener("click", (ev) => {
+        pcShowRestrictedManual = !pcShowRestrictedManual;
+        ev.currentTarget.setAttribute("aria-pressed", String(pcShowRestrictedManual));
+        scheduleRender();
+      });
+    }
+
+    function decodePointCloud(b64, count) {
     if (!b64 || !count) {
       pcPoints = null;
       pcColors = [];
@@ -1941,20 +1964,6 @@ window.addEventListener("pagehide", () => {
     ];
   }
 
-  function orientedBoxCorners(cx, cy, zTop, wMm, lMm, hMm, rzDeg) {
-    // base_rz는 단축(그리퍼 개폐) 방향 각도
-    const rad = (rzDeg * Math.PI) / 180.0;
-    const c = Math.cos(rad), s = Math.sin(rad);
-    const hw = wMm * 0.5, hl = lMm * 0.5;
-    const z0 = zTop - hMm, z1 = zTop;
-    const local = [[-hw, -hl], [hw, -hl], [hw, hl], [-hw, hl]];
-    const xy = local.map(([lx, ly]) => [cx + lx * c - ly * s, cy + lx * s + ly * c]);
-    return [
-      [xy[0][0], xy[0][1], z0], [xy[1][0], xy[1][1], z0], [xy[2][0], xy[2][1], z0], [xy[3][0], xy[3][1], z0],
-      [xy[0][0], xy[0][1], z1], [xy[1][0], xy[1][1], z1], [xy[2][0], xy[2][1], z1], [xy[3][0], xy[3][1], z1],
-    ];
-  }
-
   function renderPointCloudScene() {
     pcDirty = false;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -1985,8 +1994,8 @@ window.addEventListener("pagehide", () => {
     drawLine3D([0, 0, 0], [0, 0, 95], basis, cw, ch, focal, "#3b82f6", 2 * dpr);
 
     // 1.5) 원격 모드 로봇팔 진입금지(맵 밖 · 2/3단 진열대 · 입고/폐기 · 본체 반경) 반투명 빨간색 음영 표시
-    const showRestricted = Boolean(remoteEnabled || pcShowRestrictedManual);
-    const rsBtn = byId("pc-toggle-restricted");
+    const showRestricted = Boolean(config.showRestricted && (remoteEnabled || pcShowRestrictedManual));
+    const rsBtn = config.restrictedToggleId ? byId(config.restrictedToggleId) : null;
     if (rsBtn) rsBtn.classList.toggle("primary", showRestricted);
     if (showRestricted) {
       const rs = pcZones?.remote_safety || {
@@ -2095,7 +2104,7 @@ window.addEventListener("pagehide", () => {
 
     const shelves = pcZones?.shelves || [
       {name: "1단 진열대", x_range: [350, 505], y_range: [-250, 90], z_range: [-8, 0]},
-      {name: "2단 진열대", x_range: [505, 705], y_range: [-215, 90], z_range: [102, 110]},
+      {name: "2단 진열대", x_range: [505, 705], y_range: [-215, 90], z_range: [97, 105]},
       {name: "3단 진열대", x_range: [450, 705], y_range: [115, 255], z_range: [166, 175]},
     ];
     for (const sh of shelves) {
@@ -2141,15 +2150,11 @@ window.addEventListener("pagehide", () => {
       }
     }
 
-    // 4) 3D 검출 상품 바운딩 박스 & 그리퍼 파지 마커 (Grasp3DMarkers)
+    // 4) 3D 검출 상품 그리퍼 파지 마커 & 라벨 (탐지 물품 직육면체는 포인트클라우드 가독성을 위해 비표시)
     ctx.font = `600 ${Math.round(11 * dpr)}px system-ui, sans-serif`;
     for (const m of pcMarkers) {
       const [mx, my, mz, mrz] = m.pose_mm;
-      const [mw, ml, mh] = m.dims_mm;
-      const stroke = m.is_backside ? "#fbbf24" : "#34d399";
-      const fill = m.is_backside ? "rgba(251, 191, 36, 0.18)" : "rgba(52, 211, 153, 0.20)";
-      const corners = orientedBoxCorners(mx, my, mz, mw, ml, mh, mrz);
-      drawBoxWireframe(corners, basis, cw, ch, focal, stroke, fill, 1.6 * dpr);
+      const mw = (m.dims_mm && m.dims_mm[0]) || 80.0;
 
       // 3D 파지축 및 그리퍼 핑거 마커 (주황/빨강)
       const gx = m.grasp_point_mm ? m.grasp_point_mm[0] : mx;
@@ -2309,10 +2314,21 @@ window.addEventListener("pagehide", () => {
 
     if (!pcLiveDepth) {
       ctx.fillStyle = "rgba(15, 23, 42, 0.65)";
-      ctx.fillRect(12 * dpr, 12 * dpr, 255 * dpr, 26 * dpr);
+      ctx.fillRect(12 * dpr, 12 * dpr, 285 * dpr, 26 * dpr);
       ctx.fillStyle = "#cbd5e1";
       ctx.font = `500 ${Math.round(12 * dpr)}px system-ui, sans-serif`;
-      ctx.fillText("RealSense Depth 프레임 대기 중 (3D 로봇/구역 표시)", 20 * dpr, 29 * dpr);
+      const waitMsg = sourceMode === "live"
+        ? "RealSense Depth 프레임 대기 중 (3D 로봇/구역 표시)"
+        : "3D 스캔 포인트 클라우드 대기 중 (3D 로봇/구역 표시)";
+      ctx.fillText(waitMsg, 20 * dpr, 29 * dpr);
+    } else if (pcPointSource === "scan") {
+      ctx.fillStyle = "rgba(15, 23, 42, 0.68)";
+      ctx.fillRect(12 * dpr, 12 * dpr, 240 * dpr, 24 * dpr);
+      ctx.fillStyle = "#6ee7b7";
+      ctx.font = `600 ${Math.round(11.5 * dpr)}px system-ui, sans-serif`;
+      const zoneTxt = pcScanZone || "workspace";
+      const viewTxt = pcScanViews > 0 ? ` · ${pcScanViews}뷰` : "";
+      ctx.fillText(`스캔 3D (${zoneTxt}${viewTxt})`, 20 * dpr, 28 * dpr);
     }
   }
 
@@ -2363,13 +2379,17 @@ window.addEventListener("pagehide", () => {
   window.addEventListener("resize", scheduleRender);
 
   async function pollPointCloud() {
-    if (!isViewerVisible() || pcFetchBusy) return;
+    if (!config.isVisible() || pcFetchBusy) return;
     pcFetchBusy = true;
     try {
-      const res = await fetch("/api/pointcloud", {cache: "no-store"});
+      const res = await fetch(`/api/pointcloud?source=${encodeURIComponent(sourceMode)}`, {cache: "no-store"});
       if (res.ok) {
         const data = await res.json();
         pcLiveDepth = Boolean(data.live_depth);
+        pcPointSource = data.point_source || (pcLiveDepth ? "live" : "none");
+        pcHasScan = Boolean(data.has_scan);
+        pcScanViews = Number(data.scan_views || 0);
+        pcScanZone = String(data.scan_zone || "");
         pcLinks = Array.isArray(data.links_mm) ? data.links_mm : [];
         pcLinkFrames = Array.isArray(data.link_frames) ? data.link_frames : null;
         if (typeof data.finger_rad === "number") pcFingerRad = data.finger_rad;
@@ -2378,14 +2398,15 @@ window.addEventListener("pagehide", () => {
         pcZones = data.zones || pcZones;
         decodePointCloud(data.pts_b64, data.count || 0);
         if (pcLiveDepth) {
-          setBadge("pointcloud-status", `${(data.count || 0).toLocaleString()} pts`, "ok");
+          const prefix = pcPointSource === "scan" ? "스캔 " : "";
+          setBadge(config.statusId, `${prefix}${(data.count || 0).toLocaleString()} pts`, "ok");
         } else {
-          setBadge("pointcloud-status", "Depth 대기", "warn");
+          setBadge(config.statusId, sourceMode === "live" ? "Depth 대기" : "스캔 대기", "warn");
         }
         scheduleRender();
       }
     } catch {
-      setBadge("pointcloud-status", "연결 대기", "");
+      setBadge(config.statusId, "연결 대기", "");
     } finally {
       pcFetchBusy = false;
     }
@@ -2393,6 +2414,43 @@ window.addEventListener("pagehide", () => {
 
   setInterval(pollPointCloud, 260);
   requestAnimationFrame(renderPointCloudScene);
+  return {scheduleRender, pollPointCloud};
+  }
+
+  const employeeViewer = createPointCloudViewer({
+    canvasId: "pointcloud-canvas",
+    statusId: "pointcloud-status",
+    presetDefaultId: "pc-view-default",
+    presetInboundId: "pc-view-inbound",
+    presetTopId: "pc-view-top",
+    sourceToggleId: "pc-toggle-source",
+    restrictedToggleId: "pc-toggle-restricted",
+    defaultSource: "live",
+    showRestricted: true,
+    isVisible: () => {
+      const adminView = byId("view-admin");
+      const workspace = byId("admin-workspace");
+      const storePane = byId("admin-mode-store");
+      return Boolean(adminView && !adminView.hidden && workspace && !workspace.hidden && storePane && !storePane.hidden);
+    },
+  });
+  if (employeeViewer) activeViewers.push(employeeViewer);
+
+  const customerViewer = createPointCloudViewer({
+    canvasId: "customer-pointcloud-canvas",
+    statusId: "customer-pointcloud-status",
+    presetDefaultId: "cust-pc-view-default",
+    presetInboundId: "cust-pc-view-inbound",
+    presetTopId: "cust-pc-view-top",
+    sourceToggleId: "cust-pc-toggle-source",
+    defaultSource: "auto",
+    showRestricted: false,
+    isVisible: () => {
+      const custView = byId("view-customer");
+      return Boolean(custView && !custView.hidden);
+    },
+  });
+  if (customerViewer) activeViewers.push(customerViewer);
 })();
 
 connect();

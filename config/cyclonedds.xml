@@ -4,13 +4,19 @@
             xsi:schemaLocation="https://cdds.io/config https://raw.githubusercontent.com/eclipse-cyclonedds/cyclonedds/master/etc/cyclonedds.xsd">
   <Domain id="any">
     <General>
-      <AllowMulticast>true</AllowMulticast>
+      <!-- 로컬 PC 전용 테스트 설정 (외부 네트워크 사용 시 아래 주석 참고) -->
+      <Interfaces>
+        <NetworkInterface name="lo"/>
+      </Interfaces>
+      <AllowMulticast>false</AllowMulticast>
     </General>
     <Discovery>
       <Peers>
         <Peer address="127.0.0.1"/>
+        <!-- 다중 PC 통신 시 복원:
         <Peer address="172.24.1.204"/>
         <Peer address="172.24.2.132"/>
+        -->
       </Peers>
     </Discovery>
     <Internal>

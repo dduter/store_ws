@@ -358,9 +358,9 @@ def test_perception_node_scan_split_stages():
 
 
 @pytest.mark.parametrize(('key', 'canonical', 'category', 'width'), [
-    ('pepero_almond_front', 'pepero_almond_front', 'paper_box', 76.0),
-    ('pepero', 'pepero_almond_front', 'paper_box', 76.0),
-    ('PEPERO', 'pepero_almond_front', 'paper_box', 76.0),
+    ('pepero_almond_front', 'pepero_almond_front', 'paper_box', 84.0),
+    ('pepero', 'pepero_almond_front', 'paper_box', 84.0),
+    ('PEPERO', 'pepero_almond_front', 'paper_box', 84.0),
     ('postick_front', 'postick_front', 'snack_bag', 0.0),
     ('drink_front', 'drink_front', 'bottle', 20.0),
     ('product_back', 'product_back', 'product_back', 40.0),
@@ -395,7 +395,7 @@ def test_real_workspace_zones():
     )
     assert load_default_containers(zones) == [
         dict(container_type='checkout', drop_pose_base=[-69.8, -477.4, -40.0], valid=True, confidence=1.0),
-        dict(container_type='disposal', drop_pose_base=[520.0, -430.0, -10.0], valid=True, confidence=1.0),
+        dict(container_type='disposal', drop_pose_base=[560.0, -430.0, -10.0], valid=True, confidence=1.0),
     ]
 
 
@@ -512,7 +512,7 @@ def test_on_yolo_stores_detections_without_vest_estop(name, confidence):
     assert node._latest_detections == detections
 
 @pytest.mark.parametrize('zone, name, bbox, backside, expected, width', [
-    ('all', 'product_back', [10, 10, 98, 172], True, 'pepero_almond', 76.0),
+    ('all', 'product_back', [10, 10, 98, 172], True, 'pepero_almond', 84.0),
     ('all', 'unknown', [10, 10, 190, 245], True, 'postick', 0.0),
     ('all', 'product_back', [10, 10, 73, 218], True, 'drink_lying', 0.0),
     ('all', 'product_back', [10, 10, 40, 110], True, 'product_back', 40.0),
@@ -610,7 +610,10 @@ def test_scan_uses_fresh_matched_depth_and_scan_pose(zone, yolo_class, mode):
         args, kwargs = refine.call_args
         np.testing.assert_array_equal(args[0], matched_depth)
         assert args[1:] == (bbox, 500.0, 5.0, 5.0, 0.0)
-        assert kwargs == {'color': None, 'mode': mode, 'fx': 500.0, 'out_meta': {}}
+        expected_kwargs = {'color': None, 'mode': mode, 'fx': 500.0, 'out_meta': {}}
+        if zone in ('inbound', 'inbound_trial') and mode == 'bottle':
+            expected_kwargs['bottle_shift_mm'] = 0.0
+        assert kwargs == expected_kwargs
 
 
 @pytest.mark.parametrize('body_on_right', [True, False])
@@ -685,6 +688,46 @@ def test_inbound_bottle_color_overrides_misleading_depth_width(body_on_right, re
     assert yaw == 90.0 * direction
     assert u - depth_u == pytest.approx(56.0 * direction)
     assert v - depth_v == pytest.approx(0.0)
+
+
+def test_bottle_mode_avoids_double_shift_when_neck_depth_missing():
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    # 전체 병 bbox(50..258px -> 208mm @ depth=500, fx=500) 중 하단 라벨(130..258px -> 128mm)만 깊이가 잡힌 경우:
+    # u0, v0 = (60, 154)에서 바닥(+Y) 방향 총 오프셋이 ~28mm 이내로 유지되어야 하며,
+    # 라벨 중심(194)에서 추가로 +28mm 밀려 밑단 끝(222)까지 치우치지 않아야 한다.
+    depth = np.full((300, 120), 550.0, dtype=np.float32)
+    depth[130:258, 35:85] = 500.0
+    u, v, yaw = PerceptionNode._refine_pose_from_depth_silhouette(
+        depth, [30, 50, 90, 258], 500.0, 60.0, 154.0, 0.0,
+        mode='bottle', fx=500.0, preferred_major_angle_deg=90.0,
+    )
+    assert u == pytest.approx(60.0, abs=1.5)
+    assert 170.0 <= v <= 190.0  # 기존 222px(밑단)이 아니라 사각 몸통 중앙(~182px) 부근
+    assert abs(yaw) == pytest.approx(180.0)
+
+    # 반대로 208mm 전체 실루엣이 온전히 잡힌 경우에는 중심에서 +28mm 이동을 그대로 유지한다.
+    full_depth = np.full((300, 120), 550.0, dtype=np.float32)
+    full_depth[50:258, 35:85] = 500.0
+    _, v_full, _ = PerceptionNode._refine_pose_from_depth_silhouette(
+        full_depth, [30, 50, 90, 258], 500.0, 60.0, 154.0, 0.0,
+        mode='bottle', fx=500.0, preferred_major_angle_deg=90.0,
+    )
+    assert v_full == pytest.approx(154.0 + 28.0, abs=1.5)
+
+    # 입고박스 전용 bottle_shift_mm=0.0 설정 시 뚜껑 방향으로 ~2cm 더 이동해 병 정중앙을 파지한다(완전/부분 실루엣 모두 동일).
+    _, v_inbound_full, _ = PerceptionNode._refine_pose_from_depth_silhouette(
+        full_depth, [30, 50, 90, 258], 500.0, 60.0, 154.0, 0.0,
+        mode='bottle', fx=500.0, preferred_major_angle_deg=90.0, bottle_shift_mm=0.0,
+    )
+    assert v_inbound_full == pytest.approx(154.0, abs=1.5)
+
+    _, v_inbound_partial, _ = PerceptionNode._refine_pose_from_depth_silhouette(
+        depth, [30, 50, 90, 258], 500.0, 60.0, 154.0, 0.0,
+        mode='bottle', fx=500.0, preferred_major_angle_deg=90.0, bottle_shift_mm=0.0,
+    )
+    assert 150.0 <= v_inbound_partial <= 158.0
+    assert v_inbound_partial < v - 15.0
 
 
 @pytest.mark.parametrize('bottom_on_right', [True, False])
@@ -1394,3 +1437,190 @@ def test_elevated_postick_uses_individual_corner_planes_and_neighbor_clearance()
     )
     assert canonical is not None
     np.testing.assert_allclose(canonical[:3], [*expected_xy[0], corners[0, 2]], atol=0.2)
+
+
+def test_inbound_stacked_diagonal_drink_front_classified_as_drink_lying():
+    from threading import Lock
+    from unittest.mock import Mock
+
+    from store_interfaces.srv import ScanWorkspace
+
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    # 2단 적층 대각선 누운 토마토주스(정축 bbox 120x150은 정사각에 가깝지만 Z=-1mm < +35mm)는 drink_lying으로 판별한다.
+    base_to_gripper = np.eye(4)
+    base_to_gripper[2, 3] = -501.0
+    matched_depth = np.full((240, 240), 500)
+    node = SimpleNamespace(
+        _lock=Lock(),
+        _latest_color=None,
+        _latest_depth=matched_depth,
+        _latest_detections=[{
+            'class_name': 'drink_front',
+            'bbox_px': [40, 40, 160, 190],
+            'is_backside': False,
+        }],
+        _intrinsics=(500.0, 500.0, 120.0, 120.0),
+        _has_camera_info=True,
+        _containers=[],
+        _catalog=load_catalog_index(CONFIG / 'products_catalog.yaml'),
+        _layer_gap_mm=25.0,
+        _t_gripper2camera=np.eye(4),
+        _detection_stamp_ns=200,
+        _depth_frames=[(200, matched_depth)],
+        _frame_ready=SimpleNamespace(wait_for=lambda predicate, timeout: predicate()),
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=100)),
+        _pose_client=None,
+        _scan_transform=base_to_gripper,
+        _base_to_gripper=lambda zone: base_to_gripper,
+        _refine_pose_from_depth_silhouette=Mock(side_effect=lambda *_a, out_meta=None, **_kw: (
+            out_meta.update({'rotated_wh_px': [63.0, 140.0]}) if out_meta is not None else None,
+            (100.0, 115.0, 21.6),
+        )[1]),
+    )
+    res = PerceptionNode.handle_scan(node, ScanWorkspace.Request(zone='inbound'), ScanWorkspace.Response())
+    assert res.success
+    product, = res.products
+    assert product.product_name == 'drink_lying'
+    assert product.yolo_class == 'drink_front'
+    assert product.pose_3d_base[2] == pytest.approx(-1.0)
+
+
+def test_global_multiview_scan_accumulates_products_and_serves_global_cached():
+    from threading import Lock
+    from store_interfaces.srv import ScanWorkspace
+    from store_vision.core.world_3d import World3DModel
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    t_inb = np.eye(4)
+    t_inb[:3, 3] = [200.0, -470.0, 0.0]
+    t_disp = np.eye(4)
+    t_disp[:3, 3] = [500.0, 200.0, 0.0]
+    depth = np.full((240, 240), 500, dtype=np.uint16)
+
+    node = SimpleNamespace(
+        _lock=Lock(),
+        _latest_color=None,
+        _latest_depth=depth,
+        _latest_detections=[],
+        _intrinsics=(500.0, 500.0, 120.0, 120.0),
+        _has_camera_info=True,
+        _containers=[],
+        _catalog=load_catalog_index(CONFIG / 'products_catalog.yaml'),
+        _inbound_bounds={'x_range': [36.1, 425.7], 'y_range': [-631.4, -341.3]},
+        _zone_bounds={},
+        _layer_gap_mm=25.0,
+        _t_gripper2camera=np.eye(4),
+        _pose_client=None,
+        _world_3d=World3DModel(),
+        _publish_world_3d=lambda: None,
+        _last_global_scan_products=None,
+        _global_zone_observations={},
+        _base_to_gripper=lambda _z: current_t,
+    )
+
+    assert PerceptionNode.handle_scan(node, ScanWorkspace.Request(zone='multiview_begin:global'), ScanWorkspace.Response()).success
+
+    current_t = t_inb
+    node._latest_detections = [{'class_name': 'product_back', 'conf': 0.9, 'bbox_px': [80, 40, 160, 200], 'is_backside': True}]
+    assert PerceptionNode.handle_scan(node, ScanWorkspace.Request(zone='multiview_add'), ScanWorkspace.Response()).success
+
+    current_t = t_disp
+    node._latest_detections = [{'class_name': 'pepero_almond_front', 'conf': 0.95, 'bbox_px': [80, 40, 160, 200], 'is_backside': False}]
+    assert PerceptionNode.handle_scan(node, ScanWorkspace.Request(zone='multiview_add'), ScanWorkspace.Response()).success
+
+    fin = PerceptionNode.handle_scan(node, ScanWorkspace.Request(zone='multiview_finalize:global'), ScanWorkspace.Response())
+    assert fin.success
+    assert len(fin.products) == 2
+    assert {p.track_id for p in fin.products} == {'global_0', 'global_1'}
+    assert any(p.pose_3d_base[1] < -340.0 and p.is_backside for p in fin.products)
+    assert any(p.pose_3d_base[0] >= 450.0 and p.yolo_class == 'pepero_almond_front' for p in fin.products)
+
+    cached = PerceptionNode.handle_scan(node, ScanWorkspace.Request(zone='global_cached'), ScanWorkspace.Response())
+    assert cached.success
+    assert [p.track_id for p in cached.products] == ['global_0', 'global_1']
+
+
+def test_inbound_tilted_objects_emit_inward_normal_approach_vec():
+    from store_vision.nodes.perception_node import PerceptionNode
+
+    t_base2cam = np.array([
+        [1.0, 0.0, 0.0, 260.0],
+        [0.0, -1.0, 0.0, -480.0],
+        [0.0, 0.0, -1.0, 490.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+    fx = fy = 600.0
+    cx, cy = 320.0, 240.0
+
+    # 1) 40 deg tilted Pepero box (dz/dy > 0 -> up-normal toward -Y/+Z -> inward approach_vec has +Y & -Z)
+    depth_pep = np.full((480, 640), 595.0, dtype=np.float32)
+    tilt_rad = np.deg2rad(40.0)
+    for row in range(150, 330):
+        y_base = -480.0 - (row - 240.0) / fy * 520.0
+        z_base = -40.0 + (y_base + 480.0) * np.tan(tilt_rad)
+        depth_pep[row, 270:370] = float(490.0 - z_base)
+    av_pep = PerceptionNode._estimate_inbound_approach_vec_3d(
+        depth_pep, [265, 145, 375, 335], t_base2cam, fx, fy, cx, cy,
+        np.array([260.0, -480.0, -40.0], dtype=np.float64), mode='pepero',
+    )
+    assert abs(av_pep[0]) < 0.15
+    assert av_pep[1] > 0.45
+    assert av_pep[2] < -0.5
+
+    # 2) Flat puffy Postick dome on floor -> no spurious tilt (zeros)
+    depth_flat_pos = np.full((480, 640), 595.0, dtype=np.float32)
+    yy, xx = np.mgrid[130:350, 210:430]
+    dome = 40.0 * np.exp(-(((xx - 320.0) ** 2) / 2800.0 + ((yy - 240.0) ** 2) / 3600.0))
+    depth_flat_pos[130:350, 210:430] = (590.0 - dome).astype(np.float32)
+    av_pos_flat = PerceptionNode._estimate_inbound_approach_vec_3d(
+        depth_flat_pos, [205, 125, 435, 355], t_base2cam, fx, fy, cx, cy,
+        np.array([260.0, -480.0, -70.0], dtype=np.float64), mode='postick', is_postick=True,
+    )
+    assert av_pos_flat == [0.0, 0.0, 0.0]
+
+    # 3) Tilted Drink bottle (30 deg along Y) -> inward radial normal approach_vec
+    depth_drk = np.full((480, 640), 595.0, dtype=np.float32)
+    tilt_d = np.deg2rad(30.0)
+    for row in range(150, 330):
+        y_base = -480.0 - (row - 240.0) / fy * 520.0
+        z_base = -25.0 + (y_base + 480.0) * np.tan(tilt_d)
+        depth_drk[row, 285:355] = float(490.0 - z_base)
+    av_drk = PerceptionNode._estimate_inbound_approach_vec_3d(
+        depth_drk, [280, 145, 360, 335], t_base2cam, fx, fy, cx, cy,
+        np.array([260.0, -480.0, -25.0], dtype=np.float64), mode='bottle',
+    )
+    assert av_drk[1] > 0.35
+    assert av_drk[2] < -0.5
+
+    # 4) Leaning Tomato Juice with flat square body + curved/narrow top shoulder (initial p_base drifted onto upper bulge):
+    #    _refine_inbound_bottle_body_3d must snap grasp point onto flat body & emit ~30 deg body normal.
+    depth_lean = np.full((480, 640), 595.0, dtype=np.float32)
+    # Bottle axis in image: row 120 (top/+Y cap) to row 330 (bottom/-Y body) at center x=320
+    # Wait: t_base2cam[1,1] = -1, so smaller row => larger Y_base (cap end at +Y, body at -Y)
+    tilt_l = np.deg2rad(30.0)
+    for row in range(120, 330):
+        s_mm = (225.0 - row) * 0.95  # ~-100mm (body base at row 330) to +100mm (cap at row 120)
+        y_base = -480.0 + s_mm * np.cos(tilt_l)
+        z_plane = -40.0 + s_mm * np.sin(tilt_l)
+        if s_mm > 35.0:
+            # Upper convex/narrow red-brown shoulder & neck
+            half_w_px = max(14, int(round(32 - (s_mm - 35.0) * 0.28)))
+            for col in range(320 - half_w_px, 320 + half_w_px):
+                bulge = 10.0 * np.cos(((col - 320.0) / max(half_w_px, 1)) * 1.4)
+                depth_lean[row, col] = float(490.0 - (z_plane + bulge))
+        else:
+            # Lower flat square body (63mm wide)
+            depth_lean[row, 286:354] = float(490.0 - z_plane)
+    refined = PerceptionNode._refine_inbound_bottle_body_3d(
+        depth_lean,
+        [275, 115, 365, 335],
+        np.array([260.0, -420.0, -5.0], dtype=np.float64),  # drifted onto upper shoulder (y=-420)
+        0.0,
+        t_base2cam,
+        fx, fy, cx, cy,
+    )
+    assert refined is not None
+    # Snapped back from shoulder (-420) onto flat square body center (y < -480)
+    assert refined['p_base'][1] < -480.0
+    assert 24.0 <= refined['tilt_deg'] <= 36.0

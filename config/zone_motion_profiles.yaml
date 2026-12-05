@@ -1,0 +1,190 @@
+# 구역(Zone) x 상품(Product)별 독립 모션/높이 프로파일
+# - z_bias_mm: 해당 (구역, 상품)의 Pick과 Place Z에 동시에 가산되는 공통 높이 보정값.
+#              예) display_tier_2.products.drink.z_bias_mm = -5.0 으로 바꾸면
+#                  진열대 2단에서 토마토주스를 내려놓기(Place)와 집기(Pick) 모두 5mm 내려가고,
+#                  입고상자(inbound_box)·플립존(flip_zone) 동작은 전혀 변하지 않습니다.
+# - pick_z_offset_mm / place_z_offset_mm: 해당 구역·상품의 Pick만 또는 Place만 개별 보정할 때 사용합니다.
+
+zones:
+  inbound_box:
+    surface_z_mm: -115.0
+    products:
+      drink_lying:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        depth_offset_mm: 45.0
+        extra_depth_mm: 7.0
+        live_floor_z_mm: -106.0
+        dry_floor_z_mm: -103.0
+        open_width_mm: 95.0
+        grasp_width_mm: 47.0
+        grasp_force_n: 23.0
+      drink_standing:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        min_pick_z_mm: 55.0
+        cap_clearance_mm: 5.0
+        extra_depth_mm: 7.0
+      pepero_almond:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        extra_depth_mm: 7.0
+        layer1_min_bz_mm: -116.5
+        stacked_depth_offset_mm: 16.5
+        live_floor_z_mm: -131.5
+        open_width_mm: 110.0
+        grasp_width_mm: 76.0
+        grasp_force_n: 5.0
+        pick_grasp_force_n: 5.0
+      postick:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        extra_depth_mm: 7.0
+        bite_z_mm: 16.0
+        corner_drop_mm: 25.0
+        direct_3d_depth_offset_mm: 5.0
+        direct_3d_dry_floor_mm: -103.0
+        live_floor_z_mm: -111.0
+      product_back:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        extra_depth_mm: 7.0
+        stacked_depth_offset_mm: 16.5
+
+  flip_zone:
+    surface_z_mm: -1.0
+    products:
+      drink_lying:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        depth_offset_mm: 45.0
+        live_floor_z_mm: 4.0
+        place_z_mm: 5.0
+        open_width_mm: 95.0
+        grasp_width_mm: 47.0
+        grasp_force_n: 23.0
+      drink_standing:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        lay_down_place_offset_mm: 160.0
+      postick:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        live_pick_base_z_mm: 1.0
+        bite_z_mm: 4.0
+        live_floor_z_mm: 1.0
+        same_plane_place_offset_mm: 5.0
+        live_place_max_offset_mm: 60.0
+        dry_place_max_offset_mm: 55.0
+      pepero_almond:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        live_pick_base_z_mm: -14.0
+        live_floor_z_mm: -14.0
+        low_box_place_min_z_mm: 2.0
+      product_back:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        live_floor_z_mm: 3.0
+        low_box_place_min_z_mm: 2.0
+      paper_box:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        live_floor_z_mm: 3.0
+        low_box_place_min_z_mm: 2.0
+
+  display_tier_1:
+    surface_z_mm: -1.0
+    products:
+      postick:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        live_pick_base_z_mm: 1.0
+        dry_pick_base_z_mm: 15.0
+        live_pick_corner_xy: [56.0, -98.0]
+        dry_pick_corner_xy: [55.0, -85.0]
+        bite_z_mm: 4.0
+        live_floor_z_mm: 1.0
+        live_place_max_offset_mm: 55.0
+        dry_place_max_offset_mm: 80.0
+      pepero_almond:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        live_floor_z_mm: -14.0
+      default:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        live_floor_z_mm: 3.0
+
+  display_tier_2:
+    surface_z_mm: 105.0
+    products:
+      drink:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        pick_fixed_z_mm: 111.0
+        depth_offset_mm: 45.0
+        live_floor_z_mm: 111.0
+        place_z_mm: 112.0
+        place_max_x_mm: 630.0
+        pull_min_x_mm: 575.0
+        pull_max_x_mm: 640.0
+        pull_offset_mm: 20.0
+        open_width_mm: 80.0
+        grasp_width_mm: 35.0
+        grasp_force_n: 40.0
+      default:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+
+  display_tier_3:
+    surface_z_mm: 184.0
+    products:
+      pepero_almond:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+        live_pick_base_z_mm: 174.0
+        dry_pick_min_z_mm: 168.3
+      default:
+        z_bias_mm: 0.0
+        pick_z_offset_mm: 0.0
+        place_z_offset_mm: 0.0
+
+  checkout:
+    surface_z_mm: -115.0
+    products:
+      drink_lying:
+        z_bias_mm: 0.0
+        place_z_offset_mm: 0.0
+        deep_place_z_mm: -90.0
+      default:
+        z_bias_mm: 0.0
+        place_z_offset_mm: 0.0
+
+  disposal:
+    surface_z_mm: -115.0
+    products:
+      drink_tier2:
+        z_bias_mm: 0.0
+        place_z_offset_mm: 0.0
+        drop_offset_mm: 75.0
+      default:
+        z_bias_mm: 0.0
+        place_z_offset_mm: 0.0

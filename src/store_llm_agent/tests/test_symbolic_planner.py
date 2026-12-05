@@ -72,8 +72,8 @@ def test_bfs_inbound_3tier_places_front_items_then_splits_on_reorient() -> None:
     assert plan.safety_stop is False
     assert plan.needs_rescan is True  # 4-A: reorient 직후 즉시 분할
     assert [a.action_type for a in plan.actions] == ["pick_place", "pick_place", "reorient"]
-    assert plan.actions[0].dest_pose == [445.5, -6.2, 15.0, 90.0]   # tier_1_0
-    assert plan.actions[1].dest_pose == [655.0, 9.8, 120.0, 90.0]    # tier_2_0
+    assert plan.actions[0].dest_pose == [445.5, -6.2, 15.0, -90.0]   # tier_1_0
+    assert plan.actions[1].dest_pose == [655.0, 9.8, 115.0, 90.0]    # tier_2_0
     assert plan.actions[2].track_id == "t3"
 
 
@@ -225,7 +225,11 @@ def test_bfs_flatten_lying_drink_only_when_elevated_and_flip_zone_free() -> None
     planner = SymbolicPlanner()
     drink = state.get_product("drink")
     assert drink is not None
-    for elevated in (replace(drink, depth_layer=2), replace(drink, pose=(230, -465, -35, 0))):
+    for elevated in (
+        replace(drink, depth_layer=2),
+        replace(drink, pose=(230, -465, -35, 0)),
+        replace(drink, pose=(230, -465, -0.5, 0)),
+    ):
         stacked = state.replace_product(elevated)
         plan = planner.plan(stacked, spec, domain)
         assert [action.dest_id for action in plan.symbolic_actions] == ["flip_zone"]

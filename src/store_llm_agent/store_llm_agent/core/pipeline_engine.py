@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from math import cos, hypot, radians, sin
+from math import cos, hypot, isfinite, radians, sin
 from pathlib import Path
 from typing import Any, Callable
 
@@ -793,6 +793,22 @@ class StorePipelineEngine:
             )
         return next((s for s in candidates if s and s not in world_state.occupied_slots), None)
 
+    @staticmethod
+    def _has_tilted_approach(approach_vec: Any, min_horiz: float = 0.087) -> bool:
+        """법선 벡터(approach_vec)가 테이블 평면 수직([0,0,-1])에서 명백히(약 5° 초과) 기울어져 있으면 True."""
+        if approach_vec is None or len(approach_vec) < 3:
+            return False
+        try:
+            ax, ay, az = float(approach_vec[0]), float(approach_vec[1]), float(approach_vec[2])
+        except (TypeError, ValueError):
+            return False
+        if not (isfinite(ax) and isfinite(ay) and isfinite(az)):
+            return False
+        norm = hypot(hypot(ax, ay), az)
+        if norm <= 0.1 or az >= 0.0:
+            return False
+        return (hypot(ax, ay) / norm) > min_horiz
+
     def _maybe_nudge_wall_item(
         self,
         trace: PipelineTrace,
@@ -807,12 +823,13 @@ class StorePipelineEngine:
         if not sg.track_id:
             return False
         prod = world_state.get_product(sg.track_id)
-        # 질소 봉지(포스틱)는 입고상자에서도 중앙 압박 상면 드래그(nudge_from_wall)를 금지하고 코너 파지로 처리한다.
+        # 질소 봉지(포스틱) 및 법선이 테이블 수직이 아닌(벽에 기대어 기울어진) 상품은 끌어오기 대신 법선 방향 파지로 진행한다.
         if (
             prod is None
             or prod.location != "inbound_box"
             or not prod.pose_valid
             or prod.execution_category == "postick"
+            or self._has_tilted_approach(getattr(prod, "approach_vec", ()))
         ):
             return False
 
@@ -1253,6 +1270,7 @@ class StorePipelineEngine:
             product_category=exec_category,
             reason=f"입고상자 앞면 {target_label} {pose} → 플립존 {destination}",
             grasp_point_base=list(_get_field(product, "grasp_point_base", [0.0, 0.0, 0.0, 0.0])),
+            approach_vec=list(_get_field(product, "approach_vec", [0.0, 0.0, 0.0])),
         ))
         trace.success = ok
         trace.message = f"입고상자 앞면 {target_label}을(를) 플립존으로 이동했습니다." if ok else f"플립존 이동 실패: {err}"
@@ -1806,25 +1824,16 @@ class StorePipelineEngine:
                             trace.cycles.append(cycle_info)
                             continue
                         self._log(trace, f"[FLIP_STANDING_TIP_SKIP] ({err_tip})")
-                    # 아직 1회도 뒤집기(reorient)를 수행하지 않았는데 재정렬(pick_place) 직후 YOLO가
-                    # 뒷면을 앞면으로 오탐한 경우에도 뒤집기를 건너뛰지 않도록 강제 유지한다.
+                    # Flip Zone 스캔 결과(앞면/뒷면)를 그대로 따라 뒤집기 여부를 결정한다.
                     # (단, ENABLE_DRINK_REORIENT=False이면 음료는 Flip Zone에서도 뒤집기 없이 바로 진열한다.)
                     needs_flip_now = (
                         (ENABLE_DRINK_REORIENT or not product.is_drink)
                         and (
-                            staged_flip_attempts == 0
-                            or product.is_backside
+                            product.is_backside
                             or product.status == "NeedsReorientation"
                         )
                     )
                     if needs_flip_now:
-                        if staged_flip_attempts == 0 and not (product.is_backside or product.status == "NeedsReorientation"):
-                            product = replace(product, is_backside=True, status="NeedsReorientation")
-                            world_state = world_state.replace_product(product)
-                            self._log(
-                                trace,
-                                f"[FLIP_BACK_KEEP] 미반전 상태({product.track_id}) 앞면 오탐 무시 → 1차 뒤집기 유지",
-                            )
                         if staged_flip_attempts >= max_staged_flip_attempts:
                             trace.message = (
                                 f"Flip Zone에서 '{product.name or product.track_id}'을(를) "
@@ -2207,6 +2216,7 @@ class StorePipelineEngine:
                             and blocked_prod.location == "inbound_box"
                             and blocked_prod.pose_valid
                             and blocked_prod.execution_category != "postick"
+                            and not self._has_tilted_approach(getattr(blocked_prod, "approach_vec", ()))
                         ):
                             bounds = self.domain.zone_bounds.get("inbound_box", {})
                             xr = bounds.get("x_range", [36.1, 425.7])

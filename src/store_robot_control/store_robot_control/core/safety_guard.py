@@ -41,8 +41,8 @@ class SafetyGuard:
         self._z_min_zones = tuple(self._parse_z_min_zone(zone) for zone in zones)
         self.remote_safety = self._parse_remote_safety(self.settings.get("remote_safety"))
         self.safe_transit_z_mm = self.settings["safe_transit_z_mm"]
-        self.j6_min_deg = max(-175.0, self.settings["j6_min_deg"])
-        self.j6_max_deg = min(175.0, self.settings["j6_max_deg"])
+        self.j6_min_deg = max(-355.0, self.settings["j6_min_deg"])
+        self.j6_max_deg = min(355.0, self.settings["j6_max_deg"])
         self._emergency_stop = Event()
 
     def _parse_remote_safety(self, cfg):

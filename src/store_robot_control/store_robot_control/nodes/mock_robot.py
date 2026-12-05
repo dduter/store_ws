@@ -173,14 +173,15 @@ class MockRobot(Node):
             fx, fy, fz_mm = (float(fz[0]), float(fz[1]), float(fz[2])) if fz else (275.1, 0.1, 15.0)
             pose = self._checked_pose([fx + 32.75, fy - 78.03, min(self._guard.bounds["z_max"], fz_mm + 258.71), 0.0])
             return [MotionWaypoint("scan_flip_pose", pose, 0.0)]
-        if action in {"home", "scan_pose", "scan_front_pose", "scan_inbound_pose", "closeup_inbound_pose"}:
-            if any(self._guard.poses.get(f"{action}_{key}") is None for key in ("cartesian", "joint_deg")):
+        if action in {"home", "scan_pose", "scan_front_pose", "scan_inbound_pose", "scan_global_pose", "closeup_inbound_pose"}:
+            pose_key = "scan_pose" if action == "scan_global_pose" else action
+            if any(self._guard.poses.get(f"{pose_key}_{key}") is None for key in ("cartesian", "joint_deg")):
                 raise ReorientPlanningError("INVALID_ACTION", "고정 자세 설정이 없습니다.")
-            pose, j6 = self._fixed_pose(action)
+            pose, j6 = self._fixed_pose(pose_key)
             if not self._guard.check_j6_limit(j6):
                 raise ReorientPlanningError("J6_LIMIT_VIOLATION", "고정 자세의 J6 각도가 허용 범위를 벗어났습니다.")
             # 고정 관절 자세의 Cartesian 참조값은 작업 좌표 제한을 적용하지 않습니다.
-            return [MotionWaypoint(action, pose, j6, self._guard.poses[f"{action}_cartesian"][3:])]
+            return [MotionWaypoint(action, pose, j6, self._guard.poses[f"{pose_key}_cartesian"][3:])]
 
         guard = self._guard
         if action in ("align_drink", "align_pepero", "align_postick"):
@@ -411,8 +412,8 @@ class MockRobot(Node):
                 action = request.action_type
                 if not error_code and action not in TRANSFER_ACTIONS | {
                     "align_drink", "align_pepero", "align_postick", "closeup_inspect", "nudge_from_wall",
-                    "reorient", "scan_pose", "scan_front_pose", "scan_inbound_pose", "closeup_inbound_pose",
-                    "scan_flip_pose", "home",
+                    "reorient", "scan_pose", "scan_front_pose", "scan_inbound_pose", "scan_global_pose",
+                    "closeup_inbound_pose", "scan_flip_pose", "home",
                 }:
                     error_code = "INVALID_ACTION"
                 if not error_code:

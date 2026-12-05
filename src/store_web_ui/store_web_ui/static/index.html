@@ -130,12 +130,30 @@
           </aside>
         </div>
 
-        <section class="customer-camera">
-          <h2>실시간 매장 · 로봇 카메라 (YOLO 인식) <span class="badge" id="customer-realsense">대기</span></h2>
-          <figure>
-            <img src="/stream/realsense_customer" alt="실시간 매장 로봇 카메라 영상">
-          </figure>
-        </section>
+        <div class="customer-vision-grid">
+          <section class="customer-camera">
+            <h2>실시간 매장 · 로봇 카메라 (YOLO 인식) <span class="badge" id="customer-realsense">대기</span></h2>
+            <figure>
+              <img src="/stream/realsense_customer" alt="실시간 매장 로봇 카메라 영상">
+            </figure>
+          </section>
+
+          <section class="pointcloud-panel customer-pointcloud">
+            <div class="pc-head">
+              <h2>3D 스캔 포인트 클라우드 <span class="badge" id="customer-pointcloud-status">대기</span></h2>
+              <div class="pc-toolbar">
+                <button type="button" id="cust-pc-view-default" class="pc-btn">기본 시점</button>
+                <button type="button" id="cust-pc-view-inbound" class="pc-btn">입고상자</button>
+                <button type="button" id="cust-pc-view-top" class="pc-btn">상단 시점</button>
+                <button type="button" id="cust-pc-toggle-source" class="pc-btn">스캔 우선</button>
+              </div>
+            </div>
+            <figure class="pc-figure">
+              <canvas id="customer-pointcloud-canvas" width="640" height="360" aria-label="고객용 실시간 3D 스캔 포인트 클라우드 뷰어"></canvas>
+              <div class="pc-hint">좌클릭 드래그: 회전 · 우클릭(또는 Shift) 드래그: 이동 · 마우스 휠: 확대/축소</div>
+            </figure>
+          </section>
+        </div>
       </div>
     </div>
 
@@ -334,6 +352,7 @@
                   <button type="button" id="pc-view-default" class="pc-btn">기본 시점</button>
                   <button type="button" id="pc-view-inbound" class="pc-btn">입고상자</button>
                   <button type="button" id="pc-view-top" class="pc-btn">상단 시점</button>
+                  <button type="button" id="pc-toggle-source" class="pc-btn">스캔 누적</button>
                   <button type="button" id="pc-toggle-restricted" class="pc-btn">제한구역 표시</button>
                 </div>
               </div>

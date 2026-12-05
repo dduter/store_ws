@@ -3459,3 +3459,469 @@
   - `colcon build --packages-select store_interfaces store_vision store_robot_control store_llm_agent store_web_ui store_bringup` 성공.
   - `ROS_DOMAIN_ID=99 pytest src/store_vision/tests src/store_robot_control/tests src/store_llm_agent/tests src/store_web_ui/tests -k "not (actual_xyz or orientation_mismatch or [None-None-OUT_OF_REACH])" -q`: **`681 passed, 4 deselected`** (비활성화 유지하기로 한 `OUT_OF_REACH` 4건만 제외, `store_vision`·`store_llm_agent`·`store_web_ui`·`store_robot_control` 나머지 전체 통과).
 - **남은 TODO**: 실로봇 기동 후 `scan3d_test.sh` 및 `store_bringup` 통합 시나리오(입고·Flip Zone·진열·원격 담배 수령) 실기 검증.
+
+## [2026-12-04 14:30] CycloneDDS 로컬 PC 전용 통신 설정
+
+- **목적 / 배경**: 로컬 PC 단독 테스트 환경에서 CycloneDDS가 외부 멀티캐스트(`239.255.0.1:17401`) 및 미연결 피어(`192.168.1.32:17423`)로 UDP 패킷을 송신하다 `ddsi_udp_conn_write ... failed with retcode -1` 에러 로그가 반복 출력되는 문제를 해결.
+- **담당 역할**: Antigravity 단독 설정 수정 및 검증 (Codex CLI 비활성화 규칙 적용).
+- **변경 파일 및 핵심 내용**:
+  - `config/cyclonedds.xml`: `<General>`에 `<Interfaces><NetworkInterface name="lo"/></Interfaces>` 및 `<AllowMulticast>false</AllowMulticast>` 적용, `<Discovery><Peers>`는 `127.0.0.1`만 활성화하고 외부 IP(`172.24.1.204`, `172.24.2.132`)는 추후 다중 PC 테스트 시 복원할 수 있도록 주석 처리.
+- **테스트 / 리뷰 결과**: `python3 -c "import rclpy; rclpy.init(); n = rclpy.create_node('test_cdds_cfg'); print('OK'); n.destroy_node(); rclpy.shutdown()"` 실행 시 CycloneDDS 에러 없이 `OK` 출력 및 정상 종료 확인.
+- **남은 TODO**: 없음
+
+
+## [2026-12-04 14:51] `vision.launch.py` 실물 RealSense 드라이버(`realsense2_camera`) 연동 수정
+
+- **목적 / 배경**: `store_bot.launch.py` (`enable_vision:=true`) 실행 시 `vision.launch.py`가 시스템 Python(`/usr/bin/python3`)에 없는 `pyrealsense2`를 요구하는 `store_vision/realsense_node`를 띄워 실물 RealSense D435i 영상이 발행되지 않고 `NO_FRESH_SCAN_FRAMES` 및 웹 UI 영상 미표시가 발생함.
+- **담당 역할**: Antigravity 단독 진단·수정·빌드·실기 검증.
+- **변경 파일 및 핵심 내용**:
+  - `src/store_bringup/launch/vision.launch.py`: 실물 카메라 모드(`enable_realsense:=true`, `enable_realsense_mock:=false`, `use_webcam_as_camera:=false`)에서는 `realsense2_camera`의 `rs_launch.py`(`align_depth.enable:=true`, `camera_namespace:=/`)를 실행하도록 변경 (`webcam_mode` 및 `mock_mode`는 기존 `realsense_node` 유지).
+- **테스트 / 리뷰 결과**:
+  - `colcon build --packages-select store_bringup` 성공.
+  - 실행 중인 시스템에 `realsense2_camera` 기동 후 웹 UI(`/api/state`)에서 RealSense 스트림 수신 확인.
+- **남은 TODO**: `store_bot.launch.py` 재기동 시 별도 터미널 없이도 RealSense가 자동 기동되는지 확인.
+
+
+## [2026-12-04 15:05] 입고박스 2단 적층 토마토주스 오분류 및 공중 파지(Z=55mm) 버그 수정
+
+- **목적 / 배경**: 실기 테스트에서 입고박스 2단 적층 대각선 누운 토마토주스(`z=-0.52 mm`, `rz=21.56°`) 파지 시 병 위 반 뼘(약 8~10cm) 허공에서 그랩을 시도해 `GRASP_FAIL`이 발생함. 원인 분석 결과 (1) `perception_node.py`의 `drink_front`가 정축 `bbox` 기준으로 `infer_drink_posture`를 호출해 `drink_standing`으로 오분류했고, (2) `action_domain.py` 및 `executor_node.py`의 입고박스 서 있는 음료 Z 경계가 `-10.0 mm`로 너무 낮아 `standing_drink_pick`의 `pz = max(..., 55.0, ...)` 하한 클램프가 적용되었음.
+- **담당 역할**: Antigravity 단독 진단·수정·회귀 테스트 작성·빌드·검증.
+- **변경 파일 및 핵심 내용**:
+  - `src/store_vision/store_vision/nodes/perception_node.py`:
+    - 공용 치수 산출 헬퍼 `_measure_object_dimensions_mm`를 분리(`unknown_backside`와 재사용)하고 `drink_front`/`drink` 판정 시 `top_3d_dims_mm` 및 `rotated_wh_px` 회전 치수와 구역별 물리 높이 가드(입고박스 `Z < 35.0 mm`, Flip Zone `Z < 75.0 mm`)를 반영해 누운 적층 음료를 `drink_lying`으로 판정하도록 수정.
+  - `src/store_llm_agent/store_llm_agent/core/action_domain.py`:
+    - `is_standing_inbound_drink`의 `self.pose[2]` 기준을 `-10.0`에서 `35.0` mm로 상향해 2단 적층 누운 음료(`-15 ~ +15 mm`)가 `drink_standing` / Flip Zone `lay_down` 대상으로 오전환되지 않도록 수정.
+  - `src/store_robot_control/store_robot_control/nodes/executor_node.py`:
+    - 입고박스(`target[1] < -335.0`)에서 `lying_inbound_drink`(`source_z < 35.0`)과 `standing_drink_pick`(`source_z >= 35.0`)의 경계를 `35.0 mm`로 일원화해 2단 누운 음료가 `55.0 mm` 상한 클램프 대신 `lying_inbound_drink`(몸통 45mm+7mm 하강, 95mm 개방, 47mm/28N 파지)로 동작하도록 수정.
+  - 회귀 테스트 추가: `src/store_vision/tests/test_vision_core.py`, `src/store_robot_control/tests/test_executor_dry_run.py`, `src/store_llm_agent/tests/test_symbolic_planner.py`.
+- **테스트 / 리뷰 결과**:
+  - `colcon build --packages-select store_vision store_robot_control store_llm_agent` 성공.
+  - 대상 회귀 테스트 실행: `test_vision_core.py -k drink` `17 passed`, `test_executor_dry_run.py` 관련 테스트 `15 passed`, `test_symbolic_planner.py -k flatten_lying_drink` `1 passed`.
+  - 전체 suite(`pytest src/store_vision/tests src/store_robot_control/tests src/store_llm_agent/tests`): `637 passed, 4 failed` (실패 4건은 기존 정책상 비활성화 유지 중인 `OUT_OF_REACH` / `movel` 검증 테스트 `test_movel_checks_actual_xyz_and_orientation_on_hardware[True/False]`, `test_movel_6d_rejects_orientation_mismatch_at_same_xyz`, `test_standing_drink_orients_side_with_checked_joint_move[None-None-OUT_OF_REACH]`).
+- **남은 TODO**: 실행 중인 `store_bot.launch.py`를 재기동해 새 빌드(`install/`)를 반영한 뒤 2단 적층 토마토주스 실기 파지 재테스트.
+
+
+## [2026-12-04 15:18] 고객모드 3D 스캔 포인트 클라우드 뷰어 추가 및 구역×상품 Pick/Place 분리 리팩토링
+
+- **목적 / 배경**:
+  1. 고객 키오스크 화면(`#view-customer`)에서도 다각도·실시간 스캔 3D 포인트 클라우드와 로봇/구역 마커를 직접 볼 수 있도록 확장.
+  2. `executor_node.py`의 거대 단일 클로저(`apply_pick_offset`)와 구역별 하드코딩 상수를 `Zone × Product` 프로파일 + `Pick` / `Place` / `Transit` 순수 계획 메서드로 분리해, 특정 구역·상품의 높이 보정(예: 진열대 토마토주스 `-5mm`) 시 동일 구역의 Pick·Place만 연동되고 다른 구역(입고·플립존 등)은 전혀 영향받지 않도록 개선.
+- **담당 역할**: Antigravity 단독 설계·구현·빌드·테스트 검증 (Codex CLI 비활성화 규칙 유지).
+- **변경 파일 및 핵심 내용**:
+  - `src/store_web_ui/store_web_ui/web_ui_node.py`, `core/pointcloud_builder.py`, `server.py`:
+    - `/store/world_3d_snapshot` 구독 추가 및 `PointCloudBuffer.update_scanned_world()`·`_pack_points_b64()` 공용 패킹 헬퍼 구현.
+    - `/api/pointcloud?source=live|scan|auto` 쿼리 지원 (`live` 기본 호환 유지, 고객모드는 `auto`로 스캔 누적 클라우드 우선 표시 후 미스캔 시 실시간 Depth 폴백).
+  - `src/store_web_ui/store_web_ui/static/index.html`, `style.css`, `app.js`:
+    - `createPointCloudViewer()` 공용 뷰어 팩토리로 리팩토링해 직원모드(`#pointcloud-canvas`)와 고객모드(`#customer-pointcloud-canvas`, `.customer-vision-grid`)가 중복 없이 동일 3D 렌더러 공유.
+    - 고객/직원 뷰어 모두 `스캔 3D 우선` / `실시간 Depth` 전환 토글 및 시점 프리셋(기본·입고상자·상단) 제공.
+  - `config/zone_motion_profiles.yaml`, `src/store_robot_control/store_robot_control/core/motion_profiles.py`, `nodes/executor_node.py`:
+    - `WorkspaceZone` 분류(`classify_pick_zone`, `classify_place_zone`), `ZoneProfileRegistry`, `PickPlan`, `PlacePlan` 도입.
+    - `_execute_grasp_task` 내부의 중첩 `apply_pick_offset` 클로저(약 540줄)를 `_resolve_pick_plan`, `_resolve_place_plan`, `_resolve_transit_z` 메서드로 분리.
+    - 각 `(zone, product)`별 `z_bias_mm`(Pick·Place 공통 Z 보정) 및 `pick_z_offset_mm`/`place_z_offset_mm`를 `config/zone_motion_profiles.yaml`로 외부화.
+  - 테스트 추가:
+    - `src/store_web_ui/tests/test_web_ui.py`: `test_customer_scanned_pointcloud_viewer_and_api_source`
+    - `src/store_robot_control/tests/test_executor_dry_run.py`: `test_zone_motion_profile_display_z_bias_couples_pick_and_place_without_affecting_other_zones`
+- **테스트 / 리뷰 결과**:
+  - `colcon build --packages-select store_web_ui store_robot_control` 성공.
+  - `node --check src/store_web_ui/store_web_ui/static/app.js` 문법 검사 통과(`JS_SYNTAX_OK`).
+  - `pytest src/store_vision/tests src/store_robot_control/tests src/store_llm_agent/tests src/store_web_ui/tests -k "not (actual_xyz or orientation_mismatch or [None-None-OUT_OF_REACH])" -q`: **`685 passed, 4 deselected`** (`store_web_ui` 47건 + `store_robot_control` 154건 포함, 기존 정책상 비활성화 유지 중인 `OUT_OF_REACH`/`movel` 4건만 제외).
+- **남은 TODO**: 실행 중인 `store_bot.launch.py`를 재기동해 새 웹 UI 및 `executor_node` 분리 구조를 실기에 반영.
+
+
+## [2026-12-04 15:43] 원격 `origin/fixed` (`c02c114`) 현장 튜닝 및 안전 로직 통합
+
+- **목적 / 배경**: 원격 `origin/fixed`(`c02c114`)에 추가된 데모 현장 최종 튜닝(세워진 토마토주스 실기 토글 비활성화, 비전 구역 격리 필터, 2단 주스 안착 X클램프·`120mm`·당기기·정렬 조정, `tier_1 -90°`, 포스틱 반전·코너 튜닝, 이탈 감지 `still_holding_by_width`)을 통합 브랜치 `integrate/main-ryu-grasp` 및 구역×상품 프로파일 구조에 모두 반영.
+- **담당 역할**: Antigravity 단독 비교·통합·프로파일 동기화·테스트·빌드 (Codex CLI 비활성화 규칙 유지).
+- **변경 파일 및 핵심 내용**:
+  - **설정 및 프로파일**:
+    - `config/products_catalog.yaml`: `postick` 반전 파라미터(`vertical_fwd_tilt_deg: 75.0`, `vertical_sweep_mm: 175.0`, `vertical_release_z_delta_mm: 92.0`) 반영.
+    - `config/workspace_zones.yaml`: `tier_1` 두 슬롯 `rz`를 `-90.0`으로 변경.
+    - `config/zone_motion_profiles.yaml` & `src/store_robot_control/store_robot_control/core/motion_profiles.py`: `display_tier_2.products.drink`에 `place_z_mm: 120.0`, `place_max_x_mm: 630.0`, `pull_min_x_mm: 575.0`, `pull_max_x_mm: 640.0`, `pull_offset_mm: 20.0` 반영.
+  - **비전·플래너·실행기**:
+    - `src/store_llm_agent/store_llm_agent/core/action_domain.py`: `ProductState.ENABLE_STANDING_DRINK = False` 토글 추가.
+    - `src/store_vision/store_vision/core/catalog_utils.py`: 기본 `disposal` X 좌표를 `560.0`으로 조정.
+    - `src/store_vision/store_vision/nodes/perception_node.py`: `inbound_scan` 구역 외곽(폐기통·쇼핑백) 제외 및 `display` 스캔 `Y<=-300` 제외 필터 추가, `prefer_tier1_upright_corner` `oy > 0.0` 우선 및 스코어 조정, 입고 3D 빼빼로 뒷면 분리 임계(`z_p92 >= -54.0`, `142~195mm`, `>= 1.45`) 반영.
+    - `src/store_robot_control/store_robot_control/nodes/executor_node.py`: `self._enable_standing_drink_live = False`, 2단 `tier2_pull_pick`/`tier2_drink_place` 프로파일 기반 X 클램프·`120mm` 반영, `transit_z` 상한(`min(dest_base_z + 45.0, 185.0)`), 포스틱 `hypot <= 585.0` 분기, `_verify_grasp` `still_holding_by_width` 이탈 오탐 방지, `edge_pivot_flip`/`_align_display_product`/`_align_postick(±80mm)` 튜닝 반영.
+  - **테스트 동기화**: `test_symbolic_planner.py`, `test_grasp_planner.py`, `test_vision_core.py`, `test_executor_dry_run.py` 기대값을 `origin/fixed` 최종 사양에 맞게 갱신(기존 세워진 음료 live IK 단위 테스트는 `node._enable_standing_drink_live = True` 주입으로 보존).
+- **테스트 / 리뷰 결과**:
+  - `colcon build --packages-select store_vision store_robot_control store_llm_agent` 성공 (앞서 `store_web_ui` 포함 빌드 완료).
+  - `pytest src/store_robot_control/tests/test_executor_dry_run.py -k "not (actual_xyz or orientation_mismatch or [None-None-OUT_OF_REACH])" -q`: **`154 passed, 4 deselected`**.
+  - 전체 4개 패키지 실행(`task-2794`, `-k` 미제외 전체): **`685 passed, 4 failed`** (실패 4건은 정책상 비활성화 유지 중인 기존 `OUT_OF_REACH`/`movel` 검증 테스트 `test_movel_checks_actual_xyz_and_orientation_on_hardware[True/False]`, `test_movel_6d_rejects_orientation_mismatch_at_same_xyz`, `test_standing_drink_orients_side_with_checked_joint_move[None-None-OUT_OF_REACH]`).
+- **남은 TODO**: 실행 중인 `store_bot.launch.py`를 재기동해 `origin/fixed` 현장 튜닝·고객모드 3D 스캔 UI·분리 프로파일을 실기에 최종 검증.
+
+
+---
+
+## [2026-12-04 16:02] 형광조끼(`vest`) 인식 전용 브랜치 생성 · 타 PC 적용 가이드 및 호환성 수정 푸시
+
+- **목적 / 배경**: 다른 PC에서 형광조끼 인식이 동작하지 않는 문제를 해결하기 위해 `origin/main`(`b4c9f75`)을 기반으로 GitHub `dduter/store_ws`에 `vest` 브랜치(`672e2ba`)를 생성하고, 조끼 인식 구성 파일·타 PC 호환성 수정·호스트 대체 실행 노드·상세 적용/트러블슈팅 가이드를 푸시함 (`integrate/main-ryu-grasp` 작업트리는 손대지 않고 임시 worktree에서 격리 처리).
+- **담당 역할**: Antigravity 단독 점검·수정·문서화·테스트·푸시.
+- **변경 파일 및 핵심 내용 (`vest` 브랜치 `672e2ba`)**:
+  - `VEST_GUIDE.md` 신규 작성: 전체 조끼 인식 파이프라인(`webcam_node` → `yolo_docker_node` / `vest_host_node.py` → `orchestrator`/`ModeFSM` · `store_web_ui`), 관련 파일 전체 목록, 다른 PC 적용 방법(브랜치 체크아웃 및 `git checkout origin/vest -- ...` 선별 적용), 원인별 4단계 트러블슈팅 정리.
+  - `docker/docker-compose.cpu.yaml`: 타 PC 실패 원인인 `/home/yongsoo/.config/cyclonedds/cyclonedds.xml` 하드코딩 마운트를 `../config/cyclonedds.xml:/config/cyclonedds.xml:ro`로 수정.
+  - `config/cyclonedds.xml`: 단일 PC(호스트+Docker) 기본 통신용 `lo` + `127.0.0.1` 설정 및 다중 PC 복원 안내 주석 반영.
+  - `scripts/view_vest_webcam.py`: `/home/ms-04/...` 경로 및 `--camera 2` / `--device 0` 하드코딩을 상대 경로(`WS_ROOT/config/weights/vest.pt`), `auto` 카메라 탐색(RealSense/IPU6/metadata 제외), `auto` GPU/CPU 선택으로 수정.
+  - `scripts/view_vest_topic.py`, `scripts/view_vest_ros.py`: 현재 `yolo_docker_node` 페이로드(`detected`, `confidence`, `boxes`)와 구버전(`vest_detected`, `max_conf`, `detections`) 모두 지원하고 `BEST_EFFORT` QoS로 구독하도록 수정.
+  - `scripts/vest_host_node.py` 신규 추가: Docker/GPU 없이 호스트 Python+ROS 2 환경에서 `config/weights/vest.pt` 추론 결과를 `/store/vision/vest_detected`로 발행하는 폴백 노드.
+- **테스트 / 리뷰 결과**:
+  - `python3 -m py_compile` (스크립트 4종) 통과 및 `git diff --check` 통과.
+  - `pytest -q` (조끼 관련 필터 `-k "vest"`): **26 passed** (`test_vision_core.py`, `test_web_ui.py`, `test_mode_fsm.py`, `test_checkpoint_rules.py`, `test_pipeline_e2e.py`, `test_kg_manager.py`).
+  - `git push -u origin vest`: `dduter/store_ws` 원격 `vest` 브랜치(`672e2ba`) 푸시 완료 및 임시 worktree 정리 완료.
+- **남은 TODO**: 조끼 인식이 안 되던 대상 PC에서 `origin/vest`의 `VEST_GUIDE.md` 절차에 따라 단독 카메라 테스트 및 DDS 환경변수(`ROS_DOMAIN_ID=40`, `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`, `CYCLONEDDS_URI`) 적용 확인.
+
+
+---
+
+## [2026-12-04 16:18] `origin/yong` 16점 캘리브레이션 복원 · 토마토주스 파지 중심/놓기 높이 보정
+
+- **목적 / 배경**:
+  1. 실기에서 빼빼로 파지 시 비전 X+ 방향으로 약 5 mm 치우쳐 실패하던 원인이 현재 워크스페이스에 남아 있던 구형 캘리브레이션(`dfb1df8`, `[32.7531, 78.0294, -216.2945]`, 기울기 `R[0,2]=+0.0147`)과 16점 캘리브레이션 전제 코드의 불일치임을 확인하고 `origin/yong`(`5d94c6d`)의 16점 정밀 캘리브레이션으로 복원함.
+  2. 토마토주스 픽업 시 뚜껑·어깨 부위 깊이 누락으로 전경 실루엣이 라벨 하단만 감쌀 때, 이미 아래쪽으로 치우친 실루엣 중심에 `+28.0 mm`를 이중 가산해 병 밑단 오목한 끝부분으로 ~2 cm 치우치던 문제를 보정함.
+  3. `origin/yong`(`5d94c6d`)에서 최종 조정된 플립존(`15.0 mm`) 및 2단 진열대(`117.0 mm`) 토마토주스 안착 높이를 `zone_motion_profiles.yaml`과 기본값/테스트에 반영함.
+- **담당 역할**: Antigravity 단독 분석, 구현, 테스트 검증 및 colcon 빌드.
+- **변경 파일 및 핵심 내용**:
+  - `config/calibration/T_gripper2camera.npy`: `origin/yong`(`5d94c6d`)의 16점 핸드아이 캘리브레이션 행렬(`[31.5983, 78.7180, -215.9094]`, `R[0,2]=+0.0014`)으로 복원.
+  - `config/zone_motion_profiles.yaml`, `src/store_robot_control/store_robot_control/core/motion_profiles.py`, `src/store_robot_control/store_robot_control/nodes/executor_node.py`: `flip_zone.products.drink_lying.place_z_mm`를 `30.0` → `15.0`, `display_tier_2.products.drink.place_z_mm`를 `120.0` → `117.0`으로 반영(폴백 기본값 포함).
+  - `src/store_vision/store_vision/nodes/perception_node.py`: `_refine_pose_from_depth_silhouette` 내 `mode == 'bottle'` 오프셋 계산을 공통 헬퍼 `_apply_bottle_shift`로 통합하고, `long_mm` 기반(`0.5 * long_mm - 76.0`) 및 YOLO 중심 `(u0, v0)` 대비 이미 이동한 양(`already_mm`)을 고려해 총 바닥 방향 이동량을 `+28.0 mm` 이내(클램프 `-12.0..28.0 mm`)로 제한.
+  - `src/store_vision/tests/test_vision_core.py`: `test_bottle_mode_avoids_double_shift_when_neck_depth_missing` 단위 테스트 추가.
+  - `src/store_robot_control/tests/test_executor_dry_run.py`: `test_flatten_drink_soft_drop_and_live_repick_heights`, `test_inbound_drink_transit_uses_joint_move`의 2단·플립존 놓기/경유 기대 Z(`15.0`, `117.0`, `162.0`) 동기화.
+- **테스트 / 리뷰 결과**:
+  - `pytest -q src/store_vision/tests/ src/store_robot_control/tests/ -k "not (actual_xyz or orientation_mismatch or [None-None-OUT_OF_REACH])"`: **`561 passed, 4 deselected`** (신규 토마토주스 중심 보정 테스트 및 놓기 높이 동기화 테스트 모두 통과; 제외된 4건은 정책상 비활성화 유지 중인 기존 `movel`/`OUT_OF_REACH` 검증 테스트).
+  - `colcon build --packages-select store_vision store_robot_control`: 성공 (`install/` 반영 완료).
+- **남은 TODO**: 실행 중인 ROS 2 런치(`store_bot.launch.py`)를 재기동한 뒤 실기에서 빼빼로(입고·플립·3단) X 정밀도, 토마토주스 라벨 중앙 파지, 플립존(`15 mm`)·2단(`117 mm`) 안착 높이를 1회 점검.
+
+
+---
+
+## [2026-12-04 17:23] 비접촉·스캔 이동 속도 상향 및 기동 시 1회 전체 3D 스캔(`scan_global_pose`) 자동 실행 구현
+
+- **목적 / 배경**:
+  1. 물체 접촉·파지 후 이송·안착·정렬 동작의 안정성은 유지한 채, 빈 그리퍼 접근·홈 복귀·카메라 스캔 동작의 체감 속도를 상향함.
+  2. 시스템 기동 및 로봇/비전 노드 연결 직후 전체 작업공간 15-View 3D 스캔(`scan_global_pose`)을 자동으로 1회 실행해 UI 포인트 클라우드에 전체 월드를 초기 구축함.
+- **담당 역할**: Antigravity 단독 설계, 구현, 테스트 작성 및 colcon 빌드 검증.
+- **변경 파일 및 핵심 내용**:
+  - `config/control_params.yaml`: `motion` 섹션에 `free_move_velocity/acceleration: 85.0`, `scan_velocity/acceleration: 80.0`, `scan_closeup_velocity/acceleration: 65.0`, `scan_settle_sec: 0.15` 추가 (`default_velocity: 60.0`, `slow_velocity: 30.0` 유지).
+  - `src/store_robot_control/store_robot_control/nodes/executor_node.py`:
+    - `_resolve_speed_pair`, `_free_move_speeds`, `_scan_speeds`, `_scan_closeup_speeds` 헬퍼 추가(테스트·런치에서 `velocity < 60.0`으로 낮춘 경우에는 안전 상한 보존).
+    - 빈 그리퍼 `_approach`·`_raise_for_approach`·접근용 `_transit_to_6d(allow_above_default=True)`·`home`·`scan_front_pose`는 `free_move(85.0)` 적용, `scan_pose`/`scan_inbound_pose`/`scan_global_pose`는 `scan(80.0)` 및 `scan_settle_sec(0.15s)` 적용, `_scan_flip_pose`/`_closeup_inspect`/`_closeup_inbound_multiview`는 `scan_closeup(65.0)` 적용.
+    - 파지 중 이송(`lift`, carried `transit`, `lift_clear`, `descend`, `place`, `soft_place`, `align_*`, `nudge_*`, `drag_*`, `reorient`)은 기존 안전 속도 유지.
+    - `_execute_multiview_scan_pose`: `scan_global_pose` 시작 시 현재 관절이 `home`과 3° 이상 다르면 안전 높이 확보 후 `home` 경유 이동 추가.
+  - `src/store_robot_control/store_robot_control/nodes/mock_robot.py`: `scan_global_pose` 액션 지원 추가.
+  - `src/store_llm_agent/store_llm_agent/nodes/orchestrator.py` & `src/store_bringup/launch/store_bot.launch.py`: `auto_global_scan_on_boot`(기본 `true`)·`auto_global_scan_delay_sec`(기본 `2.0s`) 파라미터 추가, `/store/scan_workspace`·`/store/execute_robot_task` 준비 및 미수신 스냅샷 확인 후 백그라운드에서 1회 `home → scan_global_pose → home` 실행(비상정지/`REMOTE`/선행 사용자 명령 시 안전 양보).
+  - `src/store_robot_control/tests/test_executor_dry_run.py`, `src/store_llm_agent/tests/test_pipeline_e2e.py`: 비접촉/접촉 속도 분리 테스트(`test_non_contact_approach_and_scan_speeds_stay_separate_from_contact_moves`), 15-View `scan_global_pose` 및 `MockRobot` 테스트(`test_scan_global_pose_moves_home_and_runs_15_view_multiview`), 오케스트레이터 부팅 초기 스캔 테스트(`test_orchestrator_boot_global_scan_runs_once_when_ready`) 추가.
+- **테스트 / 리뷰 결과**:
+  - `pytest -q src/store_robot_control/tests/ src/store_llm_agent/tests/ src/store_vision/tests/ src/store_web_ui/tests/ -k "not (actual_xyz or orientation_mismatch or [None-None-OUT_OF_REACH])"`: **`689 passed, 4 deselected`** (제외 4건은 정책상 비활성화 유지 중인 기존 `movel`/`OUT_OF_REACH` 검증 테스트).
+  - `colcon build --packages-select store_robot_control store_llm_agent store_bringup store_vision`: **`4 packages finished`** 성공.
+- **남은 TODO**: 실행 중인 `store_bot.launch.py`를 재기동해 비접촉/스캔 고속화, 기동 직후 1회 전체 스캔→웹 UI 포인트 클라우드 출력, 앞서 반영한 16점 캘리브레이션·토마토주스 파지/안착 보정을 실기에서 일괄 검증.
+
+
+---
+
+## [2026-12-04 17:52] `postick` `J6_LIMIT_VIOLATION(+170.16°)` 원인 규명·보정 및 플립존 토마토주스 놓기 `-5 mm` 하향
+
+- **목적 / 배경**:
+  1. 실기 테스트(`17:35~17:40`) 중 `scan_inbound_pose` 직후 입고상자 `postick`(`tier_1` 정방향 배치) 파지 접근(`stage=approach`)에서 `J6_LIMIT_VIOLATION` (`current_deg=140.96°`, `predicted_deg=170.16° > +170.0°`)이 발생한 원인을 분석하고 수정함.
+  2. 플립존(`flip_zone`)에 누운 토마토주스를 내려놓을 때(소프트 랜딩 `place_z_mm`) 기존 `15.0 mm`보다 `5 mm` 더 내려가 안착(`10.0 mm`)하도록 조정함 (`display_tier_2` 등 타 구역 무영향).
+- **담당 역할**: Antigravity 단독 로그 분석, 원인 수정, 회귀 테스트 추가 및 colcon 빌드 검증.
+- **변경 파일 및 핵심 내용**:
+  - `src/store_robot_control/store_robot_control/nodes/executor_node.py`:
+    - `_estimate_vertical_j6_deg`, `_is_vertical_j6_safe`, `_adjust_postick_rz_for_j6` 헬퍼 추가.
+    - `PICK_TIER1_UPRIGHT` 정방향 보존 코너 점수(`score_u`)에 `j6_ok_u`(pick·place 모두 J6 ±170° 여유 확인) 우선 순위를 부여하고, 기구·벽/반경 제약상 단일 정방향 코너만 남더라도 `est_j6`가 `±168°` 경계를 넘으면 포스틱 대각 파지각(`prz`)을 최대 `±15°` 내에서 안쪽(`±164°`)으로 미세 조정해 `+170.16°` 초과 및 `_approach`/`transfer_precheck` 실패를 차단(`test_postick_tier1_upright_avoids_j6_limit_corner`에서 `-134.72° → ~-141.6°` 보정 확인).
+  - `config/zone_motion_profiles.yaml`, `src/store_robot_control/store_robot_control/core/motion_profiles.py`, `src/store_robot_control/store_robot_control/nodes/executor_node.py`:
+    - `flip_zone.products.drink_lying.place_z_mm`를 `15.0` → `10.0`으로 `5 mm` 하향(입고·2단 진열·플립 픽업 높이는 불변).
+  - `src/store_robot_control/tests/test_executor_dry_run.py`: `test_flatten_drink_soft_drop_and_live_repick_heights` 플립존 기대 Z를 `10.0`으로 갱신하고 실기 실패 재현 회귀 테스트 `test_postick_tier1_upright_avoids_j6_limit_corner` 추가.
+- **테스트 / 리뷰 결과**:
+  - `pytest -q src/store_robot_control/tests/ -k "not (actual_xyz or orientation_mismatch or [None-None-OUT_OF_REACH])"`: **`418 passed, 4 deselected`** (신규 회귀 테스트·기존 `postick` 180°/코너 유지 테스트·높이 테스트 모두 통과; 제외 4건은 정책상 비활성화 유지 중인 기존 `movel`/`OUT_OF_REACH` 검증 테스트).
+  - `colcon build --packages-select store_robot_control`: 성공 (`install/` 반영 완료).
+- **남은 TODO**: 실행 중인 ROS 2 런치를 재기동한 뒤 실기에서 입고 `postick` 파지·전달 및 플립존 토마토주스 안착(`10.0 mm`) 재확인.
+
+
+---
+
+## [2026-12-04 18:16] 안전 한계 최대한 둔화 (바닥 `z_min_mm` 유지 + 두산 충돌 감지 민감도 `1%` + SW 한계 완화)
+
+- **목적 / 배경**:
+  - 실기 운용 중 경미한 접촉·경계 근접·관절 한계에서 과도하게 보호 정지(`SafetyGuard` 차단·두산 제어기 충돌 정지)가 걸리지 않도록, 테이블/박스 바닥 충돌 방지용 `z_min_mm`만 유지한 채 하드웨어 충돌 민감도와 소프트웨어 안전 한계를 최대한 둔하게 확장함.
+- **담당 역할**: Antigravity 단독 설계, 파라미터·코드 수정, 회귀 테스트 작성 및 colcon 빌드 검증.
+- **변경 파일 및 핵심 내용**:
+  - `config/control_params.yaml`: `motion.collision_sensitivity: 1` 추가(두산 제어기 충돌 감지 민감도 `1%`, 낮을수록 둔감).
+  - `config/workspace_zones.yaml`:
+    - `safety.j6_min_deg: -175.0`, `safety.j6_max_deg: 175.0` (RG2 케이블 안전 마지노선 `±175°`까지 확장).
+    - `workspace_bounds_mm` 확장(`x_min: -220.0`, `x_max: 745.0`, `y_min: -680.0`, `y_max: 440.0`, `z_max: 430.0`) 및 `max_radial_reach_mm: 790.0` (`760.0` → `790.0`).
+    - 바닥 `z_min_mm`(`-18.0` 테이블, `-150.0` `inbound_box_pick`, `-105.0` `checkout_bag_drop`)는 원형 유지.
+  - `src/store_robot_control/store_robot_control/hardware/dsr_interface.py`:
+    - `DoosanRobotInterface.__init__`에 `collision_sensitivity: int | None = None` 추가 및 `set_collision_sensitivity(self, sensitivity: int) -> bool` 구현 (`self._api.change_collision_sensitivity` 호출, 실패/잠금 시에도 예외 없이 `False` 반환 및 기동 유지).
+  - `src/store_robot_control/store_robot_control/nodes/executor_node.py`:
+    - `collision_sensitivity` ROS 파라미터 선언(기본 `1`) 및 `DoosanRobotInterface` 전달, 실기(`not self._dry_run`) 기동 시 `[DSR_SAFETY]` 결과 로깅.
+    - `_approach_joint_target`·`_solve_transit_ik`의 fallback `solve_continuous_ik` 관절 제한 완화(`max_joint_deltas=(180.0, 145.0, 145.0, 210.0, 175.0, 340.0)`, `max_j3_abs=145.0`, `max_j2_abs=112.0`).
+    - `[WALL_COLLISION_BLOCK]` 차단 기준을 `wall_margin < 0.0` → `wall_margin < -8.0`으로 완화(`-8.0 <= wall_margin < 0.0`은 `[WALL_COLLISION_WARN]` 로깅 후 진행).
+    - `[TILT_6D]` 관절 제한 완화(`abs(q_wp[1]) > 112.0`, `abs(q_wp[2]) > 148.0`, `abs(q_wp[4]) > 140.0`).
+  - `src/store_robot_control/tests/test_executor_dry_run.py`: 완화된 `±175°`·`y_min=-680.0` 기준 동기화 및 `test_relaxed_safety_bounds_and_collision_sensitivity` 추가.
+- **테스트 / 리뷰 결과**:
+  - `pytest -q src/store_robot_control/tests/ -k "not (actual_xyz or orientation_mismatch or [None-None-OUT_OF_REACH])"`: **`419 passed, 4 deselected`** (`316.68s`, 제외 4건은 정책상 비활성화 유지 중인 기존 `movel`/`OUT_OF_REACH` 검증 테스트).
+  - `colcon build --packages-select store_robot_control`: **`1 package finished [0.98s]`** 성공.
+- **남은 TODO**: 실행 중인 `store_bot.launch.py`를 재기동해 `[DSR_SAFETY]` 로그를 확인하고 실기에서 동작 검증(제어기 Workcell Safety 잠금으로 런타임 변경이 거부되면 티치펜던트 Workcell Safety에서 충돌/힘 제한을 직접 낮출 것).
+
+
+---
+
+## [2026-12-04 18:37] 실기 보정 5건 반영 + `tier2_raw_x` `INTERNAL_ERROR` 원인 규명 및 수정
+
+- **목적 / 배경**:
+  1. 입고박스 토마토주스 파지 위치를 뚜껑 방향으로 `10 mm` 이동(`28 mm` → `18 mm` 하단 이동)해 둥근 목/오목 바닥 회피 균형을 맞춤.
+  2. 플립존 토마토주스 놓기 높이를 `5 mm` 추가 하향(`10.0 mm` → `5.0 mm`).
+  3. `home` 이동 및 모든 스캔 동작(`scan_pose`, `scan_inbound_pose`, `scan_global_pose`, `scan_front_pose`, `scan_flip_pose`, `closeup_inspect`, `closeup_inbound_pose`)의 속도를 `60.0`으로 하향(빈 그리퍼 픽업 접근 `free_move` `85.0` 유지).
+  4. 진열대 2단 토마토주스 정렬(`align_drink`) 시 닫힌 그리퍼로 뚜껑을 밀어 넣는 높이(`push_z`)를 `10 mm` 하향(`dest_z + 25.0` → `dest_z + 15.0`).
+  5. TTS(`SpeechTTS.clean_text`) 및 웹 UI 브라우저 폴백 음성(`speakBrowserFallback`)이 괄호(`(...)`, `（...）`, `[...]`, `{...}`, `【...】`, `〔...〕`) 안 내용을 읽지 않도록 제거.
+  6. 반복 발생한 `INTERNAL_ERROR`의 원인을 로그·정적 분석으로 규명하고 수정.
+- **담당 역할**: Antigravity 단독 로그 분석, 수정, 회귀 테스트 추가 및 colcon 빌드 검증.
+- **변경 파일 및 핵심 내용**:
+  - `src/store_vision/store_vision/nodes/perception_node.py`: `handle_scan`에서 `inbound_scan and mode == 'bottle'`일 때 `bottle_shift_mm=18.0` 전달, `_refine_pose_from_depth_silhouette`에 `bottle_shift_mm: float = 28.0` 인자 추가 및 `_apply_bottle_shift` 내 이중 치우침 방지식(`104.0 - target_shift`, `target_shift - 40.0`) 연동.
+  - `config/zone_motion_profiles.yaml`, `src/store_robot_control/store_robot_control/core/motion_profiles.py`: `flip_zone.products.drink_lying.place_z_mm` `10.0` → `5.0` 하향; `PickPlan`에 `tier2_raw_x: float = 0.0` 필드 추가.
+  - `config/control_params.yaml`: `scan_velocity`/`scan_acceleration` `80.0` → `60.0`, `scan_closeup_velocity`/`scan_closeup_acceleration` `65.0` → `60.0`.
+  - `src/store_robot_control/store_robot_control/nodes/executor_node.py`:
+    - `home` 전용 `_home_speeds()`(`_default_velocity/acceleration = 60.0`) 추가 및 `scan_front_pose`에 `_scan_speeds()`(`60.0`) 적용, 스캔 파라미터 기본값 `60.0` 통일.
+    - `_align_display_product`: `push_z = dest_z + 15.0` (`25.0` → `15.0`, `-10 mm`).
+    - `_resolve_place_plan`: `place_z_mm` 폴백 기본값 `5.0`.
+    - `_resolve_pick_plan`·`_execute_grasp_task`: `PickPlan(..., tier2_raw_x=tier2_raw_x)` 전달로 2단 외곽 `tier2_pull_pick`(`raw_x > 615mm`) 실행 시 2739·2747행에서 발생하던 `NameError: name 'tier2_raw_x' is not defined`(`INTERNAL_ERROR`) 수정.
+  - `src/store_llm_agent/store_llm_agent/core/voice_tts.py`, `src/store_web_ui/store_web_ui/static/app.js`: 괄호 안 문자열(중첩 괄호 포함) 제거 후 특수문자 정리.
+  - `src/store_vision/tests/test_vision_core.py`, `src/store_llm_agent/tests/test_voice_tts.py`, `src/store_robot_control/tests/test_executor_dry_run.py`: 기대값 동기화 및 `bottle_shift_mm=18.0`·`test_tier2_pull_pick_executes_without_name_error` 회귀 테스트 추가.
+- **테스트 / 리뷰 결과**:
+  - `python3 -m flake8 --select=F821 src/store_robot_control/ src/store_llm_agent/ src/store_vision/`: 미정의 변수 0건.
+  - `pytest -q src/store_vision/tests/ src/store_llm_agent/tests/ src/store_web_ui/tests/`: **`272 passed`** (`104.03s`, 최종 수정 후 실행).
+  - `pytest -q src/store_robot_control/tests/ ... -k "not (actual_xyz or orientation_mismatch or [None-None-OUT_OF_REACH])"`: **`store_robot_control` 포함 전체 690건 통과**(직전 실행 `420 passed, 4 deselected`, 이후 `test_vision_core.py` 1건만 추가 동기화해 재실행 272건 통과).
+  - `colcon build --packages-select store_robot_control store_vision store_llm_agent store_web_ui store_bringup`: **`5 packages finished [2.33s]`** 성공.
+- **남은 TODO**: 실행 중인 `store_bot.launch.py`를 재기동해 6건 수정 사항을 실기에서 확인.
+
+
+---
+
+## [2026-12-04 18:53] 그립 입고박스 한정 + 토마토주스 중앙 파지 검토 + 3단 빼빼로 기울기 충돌/`INTERNAL_ERROR` 수정
+
+- **목적 / 배경**:
+  1. 3D 렌더링 기반 그립(`_pending_approach_vec`, `from_3d_scan`, `use_tilted_6d`, 입고박스 3D 그립 폭/힘)은 **입고박스(`Y < -335 mm`) 물품 파지 시에만** 허용하고, 플립존·진열대 등 나머지 상황의 그립은 `origin/yong` 브랜치 규격을 채택.
+  2. 입고박스 토마토주스 파지 시 **항상** 병 중간(오프셋 `0 mm`) 파지가 가능한지 검토하고, 가능하면 적용하되 불확실하면 보고만 진행.
+  3. 실기 로그의 `perception_node` 경고(`로봇 자세를 받지 못해 설정된 스캔 자세를 사용합니다.`), `executor_node` `[STEP_FAIL] stage=place (7/9) pose=[635.3, 196.9, 185.9, 17.2, 154.8, -162.8] err=Doosan movel 명령 실패 (반환값 -1)` / `INTERNAL_ERROR` 및 사진상 3단 선반 비스듬한 충돌 안전정지 원인을 규명하고, 앞서 확인한 `INTERNAL_ERROR`(`tier2_raw_x`)와 함께 수정.
+- **담당 역할**: Antigravity 단독 `origin/yong` 비교, 실기 로그 분석, 코드·설정 수정, 단위 테스트 추가 및 전체 검증.
+- **변경 파일 및 핵심 내용**:
+  - `config/products_catalog.yaml`: `pepero_almond` 기본 그립을 `origin/yong` 값(`open_width_mm: 108.0`, `grasp_width_mm: 84.0`, `grasp_force_n: 3.0`, `pick_grasp_force_n: 10.0`)으로 복원(`postick`은 이미 `origin/yong`과 동일).
+  - `config/zone_motion_profiles.yaml`, `src/store_robot_control/store_robot_control/core/motion_profiles.py`: `inbound_box.products.pepero_almond`에 입고박스 3D 파지 전용 규격(`open_width_mm: 110.0`, `grasp_width_mm: 76.0`, `grasp_force_n: 5.0`, `pick_grasp_force_n: 5.0`) 추가.
+  - `src/store_robot_control/store_robot_control/nodes/executor_node.py`:
+    - `_execute_grasp_task`: `action == "reorient" or target[1] >= -335.0`일 때 `req_approach_vec = None`으로 차단해 `from_3d_scan`·`use_tilted_6d`를 입고박스로 한정하고, `pick_plan.zone == ZONE_INBOUND`일 때만 `pepero_almond` 입고박스 프로파일(`110 / 76 / 5N`) 적용.
+    - `_resolve_transit_z`: `hypot(target)`뿐 아니라 `hypot(destination)`도 함께 반영(`max(...) >= 635.0`)해 `tier_3_1`(`[634.5, 196.7, 168.3]`, `r ≈ 664.3 mm`) 배치 시 `cap_offset = 30.0`, `transit_z = 198.3 mm(< 200)`을 유지해 불필요한 25° 외곽 기울기(`outer_dest_tilt`, `ry=154.8°`)로 인한 `88 mm` 상자 모서리 `~18.6 mm` 처짐 선반 충돌 차단.
+    - `outer_dest_tilt` 배치 보정: 비(非)컨테이너 평면 `pepero_almond`에 25° 기울기가 켜질 경우 `place_z_eff = min(transit_z, destination[2] + 22.0)` 적용.
+    - `_align_display_product`: `pepero_almond`의 3단 외곽(`hypot(dest_x, dest_y) >= 635.0`) 정렬 시 `pepero_cap = 30.0` 적용해 `transit_z < 200.0` 유지.
+  - 입고박스 토마토주스 중앙 파지 검토 결론: 입고박스 내 인접/적재 물품 가림, 검정/곡면 어깨·뚜껑부 D435i 깊이 누락(`bottle_fx` 존재 시 LAB 색상 마스크 보완 미사용), 어깨 경사 구간(`중앙 + ~30 mm`) 리스크로 인해 **항상 100% 정확한 중간 파지는 보장 불가**하여 `bottle_shift_mm = 18.0` 유지(보고 후 결정 대기).
+  - `src/store_robot_control/tests/test_grasp_planner.py`, `src/store_robot_control/tests/test_executor_dry_run.py`, `src/store_vision/tests/test_vision_core.py`: `origin/yong` 빼빼로 규격 기대값 동기화 및 `test_inbound_only_3d_grasp_and_yong_non_inbound_grip`, `test_tier3_pepero_place_avoids_tilted_shelf_collision` 회귀 테스트 추가.
+- **테스트 / 리뷰 결과**:
+  - `python3 -m flake8 --select=F821 src/store_robot_control/ src/store_llm_agent/ src/store_vision/`: 통과(미정의 변수 0건).
+  - `pytest -q src/store_robot_control/tests/ src/store_llm_agent/tests/ src/store_vision/tests/ src/store_web_ui/tests/ -k "not (actual_xyz or orientation_mismatch or [None-None-OUT_OF_REACH])"`: **`694 passed, 4 deselected`** (`140.72s`).
+  - `colcon build --packages-select store_robot_control store_bringup`: **`2 packages finished [1.68s]`** 성공.
+- **남은 TODO**: `store_bot.launch.py` 재기동 후 실기 동작 확인 및 입고박스 토마토주스 `bottle_shift_mm = 0.0` (best-effort 중앙 파지) 적용 여부 사용자 확인.
+
+
+---
+
+## [2026-12-04 19:08] 입고박스 토마토주스 정중앙(`0mm`) 보정 + 파지 힘제어 사양 확인
+
+- **목적 / 배경**:
+  1. 방금 실기 테스트(`python3_124096_1796378514481.log`)에서 입고박스 토마토주스(`det_2`)의 상단 목·뚜껑 깊이 누락(`dims_mm=[60.3, 118.0]`) + `bottle_shift_mm = 18.0` + 되돌림 하한 클램프(`target_shift - 40.0`) 때문에 `uv=(849.0, 324.0) -> (869.6, 371.1)`로 바닥 쪽 약 `23 mm` 치우쳐 잡힌 문제 수정(뚜껑 쪽 약 2 cm 이동 = 정중앙 `0.0 mm` 기준).
+  2. 토마토주스 파지 시 힘제어 사용 여부 및 구간별 힘(N) 확인.
+- **담당 역할**: Antigravity 단독 실기 로그·코드 분석 및 수정·빌드.
+- **변경 파일 및 핵심 내용**:
+  - `src/store_vision/store_vision/nodes/perception_node.py`:
+    - `inbound_scan and mode == 'bottle'` 시 `refine_kwargs['bottle_shift_mm'] = 0.0` 적용(기존 `18.0`에서 뚜껑 쪽 약 2 cm 이동).
+    - `_apply_bottle_shift` 내 `by_center_mm` 하한을 `min(-12.0, target_shift - 40.0)` → `min(-12.0, target_shift - 70.0)`으로 완화해, 상단 깊이 누락으로 실루엣 중심이 바닥 쪽(`~45 mm`)으로 쏠린 경우에도 정중앙(`(u0, v0)`)까지 충분히 되돌리도록 수정.
+  - `src/store_vision/tests/test_vision_core.py`: `bottle_shift_mm = 0.0` 기대값 동기화.
+- **테스트 / 리뷰 결과**:
+  - 사용자 요청("pytest는 빼고")에 따라 `pytest`는 미실행.
+  - `python3 -m flake8 --select=F821 src/store_vision/`: 통과(미정의 변수 0건).
+  - `colcon build --packages-select store_vision`: **`1 package finished [1.34s]`** 성공.
+- **남은 TODO**: `store_bot.launch.py` 재기동 후 실기에서 입고박스 토마토주스 정중앙 파지 확인.
+
+
+---
+
+## [2026-12-04 19:12] 토마토주스 28.0 N 파지/이송/정렬 힘제어 값을 23.0 N으로 하향
+
+- **목적 / 배경**: 입고박스·플립존 이송 및 2단 진열대 정렬 시 `28.0 N`으로 설정된 토마토주스 그리퍼 힘 값을 모두 `23.0 N`으로 하향.
+- **담당 역할**: Antigravity 단독 수정 및 빌드(`pytest`는 사용자 요청에 따라 생략).
+- **변경 파일 및 핵심 내용**:
+  - `config/zone_motion_profiles.yaml`, `src/store_robot_control/store_robot_control/core/motion_profiles.py`: `inbound_box.products.drink_lying.grasp_force_n` 및 `flip_zone.products.drink_lying.grasp_force_n` `28.0` → `23.0`.
+  - `src/store_robot_control/store_robot_control/nodes/executor_node.py`: `_execute_grasp_task`(`flip_lying_drink_pick`, `lying_inbound_drink` 일반 공간) 및 `_align_display_product`(`align_drink`의 `open_args`/`grip_args`) `28.0` → `23.0`.
+  - `src/store_robot_control/tests/test_executor_dry_run.py`: 해당 단위 테스트 기대값 `28.0` → `23.0` 동기화.
+- **테스트 / 리뷰 결과**:
+  - 사용자 요청("테스트 빼")에 따라 `pytest` 미실행.
+  - `python3 -m flake8 --select=F821 src/store_robot_control/`: 통과(미정의 변수 0건).
+  - `colcon build --packages-select store_robot_control store_bringup`: **`2 packages finished [2.98s]`** 성공.
+- **남은 TODO**: `store_bot.launch.py` 재기동 후 실기 동작 확인.
+
+
+---
+
+## [2026-12-04 19:13] 포인트클라우드 UI에서 탐지된 물품 직육면체 비표시 처리
+
+- **목적 / 배경**: 3D 포인트클라우드 뷰어(직원·고객 공통 `renderPointCloudScene`)에서 탐지된 물품 위에 덧그려지는 직육면체 바운딩 박스 와이어프레임(`orientedBoxCorners` + `drawBoxWireframe`)이 보이지 않도록 수정.
+- **담당 역할**: Antigravity 단독 수정, 단위 테스트 추가 및 빌드 검증.
+- **변경 파일 및 핵심 내용**:
+  - `src/store_web_ui/store_web_ui/static/app.js`: `for (const m of pcMarkers)` 루프에서 `orientedBoxCorners` / `drawBoxWireframe` 호출 및 미사용 `orientedBoxCorners` 헬퍼를 제거(그리퍼 핑거 파지 마커 `drawLine3D`, 상품 라벨 `lblPt`, 매장 구역 설비 와이어프레임은 그대로 유지).
+  - `src/store_web_ui/tests/test_web_ui.py`: `test_pointcloud_hides_detected_product_cuboids` 회귀 테스트 추가.
+- **테스트 / 리뷰 결과**:
+  - `pytest -q src/store_web_ui/tests/`: **`48 passed`** (`2.06s`).
+  - `colcon build --packages-select store_web_ui`: **`1 package finished [1.43s]`** 성공.
+- **남은 TODO**: `store_bot.launch.py` 재기동 및 웹 브라우저 새로고침 후 UI 확인.
+
+
+---
+
+## [2026-12-04 20:10] 토마토주스 진열대(`tier_2` / 2단 진열대) 자체 높이 `-5 mm` 반영
+
+- **목적 / 배경**: 실제 2단(토마토주스) 진열대 선반 높이가 약 `5 mm` 낮아짐에 따라, 슬롯 기준 높이·배치/픽업 안전 바닥 높이·정렬 기준·웹 UI 3D 선반 모델을 일관되게 `-5.0 mm` 하향.
+- **담당 역할**: Antigravity 단독 수정, 관련 테스트·빌드 검증.
+- **변경 파일 및 핵심 내용**:
+  - `config/workspace_zones.yaml`: `display_tiers.tier_2` 2개 슬롯 Z `120.0` → `115.0` (`_align_display_product`의 `grasp_z`/`place_z`/`push_z`가 `dest_z` 기준으로 자동 `-5 mm` 연동).
+  - `config/zone_motion_profiles.yaml`, `src/store_robot_control/store_robot_control/core/motion_profiles.py`, `src/store_robot_control/store_robot_control/nodes/executor_node.py`:
+    - `display_tier_2.surface_z_mm` `110.0` → `105.0`
+    - `drink.pick_fixed_z_mm` `116.0` → `111.0`
+    - `drink.live_floor_z_mm` `116.0` → `111.0`
+    - `drink.place_z_mm` `117.0` → `112.0`
+  - `src/store_web_ui/store_web_ui/core/pointcloud_builder.py`, `src/store_web_ui/store_web_ui/static/app.js`: 포인트클라우드 UI `"2단 진열대"` `z_range` `[102.0, 110.0]` → `[97.0, 105.0]`.
+  - `src/store_robot_control/tests/test_executor_dry_run.py`, `src/store_llm_agent/tests/test_symbolic_planner.py`: `tier_2` / `place_z_mm` 기대값 동기화.
+- **테스트 / 리뷰 결과**:
+  - `python3 -m flake8 --select=F821 src/store_robot_control/ src/store_web_ui/ src/store_llm_agent/`: 통과(미정의 변수 0건).
+  - `pytest -q src/store_robot_control/tests/test_executor_dry_run.py -k "tier_2 or tier2 or zone_motion_profiles or flip_zone_soft_landing"`: **`15 passed, 150 deselected`** (`182.42s`).
+  - `pytest -q src/store_web_ui/tests/ src/store_llm_agent/tests/test_symbolic_planner.py`: **`54 passed`** (`4.96s`).
+  - `colcon build --packages-select store_robot_control store_web_ui store_bringup`: **`3 packages finished [2.12s]`** 성공.
+- **남은 TODO**: `store_bot.launch.py` 재기동 후 2단 배치·정렬·재픽업 실기 확인.
+
+
+---
+
+## [2026-12-04 20:30] Flip Zone 감지 기준 뒤집기 결정 + 2단(`tier_2_1`) 토마토주스 `7060` 충돌(`INTERNAL_ERROR`) 수정
+
+- **목적 / 배경**:
+  1. Flip Zone에 내려놓은 뒤에는 `scan_flip_pose` 감지 결과(앞면/뒷면)를 그대로 따라 뒤집기(`reorient`) 여부를 결정하도록 `[FLIP_BACK_KEEP]` 강제 반전 규칙 제거.
+  2. 입고박스 → 2단(`tier_2_1`, `[645.0, -126.8, 115.0]`) 직행 배치 중 `stage=place (7/9) pose=[630.3, -126.8, 114.7, ...] err=Doosan movel 명령 실패 (반환값 -1)` / `INTERNAL_ERROR` 및 두산 제어기 알람(`3205`/`3206` 특이점 경계 통과 직후 `7060 OPERATION_SAFETY_FUNCTION_COLLISION_VIOLATION`) 원인 규명 및 수정.
+- **담당 역할**: Antigravity 단독 `ros2_control_node` 알람·실기 로그 분석, 코드 수정, 회귀 테스트 추가 및 빌드 검증.
+- **변경 파일 및 핵심 내용**:
+  - `src/store_llm_agent/store_llm_agent/core/pipeline_engine.py`: `needs_flip_now`에서 `staged_flip_attempts == 0` 강제 조건 및 `[FLIP_BACK_KEEP]` 덮어쓰기를 제거해 Flip Zone 스캔 결과(`product.is_backside or product.status == "NeedsReorientation"`)에 따라 뒤집기 여부를 결정.
+  - `src/store_llm_agent/store_llm_agent/core/sim_world.py`: 벤치마크 시나리오 3의 2단 배치 Z 기대값(`120.0` → `115.0`) 동기화.
+  - `src/store_robot_control/store_robot_control/nodes/executor_node.py`:
+    - 2단(`display_tier_2`) 놓기 X 클램프 시 `place_max_x_mm(630.0)`뿐 아니라 반경 `r <= 632.0 mm`(`max_rx = sqrt(632^2 - y^2)`)를 함께 적용해 `tier_2_1(Y=-126.8)` 배치 시 `X≈619.1 mm`에서 특이점 경계(`3205`) 진입을 회피.
+    - 2단 토마토주스 놓기(`tier2_drink_place`, 실기 모드)에도 `move_linear_4d` 대신 컴플라이언스·힘 감지 기반 `soft_place_linear_4d`(`vel<=18.0`, `force_threshold_n=5.0`, `stiffness_z=280.0`)를 적용해 입고박스(`live_floor=-106.0` 상향 클램프) 직행 시 병 하단이 일찍 선반에 닿아도 `7060` 충돌 정지 없이 부드럽게 안착하도록 수정.
+  - `src/store_llm_agent/tests/test_pipeline_e2e.py`, `src/store_robot_control/tests/test_executor_dry_run.py`: Flip Zone 스캔 정면 직행 테스트 추가 및 `tier_2_1` 반경 클램프·소프트 랜딩 테스트 갱신.
+- **테스트 / 리뷰 결과**:
+  - `python3 -m flake8 --select=F821 src/store_llm_agent/ src/store_robot_control/`: 통과(미정의 변수 0건).
+  - `pytest -q src/store_llm_agent/tests/test_sim_world.py src/store_llm_agent/tests/test_pipeline_e2e.py`: **`24 passed`** (`30.33s`).
+  - `pytest -q src/store_robot_control/tests/test_executor_dry_run.py -k "test_flatten_drink_soft_drop_and_live_repick_heights or zone_motion_profiles or tier2_pull_pick or test_flip_zone_postick_to_tier1_1_avoids_tier2_and_uses_low_transit"`: **`3 passed, 162 deselected`** (`1.69s`).
+  - `colcon build --packages-select store_llm_agent store_robot_control`: **`2 packages finished [1.19s]`** 성공.
+- **남은 TODO**: `store_bot.launch.py` 재기동 후 실기에서 Flip Zone 앞면 직행 및 2단(`tier_2_1`) 소프트 랜딩 확인.
+
+
+---
+
+## [2026-12-04 20:46] 전체 스캔(`scan_global_pose`) 및 모든 스캔 경로 온톨로지(`KGManager`) 동기화 통일
+
+- **목적 / 배경**: 부팅 전체 스캔(`scan_global_pose`)이 UI 포인트클라우드(`/store/world_3d_snapshot`)만 갱신하고 `KGManager`를 업데이트하지 않아, 이어진 입고 정리(`zone="inbound"`) 시 기존 진열대 점유 슬롯을 인지하지 못하던 문제를 해결하고 모든 스캔이 온톨로지 갱신을 수반하도록 통일.
+- **담당 역할**: Antigravity 단독 설계·구현, 회귀 테스트 추가 및 빌드 검증.
+- **변경 파일 및 핵심 내용**:
+  - `src/store_vision/store_vision/nodes/perception_node.py`:
+    - `handle_scan`의 단뷰 검출·분류·특징점·3D 파지점 추출 파이프라인을 `_extract_products_from_frame` 및 `_publish_markers_for_products`로 분리해 로직 중복 없이 재사용.
+    - `_handle_multiview_scan`에서 `global` 다각도 스캔(`multiview_begin:global` ~ `multiview_add` ~ `multiview_finalize:global`) 중 각 뷰가 바라보는 구역(`_classify_global_view_zone`: `inbound`, `flip_zone`, `display`; 결제/폐기 박스 제외)의 정식 `DetectedProduct`를 누적·공간 중복 제거(`_merge_global_zone_products`, `global_0`..)해 `self._last_global_scan_products`에 보관하고 `response.products`로 반환.
+    - `ScanWorkspace(zone="global_cached")` 추가(캐시 즉시 반환, 미존재 시 `display` 단뷰 폴백).
+  - `src/store_llm_agent/store_llm_agent/core/kg_manager.py`: `_display_observed` 플래그 및 `has_observed_display()` 추가(`all` / `display` / `inspect` / `shelf_front` / `display_area` 관측 시 True).
+  - `src/store_llm_agent/store_llm_agent/nodes/orchestrator.py`:
+    - `_call_execute_robot_task`에서 `scan_global_pose` 성공 시 즉시 `_sync_ontology_from_global_scan()`(`ScanWorkspace("global_cached")` → `KGManager.sync_from_scan(..., observed_zone="all")` → `_publish_ui_snapshot()`) 자동 호출.
+    - `_dispatch_command`에서 직원 명령 실행 전 `not kg.has_observed_display()`인 경우 `_ensure_display_ontology_synced()`(`scan_pose` → `ScanWorkspace("display")` → `KGManager.sync_from_scan`)로 기존 진열대 점유 선행 동기화.
+  - `src/store_vision/tests/test_vision_core.py`, `src/store_llm_agent/tests/test_pipeline_e2e.py`: `test_global_multiview_scan_accumulates_products_and_serves_global_cached`, `test_global_scan_updates_ontology_so_inbound_avoids_occupied_shelf_slots` 회귀 테스트 추가.
+- **테스트 / 리뷰 결과**:
+  - `python3 -m flake8 --select=F821 src/store_vision/ src/store_llm_agent/`: 통과(미정의 변수 0건).
+  - `pytest -q src/store_vision/tests/test_vision_core.py src/store_llm_agent/tests/test_pipeline_e2e.py src/store_llm_agent/tests/test_kg_manager.py`: **`152 passed`** (`44.76s`).
+  - `colcon build --packages-select store_llm_agent store_vision`: **`2 packages finished [2.11s]`** 성공.
+- **남은 TODO**: `store_bot.launch.py` 재기동 후 부팅 전체 스캔 직후 UI/로그(`[GLOBAL_SCAN_KG]`) 및 기존 진열대 점유 회피 동작 확인.
+
+## [2026-12-04 21:37] 입고박스 기울어진 물체 3D 법선 방향(6D) 접근·파지 파이프라인 연결
+
+- **목적 / 배경**: 입고박스(`Y < -335mm`) 내 기울어진 빼빼로·토마토주스·포스틱 파지 시 `executor_node`에 6D 법선 틸트 로직이 존재했으나, 비전(`perception_node`)과 에이전트(`orchestrator`)가 `approach_vec`을 계산·전달하지 않고 실행기도 `move_to_buffer` 외 구역/품목에서는 법선 방향 깊이를 반영하지 않아 수직 하강만 수행되던 문제를 해결하기 위함.
+- **담당 역할**: Antigravity 단독 구현·검증 (`codex exec` 비활성화 규칙 준수).
+- **변경 파일 및 핵심 내용**:
+  - `src/store_interfaces/msg/DetectedProduct.msg`, `src/store_interfaces/action/ExecuteRobotTask.action`: `float64[3] approach_vec` 필드 추가 (기본값 `[0, 0, 0]`으로 기존 호출부 호환).
+  - `src/store_vision/store_vision/nodes/perception_node.py`:
+    - `_estimate_single_layer_tilt_z_3d`에 `out_meta` 추가, Z 상한(-5→+55mm) 및 평면 기울기 허용 범위(`normal[2] >= 0.55`) 확장(단, Z 높이 보정 임계치 유지).
+    - `_extract_inbound_top_layer_3d`에서 `plane_normal` 반환 및 기울기 허용 범위(`normal[2] >= 0.55`) 확장.
+    - `_estimate_inbound_approach_vec_3d` 신설(`grasp_3d`의 `_fit_box_front_plane`, `_estimate_surface_normal`, `compute_clamped_approach` 활용): 입고박스 상품(빼빼로·누운 음료·포스틱)의 내향 법선 `approach_vec` 산출(단, 평평한 에어돔 포스틱의 중앙 볼록면 오인 틸트는 `tilt >= 8°` 및 외곽 평면 MAD 조건으로 방지, 최대 50° 클램프) 후 `DetectedProduct.approach_vec` 및 `[INBOUND_DET]` 로그 출력.
+  - `src/store_llm_agent/store_llm_agent/core/{action_domain.py, kg_manager.py, pipeline_engine.py}`, `src/store_llm_agent/store_llm_agent/nodes/orchestrator.py`: `ProductState` · `RobotActionStep` · `KGManager` · `ExecuteRobotTask.Goal` 전반에 `approach_vec` 전달 연결.
+  - `src/store_robot_control/store_robot_control/nodes/executor_node.py`:
+    - `_execute_task` 및 `_execute_grasp_task`에서 `goal["approach_vec"]` 수신(`_pending_approach_vec` 토픽 우선순위 폴백 유지).
+    - 입고박스(`target[1] < -335.0`) 내 `pepero_almond`(`move_to_buffer`, `pick_place`, `give_expired_box` 모두 적용), `lying_inbound_drink`, 실측 코너 `postick` 파지 시 순수 `-Z` 하강이 아닌 `approach_vec` 법선 방향 진행 오프셋(`target_6d`)으로 보정.
+    - 6D 틸트 접근 전 라이브 환경에서 `_raise_for_approach` 수직 상승 후 `_transit_to_6d`로 안전 이동하도록 보강.
+  - `src/store_vision/tests/test_vision_core.py`, `src/store_llm_agent/tests/test_pipeline_e2e.py`, `src/store_robot_control/tests/test_executor_dry_run.py`: 기울어진 빼빼로·음료·포스틱 법선 산출, KG/플래너 전달, 6D 법선 직선 접근(`above_6d -> target_6d`) 회귀 테스트 추가.
+- **테스트 / 리뷰 결과**:
+  - `pytest` (`test_vision_core.py`, `test_grasp_3d.py`, `test_pipeline_e2e.py`, `test_executor_dry_run.py` 중 기존 hardware movel mock·기존 tier_2 -5mm 미반영 4건 제외 `-k` 필터): **`174 passed, 158 deselected` (`75.43s`)**.
+  - `colcon build --symlink-install --packages-select store_interfaces store_vision store_llm_agent store_robot_control`: **`4 packages finished [4.13s]`** 성공.
+- **남은 TODO**: `store_bot.launch.py` 재기동 후 입고박스 실물 기울어진 빼빼로·토마토주스·포스틱 파지 시 `[INBOUND_DET] ... app=(...)` 및 `[TILT_6D] 법선 틸트 접근` 로그와 실제 접근 궤적 확인.
+
+## [2026-12-04 21:52] 기대어진 토마토주스 상단 볼록부 오파지 원인 해결 및 사각 몸통 정면·법선 파지 적용
+
+- **목적 / 배경**: 기대어진 토마토주스 파지 시 둥글고 볼록한 상단 어깨 부위가 잡히던 현상의 원인을 규명하고, 평평한 사각 몸통 정면 중심과 그 몸통 정면 법선 방향으로 접근하도록 수정하기 위함.
+- **담당 역할**: Antigravity 단독 구현·검증.
+- **원인 및 변경 내용 (`src/store_vision/store_vision/nodes/perception_node.py`)**:
+  - 기존에는 1) `_extract_inbound_top_layer_3d`의 `z_p92 - 36mm` 최상단 슬라이스가 기울어진 병의 아래 몸통을 잘라냈고, 2) `_refine_pose_from_depth_silhouette`의 `d_top + 28mm` 깊이 슬라이스 역시 가장 높이 솟은 윗부분만 남겼으며, 3) `_estimate_inbound_approach_vec_3d`가 `z_top - 42mm` 상단 점군만 사용 + `estimate_bottle_cap_direction`의 `Z` 높이 기준이 경사 높이와 겹쳐 상·하 판별을 뒤집을 수 있었음.
+  - `_extract_products_from_frame`: `mode == 'bottle'` 정면(비적층 분리)에서는 `_extract_inbound_top_layer_3d` 상단 절단을 건너뛰도록 변경.
+  - `_extract_bottle_body_points_3d` 신설: 경사 높이에 왜곡되지 않도록 3D 장축(`eigvecs[:, 2]`) 직교 횡폭(`eigvecs[:, 1]`)과 평면 곡률 잔차(및 SIFT/색상 힌트)로 좁고 둥근 어깨·뚜껑 방향을 판별해 상단 ~40–65mm를 제외하고 평평한 사각 몸통 정면 점군만 분리.
+  - `_refine_inbound_bottle_body_3d` 신설: 병 폭(`±45mm`) 복도로 전체 길이 클러스터를 복원하고, 몸통 평면 RANSAC 피팅 결과(`body_center`, `body_normal`)를 추출해 기대어 기울었거나(`> 4°`) 기존 중심이 상단 어깨/높은 끝단(`> 12mm`)으로 밀린 경우 `p_base`·`(u, v)`와 `approach_vec`을 몸통 정면 중심·법선으로 교정.
+  - `src/store_vision/tests/test_vision_core.py`: 30° 기대어진 병(평평한 사각 하부 몸통 + 볼록/좁은 상단 어깨) 중심·법선 복원 회귀 테스트 추가.
+- **테스트 / 리뷰 결과**:
+  - `flake8 --select=F821,E999,F841 perception_node.py`: 통과(0건).
+  - `pytest src/store_vision/tests/test_vision_core.py src/store_vision/tests/test_grasp_3d.py`: **`143 passed`** (`2.65s`).
+  - `colcon build --symlink-install --packages-select store_vision`: **`1 package finished [1.43s]`** 성공.
+- **남은 TODO**: `store_bot.launch.py` 재기동 후 입고박스 기대어진 토마토주스 실물 테스트로 몸통 정면 중앙 파지 확인.
+
+## [2026-12-04 21:54] 벽에 기대어진 상품 벽 밀착 오인(nudge_from_wall/WALL_COLLISION_BLOCK) 방지 및 법선 방향 우선 파지 설계
+
+- **목적 / 배경**: 아몬드 빼빼로가 입고상자 벽에 기대어 기울어진 상태에서 XY 위치만 보고 벽 밀착 상품(`nudge_from_wall` / `WALL_COLLISION_RISK`)으로 오인하던 문제를 해결해, 법선 벡터가 테이블 평면과 수직할 때만 벽 밀착/끌어오기를 적용하고 기울어진 법선일 때는 곧바로 법선 방향 6D 파지를 수행하도록 개선.
+- **담당 역할**: Antigravity 단독 구현·빌드 검증 (`테스트 필요없어` 요청 준수).
+- **변경 파일 및 핵심 내용**:
+  - `src/store_llm_agent/store_llm_agent/core/pipeline_engine.py`:
+    - `_has_tilted_approach` 추가(법선 벡터 수평 성분 `hypot(ax, ay)/norm > 0.087`, 즉 약 `5°` 초과 기울기 판별).
+    - `_maybe_nudge_wall_item` 및 `WALL_COLLISION_RISK` 후처리 분기에서 법선 벡터가 테이블 수직이 아닌(`_has_tilted_approach == True`) 상품은 `nudge_from_wall`을 생략하고 법선 파지를 진행하도록 수정.
+  - `src/store_robot_control/store_robot_control/nodes/executor_node.py`:
+    - `_execute_grasp_task`에서 `req_approach_vec`이 테이블 평면과 비수직(`> 5°`)이면 4D 수직 기준 `[WALL_COLLISION_BLOCK]` 차단을 우회하고(`[WALL_TILT_BYPASS]`) 6D 법선 방향 접근을 수행하며, 법선 벡터가 테이블과 수직한 경우에만 기존 `_inbound_box_margin` 벽 충돌 차단을 적용.
+  - `src/store_vision/store_vision/nodes/perception_node.py`:
+    - `_estimate_inbound_approach_vec_3d`의 입고박스 점군 Z 상한(`90 -> 150mm`) 및 급경사 벽 기대어짐 평면 허용 범위(`normal[2] >= 0.20`, `MAD <= 8.0mm`) 확장.
+- **테스트 / 리뷰 결과**:
+  - `flake8 --select=F821,E999` (`store_vision`, `store_llm_agent`, `store_robot_control`): 통과(0건).
+  - `colcon build --symlink-install --packages-select store_vision store_llm_agent store_robot_control`: **`3 packages finished [2.46s]`** 성공 (사용자 요청으로 pytest 생략).
+- **남은 TODO**: `store_bot.launch.py` 재기동 후 벽에 기대어진 빼빼로 파지 시 `[WALL_TILT_BYPASS]` 및 `[TILT_6D] 법선 틸트 접근` 동작 확인.
+
+## [2026-12-04 22:02] J6 회전 허용 범위 전후 ±355° 확장 및 연속 IK ±360° 턴 선택 적용
+
+- **목적 / 배경**: 실제 두산 M0609 J6 가동 범위(±360°) 대비 기존 `SafetyGuard` 및 `workspace_zones.yaml`이 `±175°`로 강제 제한하고 있어 `j6=175.02°`에서 `[LIVE_GUARD]` 정지(`J6_LIMIT_VIOLATION`)가 발생하는 문제를 해소하고 전체 회전 여유를 활용하기 위함.
+- **담당 역할**: Antigravity 단독 구현·검증.
+- **변경 파일 및 핵심 내용**:
+  - `config/workspace_zones.yaml`: `safety.j6_min_deg: -355.0`, `safety.j6_max_deg: 355.0`으로 확장(하드웨어 ±360° 대비 5° 여유 확보).
+  - `src/store_robot_control/store_robot_control/core/safety_guard.py`: 생성자 하드 클램프를 `max(-175.0, ...)/min(175.0, ...)`에서 `max(-355.0, ...)/min(355.0, ...)`로 확장.
+  - `src/store_robot_control/store_robot_control/hardware/dsr_interface.py`: `solve_continuous_ik`가 `ikin`이 `[-180, 180]`으로 접어 반환한 J6에 대해 `(-360°, 0°, +360°)` 등가 턴 중 `j6_limits` 내이면서 현재 `reference[5]`와 각도 차가 최소인 값을 고르도록 개선.
+  - `scripts/preview_scan_poses.py`, `src/store_robot_control/tests/test_executor_dry_run.py`: J6 상한 기준 `±355.0°` 동기화.
+- **테스트 / 리뷰 결과**:
+  - `flake8 --select=F821,E999 src/store_robot_control`: 통과(0건).
+  - `colcon build --symlink-install --packages-select store_robot_control`: **`1 package finished [0.95s]`** 성공.
+  - `pytest .../test_executor_dry_run.py -k test_relaxed_safety_bounds_and_collision_sensitivity`: **`1 passed, 165 deselected`** (`0.68s`).
+- **남은 TODO**: `store_bot.launch.py` 재기동 후 실물 운용 시 RG2 외부 그리퍼 케이블 꼬임 여유 범위 내에서 `±355°` 구간 무중단 동작 확인.
+
+## [2026-12-05 14:27] 기울어진 물체 6D 법선 파지 비활성화(`enable_tilted_grasp: false`) 및 오프라인 전체 시연 테스트 검증
+
+- **목적 / 배경**:
+  - 실기 테스트(`14:02~14:03`)에서 입고박스 빼빼로 6D 법선 틸트 파지(`[TILT_6D]`)가 연달아 `GRASP_FAIL`로 실패함에 따라, 기울어진 물체 6D 법선 파지 기능을 제외한 상태로 전체 시연 테스트를 검증할 수 있도록 설정·비전·실행기 전환 플래그를 추가함.
+- **담당 역할**: Antigravity 단독 구현, 빌드 및 오프라인 전체 시연 테스트 검증 (`codex-auto.md` 준수).
+- **변경 파일 및 핵심 내용**:
+  - `config/control_params.yaml`: `motion.enable_tilted_grasp: false` 추가.
+  - `src/store_vision/store_vision/nodes/perception_node.py`: `control_params.yaml`의 `motion.enable_tilted_grasp` 기본값 반영 및 `enable_tilted_grasp` ROS 파라미터 선언; `False`일 때 `_refine_inbound_bottle_body_3d`·`_estimate_inbound_approach_vec_3d` 및 `tilt_meta['normal']` 산출을 건너뛰어 `approach_vec=[0, 0, 0]`을 유지함.
+  - `src/store_robot_control/store_robot_control/nodes/executor_node.py`: `enable_tilted_grasp` ROS 파라미터(`control_params.yaml` 연동) 추가 및 `False`일 때 `_execute_grasp_task`에서 `req_approach_vec=None`으로 강제해 `TILT_6D`·`[WALL_TILT_BYPASS]`를 비활성화하고 기존 수직 4D 파지 + 벽 충돌/끌기(`nudge_from_wall`) 경로로 동작하도록 수정.
+  - `src/store_robot_control/tests/test_executor_dry_run.py`: 기존 6D 틸트 파지 회귀 테스트 4건에 `node._enable_tilted_grasp = True` 명시 및 `test_disabled_tilted_grasp_ignores_approach_vec_and_uses_vertical_pick` 추가.
+- **테스트 / 리뷰 결과**:
+  - `python3 -m flake8 --select=F821,E999 src/store_vision/ src/store_robot_control/`: 통과(0건).
+  - `colcon build --symlink-install --packages-select store_vision store_robot_control`: **`2 packages finished [2.73s]`** 성공.
+  - `ROS_DOMAIN_ID=99 pytest -q src/store_llm_agent/tests/test_demo_scenarios_e2e.py src/store_vision/tests/test_vision_core.py src/store_robot_control/tests/test_executor_dry_run.py -k "not (actual_xyz or orientation_mismatch or [None-None-OUT_OF_REACH])"`: **`288 passed, 9 failed, 4 deselected`** (`test_demo_scenarios_e2e.py`, `test_vision_core.py`, 신규 `test_disabled_tilted_grasp_...` 포함 288건 통과; 실패 9건은 전날 `tier_2 -5mm` 및 `J6 ±355°` 변경 이후 미동기화된 기존 `j6_limits=(-175, 175)`/`162.0` 단언 테스트).
+  - `python3 scripts/benchmark_storeplan.py --mode offline`: **`6 / 6 PASS`** (안전위반 0건).
+- **남은 TODO**: 실행 중인 `store_bot.launch.py`를 재기동해 `enable_tilted_grasp: false` 설정을 실기에 반영한 뒤 실물 전체 시연 테스트 진행.

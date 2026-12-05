@@ -89,7 +89,7 @@ def test_special_categories_disable_reorient(planner, category):
 def test_measured_product_overrides(planner):
     pepero = planner.plan_grasp("pepero_almond")
     assert pepero.category == "pepero_almond"
-    assert (pepero.open_width_mm, pepero.grasp_width_mm, pepero.grasp_force_n) == (110.0, 76.0, 5.0)
+    assert (pepero.open_width_mm, pepero.grasp_width_mm, pepero.grasp_force_n) == (108.0, 84.0, 3.0)
     assert pepero.reorient_mode == "back_tilt_vertical_flip"
     assert pepero.vertical_edge_offset_mm == 80.0
     assert (
@@ -99,7 +99,7 @@ def test_measured_product_overrides(planner):
         pepero.pick_transit_z_mm,
         pepero.place_z_offset_mm,
         pepero.pick_grasp_force_n,
-    ) == (0.0, 0.0, 0.0, None, 0.0, 5.0)
+    ) == (0.0, 0.0, 0.0, None, 0.0, 10.0)
     assert planner.plan_grasp("pepero_almond_front", force_override_n=14.0).pick_grasp_force_n is None
 
     postick = planner.plan_grasp("postick")
@@ -111,13 +111,13 @@ def test_measured_product_overrides(planner):
     assert postick.vertical_edge_offset_mm == 102.0
     assert postick.vertical_corner_x_offset_mm == 60.0
     assert postick.vertical_back_tilt_deg == 50.0
-    assert postick.vertical_fwd_tilt_deg == 68.0
-    assert postick.vertical_sweep_mm == 160.0
+    assert postick.vertical_fwd_tilt_deg == 75.0
+    assert postick.vertical_sweep_mm == 175.0
     assert postick.vertical_tilt_sign == -1
     assert postick.vertical_fwd_tilt_sign == -1
     assert postick.vertical_lift_delta_mm == 110.0
     assert postick.vertical_mid_z_delta_mm == 275.0
-    assert postick.vertical_release_z_delta_mm == 105.0
+    assert postick.vertical_release_z_delta_mm == 92.0
     assert (
         postick.pick_offset_x_mm,
         postick.pick_offset_y_mm,

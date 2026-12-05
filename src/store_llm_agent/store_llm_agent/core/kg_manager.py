@@ -289,6 +289,7 @@ class KGManager:
         self._posture_by_track: dict[str, str] = {}
         self._observed_memory: dict[str, dict[str, Any]] = {}
         self._observed_containers: list[Any] = []
+        self._display_observed: bool = False
         self._disposal_history: list[dict[str, str]] = []
         self._display_tiers: dict[str, list[list[float]]] = {}
         self._buffer_slots: list[list[float]] = []
@@ -1173,6 +1174,10 @@ class KGManager:
             self._rebuild_graph_from_memory()
         return removed
 
+    def has_observed_display(self) -> bool:
+        """진열대 구역(display/inspect/all)이 최소 1회 이상 온톨로지에 동기화되었는지 반환한다."""
+        return bool(self._display_observed)
+
     def get_inventory_snapshot(self) -> list[dict[str, Any]]:
         """현재 메모리(`_observed_memory`)에 남아 있는 실제 재고 목록을 정식 상품명으로 반환한다."""
         items: list[dict[str, Any]] = []
@@ -1260,6 +1265,7 @@ class KGManager:
                 self._last_known_product_by_track.pop(track_id, None)
                 self._posture_by_track.pop(track_id, None)
             grasp_point_raw = [float(v) for v in _get_field(prod, "grasp_point_base", [0.0, 0.0, 0.0, 0.0])]
+            approach_raw = [float(v) for v in _get_field(prod, "approach_vec", [0.0, 0.0, 0.0])][:3]
             depth_layer = int(_get_field(prod, "depth_layer", 1))
             is_backside = bool(_get_field(prod, "is_backside", False)) or (yolo_class.lower() == "product_back")
 
@@ -1301,6 +1307,8 @@ class KGManager:
                         pose_raw = list(prev_rec["pose_3d_base"])
                     if is_enrichment and len(prev_rec.get("grasp_point_base") or []) >= 4:
                         grasp_point_raw = list(prev_rec["grasp_point_base"])
+                    if is_enrichment and len(prev_rec.get("approach_vec") or []) >= 3:
+                        approach_raw = list(prev_rec["approach_vec"])
 
             rec_entry: dict[str, Any] = {
                 "track_id": store_key,
@@ -1308,6 +1316,7 @@ class KGManager:
                 "yolo_class": yolo_class,
                 "pose_3d_base": pose_raw,
                 "grasp_point_base": grasp_point_raw,
+                "approach_vec": approach_raw,
                 "depth_layer": depth_layer,
                 "is_backside": is_backside,
                 "status": str(_get_field(prod, "status", "Unjudgeable")),
@@ -1342,6 +1351,11 @@ class KGManager:
             self._posture_by_track.pop(key, None)
 
         self._rebuild_graph_from_memory()
+        if zone_key in ("all", "display", "display_area", "inspect", "shelf_front", "front") or any(
+            self._classify_observed_zone(rec.get("pose_3d_base") or []) == "display_area"
+            for rec in self._observed_memory.values()
+        ):
+            self._display_observed = True
 
     def _rebuild_graph_from_memory(self) -> None:
         """현재 `_observed_memory` 및 `_observed_containers`로 RDF 그래프와 OWL 2 RL 추론을 재구성한다."""
@@ -1479,6 +1493,10 @@ class KGManager:
                     (self._observed_memory.get(str(row.trackId)) or {}).get("grasp_point_base")
                     or [0.0, 0.0, 0.0, 0.0]
                 ),
+                "approach_vec": list(
+                    (self._observed_memory.get(str(row.trackId)) or {}).get("approach_vec")
+                    or [0.0, 0.0, 0.0]
+                ),
                 "depth_layer": int(row.depthLayer),
                 "grasp_width_mm": float(row.graspWidth),
                 "requires_remote_auth": bool(row.remoteAuth.toPython()),
@@ -1532,6 +1550,10 @@ class KGManager:
                 "grasp_point_base": list(
                     (self._observed_memory.get(tid_str) or {}).get("grasp_point_base")
                     or [0.0, 0.0, 0.0, 0.0]
+                ),
+                "approach_vec": list(
+                    (self._observed_memory.get(tid_str) or {}).get("approach_vec")
+                    or [0.0, 0.0, 0.0]
                 ),
                 "depth_layer": int(row.depthLayer),
                 "entailed_types": entailed,

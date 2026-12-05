@@ -88,6 +88,8 @@ class OrchestratorNode(Node):
         self.declare_parameter("enable_tts", True)
         self.declare_parameter("inbound_flip_zone_trial", False)
         self.declare_parameter("employee_timeout_sec", 5.0)
+        self.declare_parameter("auto_global_scan_on_boot", True)
+        self.declare_parameter("auto_global_scan_delay_sec", 2.0)
 
         ont_path = self.get_parameter("ontology_path").get_parameter_value().string_value
         cat_path = self.get_parameter("catalog_path").get_parameter_value().string_value
@@ -133,6 +135,15 @@ class OrchestratorNode(Node):
         self._active_goal_handle: Any = None
         self._emergency_stopped = False
         self._last_busy_tts_ts = 0.0
+        self._auto_global_scan_on_boot = bool(
+            self.get_parameter("auto_global_scan_on_boot").get_parameter_value().bool_value
+        )
+        self._auto_global_scan_delay_sec = max(
+            0.0, float(self.get_parameter("auto_global_scan_delay_sec").get_parameter_value().double_value)
+        )
+        self._boot_scan_started = False
+        self._boot_scan_done = False
+        self._world_snapshot_seen = False
 
         # Publishers
         self._pub_mode = self.create_publisher(String, "/store/mode/state", 10)
@@ -161,6 +172,9 @@ class OrchestratorNode(Node):
         self.create_subscription(
             Bool, "/store/mode/remote_override", self._on_remote_override, remote_qos, callback_group=self._cb_group
         )
+        self.create_subscription(
+            String, "/store/world_3d_snapshot", self._on_world_snapshot, remote_qos, callback_group=self._cb_group
+        )
 
         # Service & Action Clients
         self._scan_client = self.create_client(
@@ -170,10 +184,72 @@ class OrchestratorNode(Node):
             self, ExecuteRobotTask, "/store/execute_robot_task", callback_group=self._cb_group
         )
 
+        self._boot_scan_timer = (
+            self.create_timer(1.0, self._check_boot_global_scan, callback_group=self._cb_group)
+            if self._auto_global_scan_on_boot
+            else None
+        )
         self.create_timer(1.0, self._publish_health, callback_group=self._cb_group)
         self._publish_mode()
         self._publish_ui_snapshot()
         self.get_logger().info("orchestrator 노드 초기화 완료")
+
+    def _on_world_snapshot(self, msg: String) -> None:
+        if msg.data:
+            self._world_snapshot_seen = True
+
+    def _check_boot_global_scan(self) -> None:
+        if (
+            not self._auto_global_scan_on_boot
+            or self._boot_scan_started
+            or self._boot_scan_done
+            or self._world_snapshot_seen
+        ):
+            if self._boot_scan_timer is not None and (self._boot_scan_done or self._world_snapshot_seen):
+                self._boot_scan_timer.cancel()
+            return
+        if self._emergency_stopped or self._fsm.mode == "REMOTE":
+            return
+        if not (self._scan_client.service_is_ready() and self._robot_client.server_is_ready()):
+            return
+        self._boot_scan_started = True
+        if self._boot_scan_timer is not None:
+            self._boot_scan_timer.cancel()
+        threading.Thread(target=self._run_boot_global_scan, name="boot-global-scan", daemon=True).start()
+
+    def _run_boot_global_scan(self) -> None:
+        try:
+            if self._auto_global_scan_delay_sec > 0.0:
+                time.sleep(self._auto_global_scan_delay_sec)
+            if self._emergency_stopped or self._fsm.mode == "REMOTE" or self._world_snapshot_seen:
+                self._boot_scan_done = True
+                return
+            if not self._cmd_lock.acquire(blocking=False):
+                self.get_logger().info("[BOOT_GLOBAL_SCAN] 사용자 작업이 선행 실행되어 초기 전체 스캔을 건너뜁니다.")
+                self._boot_scan_done = True
+                return
+            try:
+                self.get_logger().info("[BOOT_GLOBAL_SCAN] 초기 UI 3D 월드 구축용 1회 전체 스캔(home -> scan_global_pose -> home)을 시작합니다.")
+                for step in (
+                    RobotActionStep(action_type="home", reason="초기 전체 스캔 전 홈 위치 이동"),
+                    RobotActionStep(action_type="scan_global_pose", reason="UI 포인트 클라우드 전체 월드 1회 스캔"),
+                    RobotActionStep(action_type="home", reason="초기 전체 스캔 완료 후 홈 복귀"),
+                ):
+                    if self._emergency_stopped or self._fsm.mode == "REMOTE":
+                        break
+                    ok, msg = self._call_execute_robot_task(step)
+                    if not ok:
+                        self.get_logger().warning(f"[BOOT_GLOBAL_SCAN] {step.action_type} 중단/실패: {msg}")
+                        break
+                else:
+                    self.get_logger().info("[BOOT_GLOBAL_SCAN] 초기 전체 3D 스캔 완료 (/store/world_3d_snapshot 갱신됨)")
+            finally:
+                self._boot_scan_done = True
+                self._cmd_lock.release()
+                self._publish_ui_snapshot()
+        except Exception as exc:
+            self._boot_scan_done = True
+            self.get_logger().warning(f"[BOOT_GLOBAL_SCAN] 실행 중 예외: {exc}")
 
     def _publish_mode(self) -> None:
         msg = String()
@@ -317,6 +393,8 @@ class OrchestratorNode(Node):
                     self._tts.speak_async("네, 매대 검수 및 폐기 확인을 시작합니다.")
                 elif any(k in low_txt for k in ("빼빼로", "포스틱", "토마토", "주스", "음료", "과자", "줘", "주세요", "주문")):
                     self._tts.speak_async("네, 요청하신 상품을 확인하고 준비하겠습니다.")
+            if started_in_employee and hasattr(self._engine, "kg") and not self._engine.kg.has_observed_display():
+                self._ensure_display_ontology_synced()
             trace = self._engine.handle_command(text, source=source)
             self.get_logger().info(
                 f"명령 처리 종료: success={trace.success}, actions={[a.action_type for a in trace.executed_actions]}, msg={trace.message}"
@@ -353,6 +431,42 @@ class OrchestratorNode(Node):
             return False, "ScanWorkspace 빈 응답", [], []
         return bool(resp.success), str(resp.error_code), list(resp.products), list(resp.containers)
 
+    def _sync_ontology_from_global_scan(self) -> bool:
+        ok, err, products, containers = self._call_scan_workspace("global_cached", False)
+        if not ok:
+            self.get_logger().warning(f"[GLOBAL_SCAN_KG] 전체 스캔 온톨로지 동기화 실패: {err}")
+            return False
+        self._engine.kg.sync_from_scan(products, containers, observed_zone="all")
+        self._engine._last_products = list(products)
+        self._engine._last_containers = list(containers)
+        self.get_logger().info(
+            f"[GLOBAL_SCAN_KG] 전체 스캔 온톨로지 동기화 완료 (상품 {len(products)}개, 컨테이너 {len(containers)}개)"
+        )
+        self._publish_ui_snapshot()
+        return True
+
+    def _ensure_display_ontology_synced(self) -> bool:
+        if not (self._scan_client.service_is_ready() and self._robot_client.server_is_ready()):
+            return False
+        ok, err = self._call_execute_robot_task(
+            RobotActionStep(action_type="scan_pose", reason="기존 진열대 점유 상태 확인용 선행 스캔")
+        )
+        if not ok:
+            self.get_logger().warning(f"[DISPLAY_SYNC_PRE] scan_pose 이동 실패: {err}")
+            return False
+        s_ok, s_err, products, containers = self._call_scan_workspace("display", False)
+        if not s_ok:
+            self.get_logger().warning(f"[DISPLAY_SYNC_PRE] ScanWorkspace(display) 실패: {s_err}")
+            return False
+        self._engine.kg.sync_from_scan(products, containers, observed_zone="display")
+        self._engine._last_products = list(products)
+        self._engine._last_containers = list(containers)
+        self.get_logger().info(
+            f"[DISPLAY_SYNC_PRE] 진열대 점유 상태 선행 동기화 완료 (상품 {len(products)}개)"
+        )
+        self._publish_ui_snapshot()
+        return True
+
     def _call_execute_robot_task(self, step: RobotActionStep) -> tuple[bool, str]:
         if self._emergency_stopped or self._fsm.mode == "REMOTE":
             return False, "CANCELED"
@@ -369,6 +483,8 @@ class OrchestratorNode(Node):
         goal.grasp_force_n = float(step.grasp_force_n)
         gp = getattr(step, "grasp_point_base", None) or [0.0, 0.0, 0.0, 0.0]
         goal.grasp_point_base = [float(v) for v in list(gp)[:4]]
+        av = getattr(step, "approach_vec", None) or [0.0, 0.0, 0.0]
+        goal.approach_vec = [float(v) for v in list(av)[:3]]
 
         goal_evt = threading.Event()
         timed_out = threading.Event()
@@ -413,6 +529,8 @@ class OrchestratorNode(Node):
         res = wrapped.result
         if res.stopped_for_safety or not res.success:
             return False, str(res.error_code or "ROBOT_EXEC_FAILED")
+        if step.action_type == "scan_global_pose":
+            self._sync_ontology_from_global_scan()
         return True, str(res.error_code or "OK")
 
 

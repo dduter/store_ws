@@ -38,6 +38,7 @@ class RobotActionStep:
     grasp_force_n: float = 0.0
     reason: str = ""
     grasp_point_base: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
+    approach_vec: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
 
 
 def is_valid_pose(pose: Any, min_len: int = 3) -> bool:
@@ -82,6 +83,7 @@ class ProductState:
     reorient_count: int = 0
     robot_product_key: str = ""
     grasp_point_base: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    approach_vec: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
     @property
@@ -93,11 +95,16 @@ class ProductState:
             or self.name in ("drink_standing", "drink_lying")
         )
 
+    # 세워진 토마토주스 시나리오 비활성화 토글 (코드 보존, 필요 시 True로 복원)
+    ENABLE_STANDING_DRINK = False
+
     @property
     def is_standing_inbound_drink(self) -> bool:
+        if not self.ENABLE_STANDING_DRINK:
+            return False
         return (
             self.is_drink and self.location == "inbound_box" and self.pose_valid
-            and (self.pose[2] >= -10.0 or self.yolo_class == "drink_standing")
+            and (self.pose[2] >= 35.0 or self.yolo_class == "drink_standing")
         )
 
     @property
@@ -325,6 +332,12 @@ class ActionDomain:
             pose4 = pad_pose4(raw_pose) if p_valid else (0.0, 0.0, 0.0, 0.0)
             raw_gp = raw.get("grasp_point_base")
             gp4 = pad_pose4(raw_gp) if is_valid_pose(raw_gp, min_len=4) else (0.0, 0.0, 0.0, 0.0)
+            raw_av = raw.get("approach_vec")
+            av3 = (
+                (float(raw_av[0]), float(raw_av[1]), float(raw_av[2]))
+                if is_valid_pose(raw_av, min_len=3)
+                else (0.0, 0.0, 0.0)
+            )
             loc = self.classify_location(tid, pose4, p_valid, b_stack)
             if loc.startswith("tier_") or loc.startswith("buffer_") or loc == "flip_zone":
                 occupied.add(loc)
@@ -360,6 +373,7 @@ class ActionDomain:
                     reorient_count=int(counts.get(tid, 0)),
                     robot_product_key=raw_key,
                     grasp_point_base=gp4,
+                    approach_vec=av3,
                 )
             )
 
@@ -641,6 +655,7 @@ class ActionDomain:
                     grasp_force_n=self.default_grasp_force_n,
                     reason=action.reason or f"pick_place ({prod.name or prod.track_id} -> {action.dest_id})",
                     grasp_point_base=list(prod.grasp_point_base),
+                    approach_vec=list(prod.approach_vec),
                 ),
                 "OK",
             )
@@ -658,6 +673,7 @@ class ActionDomain:
                     grasp_force_n=self.default_grasp_force_n,
                     reason=action.reason or f"move_to_buffer ({prod.track_id} -> {action.dest_id}, {action.purpose})",
                     grasp_point_base=list(prod.grasp_point_base),
+                    approach_vec=list(prod.approach_vec),
                 ),
                 "OK",
             )
